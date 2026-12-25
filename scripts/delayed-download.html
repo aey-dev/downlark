@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <title>MDM delayed download</title>
+  </head>
+  <body>
+    <p>İndirme 4 saniye sonra başlayacak.</p>
+    <script>
+      setTimeout(() => {
+        window.location.href = "http://127.0.0.1:8765/sample.bin";
+      }, 4000);
+    </script>
+  </body>
+</html>

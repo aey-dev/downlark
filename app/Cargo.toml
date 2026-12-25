@@ -1,0 +1,111 @@
+[package]
+name = "my-download-manager"
+version = "0.1.0"
+description = "Segmented download manager with browser capture"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/aey-dev/mdm"
+build = "build.rs"
+
+[lib]
+name = "mdm_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "my-download-manager"
+path = "src/main.rs"
+
+[features]
+default = []
+media = []
+
+[dependencies]
+mdm-proto = { path = "../proto" }
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "renderer-winit-software",
+    "system-tray",
+    "software-renderer-systemfonts",
+    "accessibility",
+    "raw-window-handle-06",
+] }
+raw-window-handle = "0.6"
+rfd = "0.15"
+single-instance = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "fs",
+    "macros",
+    "process",
+] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "native-tls",
+    "stream",
+    "socks",
+] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+thiserror = "2"
+parking_lot = "0.12"
+dirs = "6"
+url = "2"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+arboard = "3"
+notify-rust = "4"
+fastrand = "2.5"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+winreg = "0.55"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Power",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_SystemInformation",
+    "Win32_System_Registry",
+    "Win32_System_Com",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+winresource = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "fs",
+    "macros",
+    "process",
+    "test-util",
+] }
+tempfile = "3"

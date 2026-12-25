@@ -1,0 +1,61 @@
+{
+  "manifest_version": 3,
+  "name": "My Download Manager",
+  "version": "0.2.0",
+  "description": "Firefox indirmelerini ve medya akışlarını My Download Manager uygulamasına aktarır.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "my-download-manager@local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "downloads",
+    "nativeMessaging",
+    "cookies",
+    "webRequest",
+    "webRequestBlocking",
+    "webNavigation",
+    "storage",
+    "alarms",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content/bypass.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content/track-watcher.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "My Download Manager",
+    "default_popup": "popup.html"
+  }
+}

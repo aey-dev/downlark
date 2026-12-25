@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>My Download Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div class="brand-text">
+            <h1>My Download Manager</h1>
+            <span id="statusText" class="status-pill status-off">Kontrol ediliyor…</span>
+          </div>
+        </div>
+        <button id="showAppBtn" type="button" class="btn-ghost" title="Masaüstü uygulamasını aç">Aç</button>
+      </header>
+
+      <section class="card controls">
+        <label class="toggle-row" for="enabledToggle">
+          <span class="toggle-copy">
+            <strong>İndirmeleri yakala</strong>
+            <small>Uygun indirmeleri uygulamaya aktar</small>
+          </span>
+          <input id="enabledToggle" type="checkbox" class="switch" />
+        </label>
+
+        <label class="toggle-row" for="holdToggle">
+          <span class="toggle-copy">
+            <strong>Yakalamak için Alt basılı tut</strong>
+            <small>Kapalıyken Alt basılı tutmak tarayıcıya bırakır</small>
+          </span>
+          <input id="holdToggle" type="checkbox" class="switch" />
+        </label>
+
+        <label class="toggle-row" for="incognitoToggle">
+          <span class="toggle-copy">
+            <strong>Gizli pencerede yakala</strong>
+            <small>Varsayılan kapalı; izole çerez deposu kullanır</small>
+          </span>
+          <input id="incognitoToggle" type="checkbox" class="switch" />
+        </label>
+
+        <div class="divider"></div>
+
+        <div class="site-row">
+          <div class="site-meta">
+            <span class="muted">Aktif site</span>
+            <strong id="activeHost">—</strong>
+          </div>
+          <button id="excludeSiteBtn" type="button" class="btn-secondary" disabled>Hariç tut</button>
+        </div>
+
+        <form id="sizeForm" class="size-row">
+          <label for="minSizeInput" class="size-label">Minimum boyut (KB)</label>
+          <div class="size-inputs">
+            <input id="minSizeInput" type="number" min="0" step="1" value="0" />
+            <button type="submit" class="btn-secondary">Kaydet</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Algılanan medya</h2>
+          <span id="mediaCount" class="count-badge">0</span>
+        </div>
+        <div id="mediaList" class="media-list">
+          <p class="empty">Bu sekmede henüz HLS, DASH veya video akışı algılanmadı.</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Toplu bağlantı</h2>
+          <span id="batchCount" class="count-badge hidden">0</span>
+        </div>
+        <div class="batch-actions">
+          <button id="collectBtn" type="button" class="btn-primary">Sayfadaki bağlantıları topla</button>
+          <button id="sendBatchBtn" type="button" class="btn-secondary hidden">Seçilenleri gönder</button>
+        </div>
+        <div id="batchTools" class="batch-tools hidden">
+          <input id="batchFilter" type="search" placeholder="Uzantı veya URL filtrele…" />
+          <label class="select-all">
+            <input id="selectAllBatch" type="checkbox" checked />
+            Tümü
+          </label>
+        </div>
+        <div id="batchList" class="batch-list hidden"></div>
+        <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+      </section>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

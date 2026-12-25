@@ -1,0 +1,17 @@
+target/
+app/target/
+native-host/target/
+proto/target/
+fuzz/target/
+.cargo/
+.cursor/
+.agent/
+.vscode/
+.idea/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.old.exe
+.DS_Store
+Thumbs.db

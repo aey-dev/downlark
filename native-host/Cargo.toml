@@ -1,0 +1,17 @@
+[package]
+name = "mdm-native-host"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/aey-dev/mdm"
+
+[[bin]]
+name = "mdm-native-host"
+path = "src/main.rs"
+
+[dependencies]
+mdm-proto = { path = "../proto" }
+serde_json = "1"
+
+[build-dependencies]
+static_vcruntime = "3.0"
