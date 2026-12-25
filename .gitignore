@@ -1,17 +1,38 @@
+# Rust build artifacts
 target/
-app/target/
-native-host/target/
-proto/target/
-fuzz/target/
+**/target/
+
+# Staging & release packages
+dist/
+release-assets/
+*.exe
+*.pdb
+*.zip
+*.old.exe
+
+# Machine-local IDE & agent configs
 .cargo/
 .cursor/
 .agent/
 .vscode/
 .idea/
+
+# Runtime data, logs & temp files
+data/
+portable.txt
 *.log
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
-*.old.exe
+*.mdmpart
+
+# Secrets & private keys
+.env
+.env.*
+*.pem
+*.key
+
+# OS metadata
 .DS_Store
 Thumbs.db
+Desktop.ini
