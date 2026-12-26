@@ -20,6 +20,7 @@ const ACCOUNT_LOCK_SITES = new Set([
   "x.com",
   "twitter.com",
 ]);
+
 const GENERIC_MIMES = new Set([
   "application/octet-stream",
   "binary/octet-stream",
@@ -30,6 +31,7 @@ const GENERIC_MIMES = new Set([
   "application/unknown",
   "octet/stream",
 ]);
+
 const SCRIPT_EXTENSIONS = new Set([
   ".php",
   ".asp",
@@ -42,6 +44,7 @@ const SCRIPT_EXTENSIONS = new Set([
   ".cfm",
   ".py",
 ]);
+
 const DISPLAYABLE = new Set([
   "text/html",
   "text/plain",
@@ -113,11 +116,13 @@ const PLAYLIST_MIMES = new Set([
 const DASH_MIMES = new Set([
   "application/dash+xml",
 ]);
+
 function headerValue(headers, name) {
   const target = String(name || "").toLowerCase();
   const found = (headers || []).find((item) => item && String(item.name || "").toLowerCase() === target);
   return found ? String(found.value || "") : "";
 }
+
 function normalizeHost(input) {
   if (!input) return "";
   const raw = String(input).trim().toLowerCase();
@@ -133,12 +138,14 @@ function normalizeHost(input) {
       .replace(/^\.+|\.+$/g, "");
   }
 }
+
 function hostMatchesDomain(host, domain) {
   const h = normalizeHost(host);
   const d = normalizeHost(domain).replace(/^\*\./, "");
   if (!h || !d) return false;
   return h === d || h.endsWith("." + d);
 }
+
 function isAccountLockUrl(url) {
   const host = normalizeHost(url);
   if (!host) return false;
@@ -147,6 +154,7 @@ function isAccountLockUrl(url) {
   }
   return false;
 }
+
 function isSiteExcluded(url, excludedSites) {
   if (!url || !Array.isArray(excludedSites) || excludedSites.length === 0) return false;
   const host = normalizeHost(url);
@@ -156,6 +164,7 @@ function isSiteExcluded(url, excludedSites) {
   }
   return false;
 }
+
 function sanitizeFilename(name) {
   if (!name) return null;
   let cleaned = String(name)
@@ -166,6 +175,7 @@ function sanitizeFilename(name) {
   if (!cleaned || cleaned === "." || cleaned === "..") return null;
   return cleaned;
 }
+
 function splitContentDisposition(disposition) {
   const parts = [];
   let current = "";
@@ -244,6 +254,7 @@ function decodeQuotedPrintableBytes(input, underscoreAsSpace) {
   }
   return new Uint8Array(bytes);
 }
+
 function decodeRfc2047(text) {
   if (!text || !text.includes("=?")) return String(text || "");
   const collapsed = String(text).replace(/\?=\s+=\?/g, "?==?");
@@ -257,6 +268,7 @@ function decodeRfc2047(text) {
     return decodeBytes(bytes, charset);
   });
 }
+
 function decodeRfc5987(rawValue) {
   let value = String(rawValue || "").trim();
   if (value.startsWith("\"") && value.endsWith("\"") && value.length >= 2) {
@@ -299,6 +311,7 @@ function unquoteParamValue(raw) {
   }
   return trimmed;
 }
+
 function filenameFromDisposition(disposition) {
   if (!disposition) return null;
   const parts = splitContentDisposition(disposition);
@@ -331,6 +344,7 @@ function filenameFromDisposition(disposition) {
   }
   return null;
 }
+
 function rawFilenameFromUrl(url) {
   try {
     const path = new URL(url).pathname;
@@ -346,9 +360,11 @@ function rawFilenameFromUrl(url) {
     return null;
   }
 }
+
 function filenameFromUrl(url) {
   return rawFilenameFromUrl(url) || "download.bin";
 }
+
 function extractExtension(nameOrUrl) {
   if (!nameOrUrl) return "";
   let candidate = String(nameOrUrl);
@@ -365,6 +381,7 @@ function extractExtension(nameOrUrl) {
   if (!/^\.[a-z0-9]{1,12}$/.test(ext)) return "";
   return ext;
 }
+
 function shouldCaptureHeaders(details, settings = {}) {
   if (!details || !details.url) return false;
   if (settings && settings.enabled === false) return false;
@@ -402,6 +419,7 @@ function shouldCaptureHeaders(details, settings = {}) {
 
   return type.startsWith("application/");
 }
+
 function normalizeTabUrlForClear(url) {
   if (!url) return "";
   try {
@@ -413,6 +431,7 @@ function normalizeTabUrlForClear(url) {
     return "";
   }
 }
+
 class ClearTabFilter {
   constructor() {
     this.lastTabUrl = new Map();
@@ -432,30 +451,35 @@ class ClearTabFilter {
     this.lastTabUrl.delete(tabId);
   }
 }
+
 function isPlaylistRequest(url, contentType = "") {
   const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
   if (PLAYLIST_MIMES.has(mime)) return true;
   if (url && /\.m3u8(\?|#|$)/i.test(String(url))) return true;
   return false;
 }
+
 function isDashRequest(url, contentType = "") {
   const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
   if (DASH_MIMES.has(mime)) return true;
   if (url && /\.mpd(\?|#|$)/i.test(String(url))) return true;
   return false;
 }
+
 function isSubtitleUrl(url, contentType = "") {
   const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
   if (mime === "text/vtt" || mime === "application/x-subrip") return true;
   if (url && /\.(vtt|srt|ass|ssa)(\?|#|$)/i.test(String(url))) return true;
   return false;
 }
+
 function mediaKindFor(url, contentType = "") {
   if (isPlaylistRequest(url, contentType)) return "hls";
   if (isDashRequest(url, contentType)) return "dash";
   if (isSubtitleUrl(url, contentType)) return "subtitle";
   return "video";
 }
+
 function requestVerdict({ url, contentType = "", resourceType = "", method = "GET", statusCode = 200, contentRange = "" }) {
   if (!url || !/^https?:/i.test(url)) return false;
   if (String(method || "GET").toUpperCase() !== "GET") return false;
@@ -480,6 +504,7 @@ function requestVerdict({ url, contentType = "", resourceType = "", method = "GE
   }
   return false;
 }
+
 function qualityLabelFromUrl(url) {
   const s = String(url || "");
   const p = s.match(/(?:^|[^0-9])(2160|1440|1080|720|576|480|360|240|144)p(?![0-9])/i);
@@ -495,6 +520,7 @@ const AUDIO_EXTS = new Set([".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".o
 const ARCHIVE_EXTS = new Set([".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".iso", ".exe", ".msi", ".dmg", ".apk", ".deb", ".rpm"]);
 const DOC_EXTS = new Set([".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub", ".txt", ".csv", ".rtf", ".srt", ".vtt"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg", ".tiff", ".heic", ".jxl"]);
+
 function classifyLinkCategory(url, filename = "") {
   const ext = extractExtension(filename) || extractExtension(url);
   if (VIDEO_EXTS.has(ext)) return "video";
@@ -504,6 +530,7 @@ function classifyLinkCategory(url, filename = "") {
   if (IMAGE_EXTS.has(ext)) return "image";
   return "other";
 }
+
 function isLikelyDownloadUrl(url, source = "", filename = "") {
   const cat = classifyLinkCategory(url, filename);
   if (cat === "video" || cat === "audio" || cat === "archive" || cat === "document") return true;
@@ -512,12 +539,14 @@ function isLikelyDownloadUrl(url, source = "", filename = "") {
   if (/[?&](download|attachment|file)=/i.test(String(url || ""))) return true;
   return false;
 }
+
 function isValidM3u8Body(body, maxBytes = 256 * 1024) {
   if (typeof body !== "string") return false;
   const trimmed = body.trimStart();
   if (!trimmed.startsWith("#EXTM3U")) return false;
   return new TextEncoder().encode(body).byteLength <= maxBytes;
 }
+
 function parseSrcset(srcset) {
   if (!srcset || typeof srcset !== "string") return [];
   const results = [];
@@ -636,6 +665,7 @@ function resolveHttpUrl(raw) {
     return "";
   }
 }
+
 async function collectPageLinks() {
   const seen = new Set();
   const items = [];

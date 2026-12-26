@@ -154,6 +154,7 @@ const STRINGS = Object.freeze({
     never: "Never",
   },
 });
+
 function resolveLang(pref = "system") {
   const p = String(pref || "system").toLowerCase();
   if (p === "tr" || p === "en") return p;
@@ -167,6 +168,7 @@ function resolveLang(pref = "system") {
   }
   return "en";
 }
+
 function getStrings(pref = "system") {
   return STRINGS[resolveLang(pref)] || STRINGS.en;
 }

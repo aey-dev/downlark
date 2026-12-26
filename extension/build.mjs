@@ -45,10 +45,11 @@ export function computeChromiumExtensionId(spkiBase64) {
 }
 
 function stripEsmSyntax(source) {
-  let code = source.replace(/^\s*import\s+(?:[\s\S]*?\s+from\s+)?["'][^"']+["'];?\s*$/gm, "");
-  code = code.replace(/^\s*export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/gm, "");
-  code = code.replace(/^\s*export\s+default\s+/gm, "");
-  code = code.replace(/^\s*export\s*\{[^}]*\};?\s*$/gm, "");
+  let code = source.replace(/\r\n/g, "\n");
+  code = code.replace(/^[ \t]*import\s+(?:[\s\S]*?\s+from\s+)?["'][^"']+["'];?[ \t]*\n?/gm, "");
+  code = code.replace(/^[ \t]*export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/gm, "");
+  code = code.replace(/^[ \t]*export\s+default\s+/gm, "");
+  code = code.replace(/^[ \t]*export\s*\{[^}]*\};?[ \t]*\n?/gm, "");
   return code;
 }
 
@@ -96,10 +97,16 @@ function writeFileEnsureDir(filePath, content) {
 
 function copyFileEnsureDir(srcPath, dstPath) {
   fs.mkdirSync(path.dirname(dstPath), { recursive: true });
-  const content = fs.readFileSync(srcPath);
-  fs.writeFileSync(dstPath, content);
-  if (dstPath.endsWith(".js")) {
-    new vm.Script(content.toString("utf8"), { filename: dstPath });
+  const isText = /\.(js|html|css|json)$/i.test(dstPath);
+  if (isText) {
+    const normalized = fs.readFileSync(srcPath, "utf8").replace(/\r\n/g, "\n");
+    fs.writeFileSync(dstPath, normalized, "utf8");
+    if (dstPath.endsWith(".js")) {
+      new vm.Script(normalized, { filename: dstPath });
+    }
+  } else {
+    const content = fs.readFileSync(srcPath);
+    fs.writeFileSync(dstPath, content);
   }
 }
 
