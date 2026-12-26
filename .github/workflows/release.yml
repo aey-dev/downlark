@@ -11,9 +11,9 @@ on:
         required: true
         type: string
       prerelease:
-        description: "Mark release as pre-release (beta/rc)"
+        description: "Mark release as pre-release (defaults to false so beta tags appear as Latest)"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -248,7 +248,7 @@ jobs:
         run: |
           tag="${INPUT_TAG:-$REF_NAME}"
           is_pre="false"
-          if [[ "$tag" == *-* || "$INPUT_PRERELEASE" == "true" ]]; then
+          if [[ "$INPUT_PRERELEASE" == "true" ]]; then
             is_pre="true"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

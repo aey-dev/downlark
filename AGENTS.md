@@ -64,8 +64,8 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
   3. Commit mesajı kısa, anlaşılır ve Conventional Commits biçiminde tutulur (`<= 60` karakter başlık; ör. `fix: handle utf-8 boundary in Content-Range`).
 - **Release Akışı ("release yapalım"):**
   1. Tüm değişikliklerin zorunlu doğrulama kapısından (Bölüm 6) ve `scripts/security-check.ps1 -All` denetiminden geçtiğinden ve `main` dalına push edildiğinden emin olunur.
-  2. Son tag'den (`git log <last-tag>..HEAD`) düzenli, kategorize edilmiş (Eklenenler / Düzeltilenler / Güvenlik) Türkçe-anlaşılır güncelleme notları hazırlanır.
-  3. Beta sürecindeyken pre-release tag'i kullanılır (ör. `v0.1.0-beta.1`; içinde `-` olan tag'ler `.github/workflows/release.yml` tarafından otomatik `Pre-release` işaretlenir). Kararlı sürümde düz `vX.Y.Z` kullanılır.
+  2. Son tag'den (`git log <last-tag>..HEAD`) düzenli, kategorize edilmiş (**İngilizce**: `Added` / `Fixed` / `Security`) güncelleme notları hazırlanır (repo dili İngilizce olduğu için release notları da İngilizce tutulur).
+  3. Beta sürecinde sürüm adı içinde `-beta` kullanılır (ör. `v0.3.0-beta`), ancak GitHub Release **`Pre-release` olarak işaretlenmez** (`Latest` olarak ana sayfada görünmesi için `.github/workflows/release.yml` varsayılanı `is_pre="false"`). Kararlı sürümde düz `vX.Y.Z` kullanılır.
   4. Annotated tag oluşturulup (`git tag -a vX.Y.Z-beta.N -m "..."`) push edilerek (`git push origin vX.Y.Z-beta.N`) GitHub Actions release hattı (`SHA256SUMS.txt` + `attest-build-provenance` + AMO imzalı `.xpi`) tetiklenir.
 
 ## 8. Güncel Durum (`v0.3.0-beta`) ve İleriye Dönük Kurallar
