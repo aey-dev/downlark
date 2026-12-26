@@ -144,10 +144,10 @@ node extension/build.mjs
 
 ## Browser Extension Setup
 
-- **Firefox / LibreWolf / Waterfox (128+):** Install `mdm-extension-firefox.xpi` from Releases, or load `extension/dist/firefox/manifest.json` via `about:debugging` → **This Firefox** → **Load Temporary Add-on**. ID: `my-download-manager@aey-dev.github.io` (legacy `my-download-manager@local` is also accepted by `mdm-native-host`).
-- **Chrome / Edge / Brave / Vivaldi / Chromium (116+):** Open `chrome://extensions` → **Developer mode** → **Load unpacked** → `extension/dist/chromium` (or extracted `mdm-extension-chromium.zip`). Deterministic RSA-2048 ID: `clfbglfpfmgfdfkpkdbakicjbbhjpeen`.
+- **Firefox / LibreWolf / Waterfox (128+ — Signed & Permanent):** Download **`mdm-extension-firefox-signed.xpi`** from [GitHub Releases](https://github.com/aey-dev/mdm/releases) and drag & drop it into a normal Firefox window. It is **signed by Mozilla (AMO Unlisted)** and installs permanently with no warnings. *(The unsigned `mdm-extension-firefox.xpi` or `extension/dist/firefox/manifest.json` via `about:debugging` is only for local development/testing.)* Extension ID: `my-download-manager@aey-dev.github.io` (legacy `my-download-manager@local` is also accepted by `mdm-native-host`).
+- **Chrome / Edge / Brave / Vivaldi / Chromium (116+):** Download and extract `mdm-extension-chromium.zip` (or use `extension/dist/chromium` locally), open `chrome://extensions` (`edge://extensions`), enable **Developer mode**, and click **Load unpacked**. No signing is required — it stays installed permanently. Deterministic RSA-2048 ID: `clfbglfpfmgfdfkpkdbakicjbbhjpeen`.
 - **Portable mode note:** Open **Settings → Browser → Register / Repair Native Host** in the desktop app to opt in to browser integration; click **Unregister / Clean** before unplugging.
-- **Store packaging:** See [docs/EXTENSION_STORES.md](docs/EXTENSION_STORES.md) for `mdm-extension-chromium-store.zip` (without `"key"`) and AMO Unlisted signing details.
+- **Store packaging:** `mdm-extension-chromium-store.zip` omits `"key"` for optional future publication on Edge Add-ons (free) or Chrome Web Store — see [docs/EXTENSION_STORES.md](docs/EXTENSION_STORES.md) for AMO Unlisted signing, permission justifications, and privacy disclosures.
 
 ### How to Use the Extension
 

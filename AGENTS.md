@@ -4,22 +4,22 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
 
 ## 1. Mimari ve Anti-Bloat Sınırları
 
-- **Arayüz:** `egui` / `eframe` (`glow` OpenGL backend) + `egui-phosphor` + `tray-icon` / `muda` kullanılır (Sistem/Açık/Koyu tema ve isteğe bağlı Windows 11 Mica destekli). WebView2, Electron, Tauri, Node runtime veya JVM **eklenmez**.
-- **Ağ & TLS:** `reqwest 0.12` + `native-tls` (Windows Schannel) kullanılır. `gzip`/`brotli` otomatik açma özellikleri, `rustls`/`aws-lc-rs`, `openssl` veya ağır HTTP sunucu crate'leri **açılmaz/eklenmez**.
-- **Kalıcılık:** Tek `rusqlite 0.32` (bundled) bağlantısı, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` ve versiyonlu `PRAGMA user_version` migrasyonları korunur. Chunk başına SQLite yazması veya dosya başına JSON parça deposu **yasaktır**.
+- **Arayüz:** `egui` / `eframe` (`glow` OpenGL backend) + `egui-phosphor` + `tray-icon` / `muda` + sıfır bağımlılıklı çift dil (`app/src/i18n.rs`: Sistem / Türkçe / English) kullanılır (Sistem/Açık/Koyu tema ve isteğe bağlı Windows 11 Mica destekli). WebView2, Electron, Tauri, Node runtime veya JVM **eklenmez**.
+- **Ağ & TLS:** `reqwest 0.12` + `native-tls` (Windows Schannel) ve boş `proxy_url` durumunda Windows sistem/ortam proxy uyumluluğu kullanılır. `gzip`/`brotli` otomatik açma özellikleri, `rustls`/`aws-lc-rs`, `openssl` veya ağır HTTP sunucu crate'leri **açılmaz/eklenmez**.
+- **Kalıcılık:** Tek `rusqlite 0.32` (bundled) bağlantısı, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` ve versiyonlu `PRAGMA user_version = 5` migrasyonları korunur. Chunk başına SQLite yazması veya dosya başına JSON parça deposu **yasaktır**.
 - **IPC:** Tarayıcı ↔ uygulama iletişimi `mdm-native-host` ve Named Pipe (`\\.\pipe\mydownloadmanager`) üzerinden yürütülür. Boşta dinleyen yerel HTTP/TCP portu (localhost sunucusu) **açılmaz**.
-- **Minimal Native Host & Proto:** `proto/` (`mdm-proto`) ve `native-host/` (`mdm-native-host`) yalnızca hafif bağımlılıklar taşır; bunlara `tokio`, `reqwest`, `rusqlite`, `egui` veya `eframe` **eklenmez**.
+- **Minimal Native Host & Proto:** `proto/` (`mdm-proto`) ve `native-host/` (`mdm-native-host`) yalnızca hafif bağımlılıklar taşır (`static_vcruntime` ile); bunlara `tokio`, `reqwest`, `rusqlite`, `egui` veya `eframe` **eklenmez**.
 - **Harici Araçlar:** `ffmpeg`, `yt-dlp` veya `deno` ikilileri repoya veya release paketine **gömülmez**; yalnızca kullanıcı sisteminde veya yönetilen araç klasöründe isteğe bağlı (on-demand) çalıştırılır.
 
 ## 2. İndirme Motoru ve Veri Bütünlüğü Değişmezleri
 
 - **`200`-vs-`206` Koruması:** Sınırlı `Range` isteğine `200 OK` dönülmesi (Segment `0` ve boyutu bilinmeyen `resume` dahil) kesinlikle reddedilir; `SeekFrom::Start(offset)` konumuna baştan gövde yazılarak dosya sessizce bozulamaz.
-- **`Content-Range` ve Doğrulayıcılar:** Her `206` yanıtında başlangıç offset'i ve toplam boyut doğrulanır. UTF-8 dizgilerde sabit byte dilimleme (`s[..6]`) yerine güvenli `.get(..6)` kullanılır. `If-Range` önceliği: güçlü `ETag` → `Last-Modified` → `whole_file_md5` (`#201`); doğrulayıcı yoksa `64 KiB` `verify_overlap_64k` yapılır.
-- **Yazıcı ve Bellek Bütçesi:** Tüm disk yazmaları `mdm-writer` adanmış OS thread'i, çift `File` handle (`seek_write` / `sync_data` ayrı) ve global `64 MiB` `MemoryBudget` (`Semaphore`) üzerinden yürür. `io_poisoned` durumunda yazılmamış/sync edilmemiş offset'ler asla veritabanına commit edilmez.
+- **`Content-Range` ve Doğrulayıcılar:** Her `206` yanıtında başlangıç offset'i ve toplam boyut doğrulanır. UTF-8 dizgilerde sabit byte dilimleme (`s[..6]`) yerine güvenli `.get(..6)` kullanılır. `If-Range` önceliği: güçlü `ETag` → `Last-Modified` → kanonik küçük harf hex `whole_file_md5` (`#201`); doğrulayıcı yoksa `64 KiB` `verify_overlap_64k` yapılır.
+- **Yazıcı ve Bellek Bütçesi:** Tüm disk yazmaları `mdm-writer` adanmış OS thread'i, çift `File` handle (`seek_write` / `sync_data` ayrı) ve global `64 MiB` `MemoryBudget` (`Semaphore`, kısmi küçültmede `permit.split(take)`) üzerinden yürür. `io_poisoned` durumunda yazılmamış/sync edilmemiş offset'ler asla veritabanına commit edilmez.
 - **NTFS Sparse & FAT32/exFAT:** `FSCTL_SET_SPARSE` bayrağı pause/cancel sırasında **asla** temizlenmez; yalnızca tamamlanıp doğrulanan dosyada `clear_sparse_and_finish` çağrılır. FAT32/exFAT üzerinde `PartAllocation` (`512 KiB` adım / `8 MiB` flush) korunur.
-- **Dosya Sahipliği & Çökme Koruması:** Parça dosyası silme işlemleri `parts::OWNERS` üzerinden denetlenir. `DeletePending` durumunda kurtarma (`.saved`) ve rename öncesi `pieces_make_up_file` + checksum kontrolü bozulmaz; checksum uyuşmazlığında mevcut sağlam dosya üzerine yazılmaz.
-- **Dinamik Segmentasyon & Hız Sınırı:** `SegmentTable` içinde `start <= written <= pos <= safe_zone <= end` ve boşluksuz/örtüşmesiz `[0, total)` örtüsü korunur (`app/tests/invariants.rs`). `TailRacer`, hız sınırı açıkken **çalışmaz**. Hız sınırlayıcı görev başına değil, paylaşılan `GcraLimiter` + `u128` aritmetik ile çalışır.
-- **Medya & Akış:** `media::` indirmelerinde hedef uzantı değişince mevcut `.mp4` dosyasını ezmemek için `unique_path` kullanılır; segmentler atomik `.part` → rename ile yazılır; `yt-dlp` yönlendirmesinden sonra `site::cookies_may_go` yeniden uygulanır; `media_hints` temizliği `notify_on_complete` ayarına bağlanmaz.
+- **Dosya Sahipliği & Çökme Koruması:** Parça dosyası silme işlemleri `parts::OWNERS` üzerinden denetlenir. `QueueManager::remove()` tamamlanmış dosyayı diskte korur; kalıcı silme yalnızca `delete_from_disk()` ile yapılır. `DeletePending` durumunda kurtarma (`.saved`) ve rename öncesi `pieces_make_up_file` + checksum kontrolü bozulmaz; checksum uyuşmazlığında mevcut sağlam dosya üzerine yazılmaz.
+- **Dinamik Segmentasyon & Hız Sınırı:** `SegmentTable` içinde `start <= written <= pos <= safe_zone <= end` ve boşluksuz/örtüşmesiz `[0, total)` örtüsü korunur (`app/tests/invariants.rs`). `TailRacer`, hız sınırı açıkken **çalışmaz**. Hız sınırlayıcı görev başına değil, paylaşılan `GcraLimiter` (+ indirme başına opsiyonel limit) ve `u128` aritmetik ile çalışır.
+- **Medya & Akış:** `media::` indirmelerinde HLS `METHOD=AES-128` çözümleme yalnızca **Windows CNG** (`decrypt_aes128_cbc_pkcs7`) ile yapılır (harici kripto crate eklenmez); DASH süre tabanlı `<SegmentTemplate>` ve `<SegmentBase>` desteklenir; hedef uzantı değişince mevcut `.mp4` dosyasını ezmemek için `unique_path` kullanılır; segmentler atomik `.part` → rename ile yazılır; `yt-dlp` yönlendirmesinden sonra `site::cookies_may_go` yeniden uygulanır; `media_hints` temizliği `notify_on_complete` ayarına bağlanmaz.
 - **Async / Kilit Disiplini:** `parking_lot::MutexGuard` hiçbir `.await` noktası boyunca tutulmaz; SQLite ve bloklayıcı dosya I/O işlemleri `spawn_blocking` veya `mdm-writer` kanalında çalışır.
 
 ## 3. Güvenlik, Gizlilik ve Yasal Kurallar
@@ -28,27 +28,31 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
 - **Lisans & Telif:** Proje **`GPL-3.0-or-later`** lisanslıdır. Üçüncü taraf kaynak kodları birebir kopyalanmaz; resmi `LICENSE` metni değiştirilmez.
 - **DRM ve İstismar Yasağı:** `SAMPLE-AES` / `ContentProtection` gibi DRM korumalarını kıran veya atlatan kod **yazılmaz**; bu akışlar açıkça reddedilir.
 - **IPC Güvenliği:** Named Pipe yalnızca geçerli kullanıcı SID'sine (`D:(A;;GA;;;<SID>)`) açılır ve uzak istemcileri reddeder (`PIPE_REJECT_REMOTE_CLIENTS`). Çerçeve boyutu bellek ayrılmadan önce `MAX_IPC_FRAME = 4 MiB` ile sınırlandırılır. `ping`/`hello` yanıtları hiçbir zaman dosya yolu veya `data_dir` döndürmez. `mdm-native-host` gelen çağrıları `caller_allowed` ile doğrular.
-- **Kimlik Bilgisi ve Çerezler:** `Authorization` başlıkları yalnızca RAM'de tutulur (`SensitiveHeaders`), diske yazılmaz. Gizli sekmelerde normal çerez deposuna düşülmez; normal indirme tamamlandığında/iptal edildiğinde `cookies` sütunu temizlenir. `ACCOUNT_LOCK_SITES`, `SameSite=Strict` çapraz site koruması ve `GHSA-p4jr` JSON içe aktarma filtresi (özel komut ve araç yollarını soyma) korunur.
+- **Kimlik Bilgisi ve Çerezler:** `Authorization` başlıkları ve HTTP 401/407 kimlik bilgileri yalnızca RAM'de tutulur (`SensitiveHeaders`), diske yazılmaz. SQLite'ta kalıcı çerezler ve `proxy_url` kimlik bilgileri **Windows DPAPI** (`dpapi:`) ile korunur; dışa aktarmada maskelenir (`redact_proxy_url_credentials`). Çapraz kaynak yönlendirmelerde `Cookie` ve `Authorization` temizlenir. Gizli sekmelerde normal çerez deposuna düşülmez; normal indirme tamamlandığında/iptal edildiğinde `cookies` sütunu temizlenir. `ACCOUNT_LOCK_SITES`, `SameSite=Strict` çapraz site koruması ve `GHSA-p4jr` JSON içe aktarma filtresi (özel komut ve araç yollarını soyma) korunur.
 - **Dosya Adı ve Shell Güvenliği:** `sanitize_filename` (Windows ayrılmış adları `CON..LPT9`, BiDi karakterleri, `MAX_PATH`/200 sınırları, `file_name_stays_inside`) ve `:Zone.Identifier` (Mark of the Web) ADS yazımı atlanmaz. Harici komutlarda `cmd /c` veya `powershell` shell sarmalayıcısı yerine doğrudan `Command::new(exe).args(...)` kullanılır. `yt-dlp` çağrılarında URL'den önce `--` zorunludur.
 
 ## 4. `egui` / `eframe` ve UI Disiplini
 
-- **Gizli/Küçültülmüş Pencere:** Pencere kapatıldığında `ViewportCommand::CancelClose` + Win32 `SW_HIDE` ile tepsiye gizlenir; gizliyken/küçültülmüşken `request_repaint()` çağrılmaz, SQLite okunmaz ve `0%` boşta CPU korunur. Tray tooltip yalnızca `active_summary()` üzerinden adanmış `mdm-tray` thread'inde en fazla 1 Hz ve metin değiştiğinde güncellenir.
-- **Hafif Çizim & Boşta Tasarrufu:** Boşta 60 FPS sürekli çizim döngüsü **açılmaz**; zamanlı `request_repaint_after` yalnızca aktif indirme, güç geri sayımı veya toast bildirimi varken planlanır. Windows 10'da Mica desteklenmiyorsa opak yüzeyler çizilir. Tarayıcı eklentisi popup'ında `backdrop-filter` veya ağır bulanıklık kullanılmaz (RTX VSR/HDR koruması `#369`).
+- **Gizli/Küçültülmüş Pencere:** Pencere kapatıldığında `ViewportCommand::CancelClose` + Win32 `SW_HIDE` ile tepsiye gizlenir; gizliyken/küçültülmüşken `request_repaint()` çağrılmaz, SQLite okunmaz ve `0%` boşta CPU korunur. Tray tooltip yalnızca `active_summary()` üzerinden adanmış `mdm-tray` thread'inde en fazla 1 Hz ve metin değiştiğinde güncellenir; tepsi aksiyonları gizli 0 Hz modunda doğrudan `QueueManager` üzerinde çalışır ve simge Windows görev çubuğu temasına (`is_taskbar_light_theme`) uyum sağlar.
+- **Hafif Çizim & Boşta Tasarrufu:** Boşta 60 FPS sürekli çizim döngüsü **açılmaz**; zamanlı `request_repaint_after` yalnızca aktif indirme, güç geri sayımı veya toast bildirimi varken planlanır. `ITaskbarList3` görev çubuğu ilerleme/hata/duraklatma durumu ve `window_state_json` kalıcılığı korunur; indirme listesi `ScrollArea::show_rows` ile sanallaştırılır. Windows 10'da Mica desteklenmiyorsa opak yüzeyler çizilir. Tarayıcı eklentisi popup'ında **`backdrop-filter:` veya `filter:`** kesinlikle kullanılmaz (RTX VSR/HDR koruması `#369`).
 - **UI Thread:** `eframe::App::ui` içinde ağ, SQLite ağır yazmaları, dosya seçici (`rfd`) veya bloklayıcı dosya I/O yapılmaz; tüm işlemler async runtime'a veya arka plan thread'ine gönderilip `mpsc` kanalıyla sonuç döndürülür.
 
 ## 5. Eklenti ve Protokol Eşgüdümü
 
 - `mdm_proto::CHROMIUM_EXTENSION_ID`, `extension/build.mjs` içindeki sabit RSA-2048 açık anahtarı ve `scripts/*.ps1` içindeki eklenti kimlikleri her zaman birebir eşleşmelidir. Private key asla depoya eklenmez.
-- `extension/src/**` altında yapılan her değişiklikten sonra `node extension/build.mjs` çalıştırılarak `extension/dist/firefox`, `extension/dist/chromium` ve kök Firefox aynası güncel tutulur; ardından `node --test extension/tests/extension.test.mjs` geçirilmelidir.
+- Firefox eklenti kimliği `my-download-manager@aey-dev.github.io` olarak sabitlenir (`mdm_proto::FIREFOX_EXTENSION_IDS` eski `my-download-manager@local` kimliğini de kabul eder); `data_collection_permissions.required = ["none"]` korunur.
+- `extension/src/**` altında yapılan her değişiklikten sonra `node extension/build.mjs` (CRLF → LF normalizasyonlu, dinamik `Cargo.toml` sürüm okumalı) çalıştırılarak `extension/dist/firefox`, `extension/dist/mdm-extension-firefox.xpi`, `extension/dist/chromium` (`key` ile), `extension/dist/chromium-store` (`key` olmadan) ve kök Firefox aynası güncel tutulur; ardından `node --test extension/tests/extension.test.mjs` geçirilmelidir.
+- **AMO Unlisted Otomatik İmzalama:** `WEB_EXT_API_KEY` ve `WEB_EXT_API_SECRET` **yalnızca GitHub Repository Secrets** içinde tutulur; asla repoya veya sohbete yazılmaz. AMO aynı sürüm numarasını (`version`) yalnızca **bir kez** imzalar; her yeni imzalı release için sürüm artırılmalıdır.
 
 ## 6. Derleme, Doğrulama, Release ve Disk Bakımı
 
 - **Zorunlu Doğrulama Kapısı:** Anlamlı her değişiklikten sonra aşağıdaki kontroller yeşil olmalıdır:
   - `cargo clippy --workspace --all-targets -- -D warnings`
-  - `cargo test --workspace`
+  - `cargo clippy --workspace --all-targets --features media -- -D warnings`
+  - `cargo test --workspace` (yerel ortamda `HTTP_PROXY`/`HTTPS_PROXY` loopback test sunucusunu yakalıyorsa `NO_PROXY=127.0.0.1,localhost,::1` ile çalıştırılır)
   - `cargo test --package my-download-manager --features media`
   - `node extension/build.mjs && node --test extension/tests/extension.test.mjs` (eklenti etkilendiyse)
+  - PowerShell betiklerinde (`scripts/*.ps1`, `.github/workflows/*.yml`) çok satırlı regex için **`(?m)`** zorunludur; tüm `scripts/*.ps1` AST sözdizimi kontrolünden geçmelidir.
 - **`target/` ve Disk Kuralları:** `target/`, `app/target/`, `native-host/target/`, `proto/target/` ve `fuzz/target/` klasörleri taranmaz/indekslenmez. Kullanıcı onayı olmadan `cargo clean` çalıştırılmaz; büyük derleme/test turlarından sonra hatırlatılır.
 - **Release ve SmartScreen Hijyeni:** Release ikilileri UPX veya packer ile sıkıştırılmaz. Yayınlar `v*` tag'i ile `.github/workflows/release.yml` üzerinden GitHub Actions'ta derlenir (`SHA256SUMS.txt` + `attest-build-provenance` ile). Yerel geliştirme/kurulum testleri için `scripts/install-app.ps1 -BinDir target\release` kullanılır; `.exe` dosyaları git geçmişine commit edilmez.
 
@@ -62,4 +66,22 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
   1. Tüm değişikliklerin zorunlu doğrulama kapısından (Bölüm 6) ve `scripts/security-check.ps1 -All` denetiminden geçtiğinden ve `main` dalına push edildiğinden emin olunur.
   2. Son tag'den (`git log <last-tag>..HEAD`) düzenli, kategorize edilmiş (Eklenenler / Düzeltilenler / Güvenlik) Türkçe-anlaşılır güncelleme notları hazırlanır.
   3. Beta sürecindeyken pre-release tag'i kullanılır (ör. `v0.1.0-beta.1`; içinde `-` olan tag'ler `.github/workflows/release.yml` tarafından otomatik `Pre-release` işaretlenir). Kararlı sürümde düz `vX.Y.Z` kullanılır.
-  4. Annotated tag oluşturulup (`git tag -a vX.Y.Z-beta.N -m "..."`) push edilerek (`git push origin vX.Y.Z-beta.N`) GitHub Actions release hattı (`SHA256SUMS.txt` + `attest-build-provenance`) tetiklenir.
+  4. Annotated tag oluşturulup (`git tag -a vX.Y.Z-beta.N -m "..."`) push edilerek (`git push origin vX.Y.Z-beta.N`) GitHub Actions release hattı (`SHA256SUMS.txt` + `attest-build-provenance` + AMO imzalı `.xpi`) tetiklenir.
+
+## 8. Güncel Durum (`v0.3.0-beta`) ve İleriye Dönük Kurallar
+
+- **Son durum (`v0.3.0-beta` yayında):**
+  - Masaüstü: Çift dil (`TR / EN`), `ITaskbarList3`, adaptif tepsi simgesi, `window_state_json`, sanallaştırılmış liste, güvenli silme/çıkış onayları, gelişmiş Inspector (satır içi düzenleme + SHA-256/SHA-1/MD5), Zamanlayıcı gün çipleri + düzenleme, Uygulama İçi Eklenti Merkezi, Araçlar/Tanılama/Log Görüntüleyici, isteğe bağlı güncelleme kontrolü.
+  - Motor & Güvenlik: SQLite v5, Windows DPAPI (çerez + `proxy_url`), sistem/ortam proxy uyumluluğu, HTTP 401/407 Basic/Digest Auth, `remove()` vs `delete_from_disk()`, bounded `200`-vs-`206` koruması, HLS `METHOD=AES-128` (Windows CNG), DASH süre tabanlı `<SegmentTemplate>` / `<SegmentBase>`, `yt-dlp` muxing + Deno + `--proxy`, kalite seçici modalı, 144 Rust testi yeşil (`v030_regressions.rs` dahil), 4 yeni fuzz hedefi.
+  - Eklenti & CI: 4 sekmeli popup, `contextMenus`, medya rozeti, `storage.session`, `mdm-extension-firefox-signed.xpi` (AMO Unlisted otomatik imzalı ve yayında), `mdm-extension-chromium.zip` (sideload kalıcı), `mdm-extension-chromium-store.zip` (mağaza hazır, `key` yok), GitHub Actions `checkout@v5` / `setup-node@v5`.
+- **İlerisi için yapılacaklar:**
+  - `http_client_with_opts` içinde loopback adreslerini (`127.0.0.1`, `localhost`, `::1`) sistem/ortam proxy'sinden otomatik muaf tutmak.
+  - `release.yml` içindeki AMO `web-ext sign` adımına (ilk manuel inceleme sonrası timeout riski varsa) dayanıklılık/uyarı stratejisi eklemek.
+  - Gerçek ortam beta saha testleri: Firefox (imzalı `.xpi`, Private / Containers), Chromium MV3, `ffmpeg` / `yt-dlp` / `deno`.
+  - Planlanan özellikler: `MirrorPool` arayüzü, `mdm://` protokol işleyicisi, isteğe bağlı Edge Add-ons (ücretsiz) / Chrome Web Store / AMO Listed yayını.
+- **Kesinlikle yapılmayacaklar:**
+  - WebView2, Electron, Tauri, OpenSSL, `rustls`/`aws-lc-rs`, boşta TCP/HTTP sunucusu veya `backdrop-filter:`/`filter:` (eklenti popup CSS) **eklenmez**.
+  - DRM (`SAMPLE-AES*`, `ContentProtection`) kıran/atlatan kod **yazılmaz**.
+  - `WEB_EXT_API_KEY`, `WEB_EXT_API_SECRET`, özel anahtarlar, `.exe`, `.xpi` (`extension/dist/*.xpi`) veya kişisel yollar repoya **commit edilmez**.
+  - Aynı sürüm numarası (`Cargo.toml` `version`) ile AMO'ya ikinci kez imzalama gönderilmez; her imzalı release'de sürüm artırılır.
+  - Kullanıcı onayı olmadan `cargo clean` çalıştırılmaz; `git commit`/`git push` öncesinde `scripts/security-check.ps1` **asla** atlanmaz.
