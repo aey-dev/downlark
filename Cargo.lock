@@ -2246,16 +2246,17 @@ dependencies = [
 
 [[package]]
 name = "mdm-native-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mdm-proto",
  "serde_json",
  "static_vcruntime",
+ "winresource",
 ]
 
 [[package]]
 name = "mdm-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2360,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "my-download-manager"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2386,6 +2387,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "single-instance",
+ "static_vcruntime",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",

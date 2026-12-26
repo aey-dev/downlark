@@ -50,3 +50,31 @@ path = "fuzz_targets/dash_manifest.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "digest_challenge"
+path = "fuzz_targets/digest_challenge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_date"
+path = "fuzz_targets/http_date.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "curl_parse"
+path = "fuzz_targets/curl_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wildcard"
+path = "fuzz_targets/wildcard.rs"
+test = false
+doc = false
+bench = false

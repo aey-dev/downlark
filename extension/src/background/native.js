@@ -8,6 +8,7 @@ import {
 } from "../shared/constants.js";
 
 const WATCHDOG_ALARM = "mdm-watchdog";
+const IDLE_PORT_CLOSE_MS = 60000;
 
 export function createNativeClient({
   runtime,
@@ -16,8 +17,10 @@ export function createNativeClient({
   extensionVersion = EXTENSION_VERSION,
   prefix = Math.random().toString(36).slice(2, 8),
   onStatusChange = null,
+  onRulesSync = null,
 }) {
   let port = null;
+  let idleTimer = null;
   let seq = 0;
   let backoffUntil = 0;
   let connected = false;
@@ -27,7 +30,7 @@ export function createNativeClient({
   let lastSeenAt = 0;
   const pending = new Map();
 
-  function setBadge(isError) {
+  function setErrorBadge(isError) {
     if (!action) return;
     try {
       if (isError) {
@@ -42,6 +45,30 @@ export function createNativeClient({
     } catch {
       // Badge API unavailable in some contexts.
     }
+  }
+
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleIdleClose() {
+    clearIdleTimer();
+    if (!port || pending.size > 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (port && pending.size === 0) {
+        const closing = port;
+        port = null;
+        try {
+          closing.disconnect();
+        } catch {
+          // Ignore disconnect error.
+        }
+      }
+    }, IDLE_PORT_CLOSE_MS);
   }
 
   function emitStatus() {
@@ -80,8 +107,15 @@ export function createNativeClient({
     }
     if (reply && reply.rules && typeof reply.rules === "object") {
       lastRules = reply.rules;
+      if (typeof onRulesSync === "function") {
+        try {
+          onRulesSync(reply.rules);
+        } catch {
+          // Ignore sync callback errors.
+        }
+      }
     }
-    setBadge(false);
+    setErrorBadge(false);
     emitStatus();
   }
 
@@ -91,11 +125,21 @@ export function createNativeClient({
     if (triggerBackoff) {
       backoffUntil = Date.now() + MISSING_HOST_BACKOFF_MS;
     }
-    setBadge(true);
+    setErrorBadge(true);
     emitStatus();
   }
 
+  function handleReplyOutcome(reply) {
+    if (reply && reply.ok === true) {
+      markSuccess(reply);
+    } else {
+      const reason = reply && reply.error ? reply.error : "native_error";
+      markFailure(reason, false);
+    }
+  }
+
   function failAllPending(reason) {
+    clearIdleTimer();
     for (const [, entry] of pending) {
       clearTimeout(entry.timer);
       entry.resolve(null);
@@ -116,16 +160,18 @@ export function createNativeClient({
     } else if (pending.size > 0) {
       key = pending.keys().next().value;
     }
-    markSuccess(reply);
+    handleReplyOutcome(reply);
     if (key !== null) {
       const entry = pending.get(key);
       pending.delete(key);
       clearTimeout(entry.timer);
       entry.resolve(reply);
     }
+    scheduleIdleClose();
   }
 
   function ensurePort() {
+    clearIdleTimer();
     if (port) return port;
     if (!runtime || typeof runtime.connectNative !== "function") return null;
     try {
@@ -133,6 +179,7 @@ export function createNativeClient({
       port = created;
       created.onMessage.addListener(handlePortMessage);
       created.onDisconnect.addListener(() => {
+        clearIdleTimer();
         const errMsg = (runtime.lastError && runtime.lastError.message) || "disconnected";
         if (port === created) port = null;
         failAllPending(errMsg);
@@ -166,7 +213,7 @@ export function createNativeClient({
         Promise.resolve(runtime.sendNativeMessage(HOST, message))
           .then((reply) => {
             if (reply && typeof reply === "object") {
-              markSuccess(reply);
+              handleReplyOutcome(reply);
               finish(reply);
             } else {
               markFailure("empty_reply", false);
@@ -217,6 +264,7 @@ export function createNativeClient({
         settled = true;
         pending.delete(requestId);
         clearTimeout(timer);
+        scheduleIdleClose();
         resolve(value);
       };
       const timer = setTimeout(() => {
@@ -248,21 +296,26 @@ export function createNativeClient({
     );
   }
 
-  function startWatchdog() {
-    if (!alarms || typeof alarms.create !== "function" || !alarms.onAlarm) return;
+  function handleAlarm(alarm) {
+    if (alarm && alarm.name === WATCHDOG_ALARM) {
+      probeHello({ forceProbe: true }).catch(() => {});
+    }
+  }
+
+  function startWatchdog({ registerListener = true } = {}) {
+    if (!alarms || typeof alarms.create !== "function") return;
     try {
       alarms.create(WATCHDOG_ALARM, { periodInMinutes: WATCHDOG_PERIOD_MINUTES });
-      alarms.onAlarm.addListener((alarm) => {
-        if (alarm && alarm.name === WATCHDOG_ALARM) {
-          probeHello({ forceProbe: true }).catch(() => {});
-        }
-      });
+      if (registerListener && alarms.onAlarm && typeof alarms.onAlarm.addListener === "function") {
+        alarms.onAlarm.addListener(handleAlarm);
+      }
     } catch {
       // Ignore alarms failure in restricted environments.
     }
   }
 
   function close() {
+    clearIdleTimer();
     if (port) {
       try {
         port.disconnect();
@@ -277,6 +330,7 @@ export function createNativeClient({
   return {
     send,
     probeHello,
+    handleAlarm,
     startWatchdog,
     getStatus,
     nextRequestId,

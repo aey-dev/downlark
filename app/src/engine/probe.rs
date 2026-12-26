@@ -322,31 +322,9 @@ pub fn extract_strong_etag(raw: &str) -> Option<String> {
     }
 }
 
-/// Extracts a whole-file MD5 value from `x-ms-blob-content-md5` or `x-goog-hash`.
+/// Extracts a normalized lowercase hex whole-file MD5 from `x-ms-blob-content-md5` or `x-goog-hash`.
 pub fn extract_whole_file_md5(headers: &HeaderMap) -> Option<String> {
-    if let Some(val) = headers
-        .get("x-ms-blob-content-md5")
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    for val in headers.get_all("x-goog-hash").iter() {
-        if let Ok(text) = val.to_str() {
-            for part in text.split(',') {
-                let p = part.trim();
-                if let Some(rest) = p.strip_prefix("md5=") {
-                    let md5 = rest.trim();
-                    if !md5.is_empty() {
-                        return Some(md5.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
+    super::checksum::extract_whole_file_md5(headers)
 }
 
 /// Parses an HTTP `Content-Range` header value (e.g. `bytes 0-99/100`, `0-5/*`).
@@ -411,17 +389,22 @@ pub fn parse_content_range(headers: &HeaderMap) -> Option<ContentRange> {
 
 /// Validates a ranged download response against expected offset, total length,
 /// strong ETag, and whole-file MD5 checksum.
-pub fn validate_partial_response(
+///
+/// When `bounded_request` is `true` (e.g. `Range: bytes=0-N`), `200 OK` is strictly rejected
+/// even if `requested_start == 0` so servers ignoring bounded ranges never corrupt segments.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_partial_response_bounded(
     status: u16,
     headers: &HeaderMap,
     requested_start: u64,
+    bounded_request: bool,
     expected_total: Option<u64>,
     expected_strong_etag: Option<&str>,
     expected_whole_md5: Option<&str>,
     allow_mirror_etag_diff: bool,
 ) -> Result<PartialCheck, EngineError> {
     if status == 200 {
-        if requested_start > 0 {
+        if requested_start > 0 || bounded_request {
             return Err(EngineError::Message(
                 "Sunucu Range isteğini yok saydı".into(),
             ));
@@ -466,18 +449,17 @@ pub fn validate_partial_response(
     })?;
     if cr.start != requested_start {
         return Err(EngineError::Message(format!(
-            "Beklenmeyen Content-Range başlangıcı: beklenen {requested_start}, gelen {}",
+            "Content-Range başlangıç offset'i uyuşmuyor (beklenen {requested_start}, gelen {})",
             cr.start
         )));
     }
-    if let (Some(exp_total), Some(got_total)) = (expected_total, cr.total) {
-        if exp_total != got_total {
+    if let (Some(exp), Some(got)) = (expected_total, cr.total) {
+        if exp != got {
             return Err(EngineError::Message(format!(
-                "Dosya boyutu değişti: beklenen {exp_total}, gelen {got_total}"
+                "Dosya boyutu uyuşmuyor (beklenen {exp}, gelen {got})"
             )));
         }
     }
-
     let resp_md5 = extract_whole_file_md5(headers);
     if let (Some(exp), Some(got)) = (expected_whole_md5, resp_md5.as_deref()) {
         if exp != got {
@@ -486,7 +468,6 @@ pub fn validate_partial_response(
             ));
         }
     }
-
     let resp_strong = headers
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
@@ -502,10 +483,9 @@ pub fn validate_partial_response(
         }
         _ => false,
     };
-
     let is_short_continuation = expected_total
-        .map(|t| cr.end.saturating_add(1) < t)
-        .unwrap_or(false);
+        .or(cr.total)
+        .is_some_and(|tot| tot > 0 && cr.end + 1 < tot);
 
     Ok(PartialCheck {
         range: Some(cr),
@@ -513,6 +493,27 @@ pub fn validate_partial_response(
         is_short_continuation,
         etag_mismatch,
     })
+}
+
+pub fn validate_partial_response(
+    status: u16,
+    headers: &HeaderMap,
+    requested_start: u64,
+    expected_total: Option<u64>,
+    expected_strong_etag: Option<&str>,
+    expected_whole_md5: Option<&str>,
+    allow_mirror_etag_diff: bool,
+) -> Result<PartialCheck, EngineError> {
+    validate_partial_response_bounded(
+        status,
+        headers,
+        requested_start,
+        false,
+        expected_total,
+        expected_strong_etag,
+        expected_whole_md5,
+        allow_mirror_etag_diff,
+    )
 }
 
 #[cfg(test)]
@@ -558,11 +559,14 @@ mod tests {
         h.insert("x-goog-hash", HeaderValue::from_static("crc32c=aaaa, md5=1B2M2Y8AsgTpgAmY7PhCfg=="));
         assert_eq!(
             extract_whole_file_md5(&h),
-            Some("1B2M2Y8AsgTpgAmY7PhCfg==".into())
+            Some("d41d8cd98f00b204e9800998ecf8427e".into())
         );
 
-        h.insert("x-ms-blob-content-md5", HeaderValue::from_static("deadbeef=="));
-        assert_eq!(extract_whole_file_md5(&h), Some("deadbeef==".into()));
+        h.insert("x-ms-blob-content-md5", HeaderValue::from_static("XrY7u+Ae7tCTyyK7j1rNww=="));
+        assert_eq!(
+            extract_whole_file_md5(&h),
+            Some("5eb63bbbe01eeed093cb22bb8f5acdc3".into())
+        );
     }
 
     #[test]

@@ -635,4 +635,79 @@ describe("build artifacts: dist/firefox, dist/chromium, root mirror, CSS rules",
     assert.equal(/\bbackdrop-filter\s*:/i.test(css), false, "popup.css must not use backdrop-filter");
     assert.equal(/(^|[;\s{])filter\s*:/i.test(css), false, "popup.css must not use filter");
   });
+
+  it("emits .xpi, chromium-store without key, icons, and _locales", () => {
+    const xpiPath = path.join(EXT_DIR, "dist", "mdm-extension-firefox.xpi");
+    assert.ok(fs.existsSync(xpiPath), "mdm-extension-firefox.xpi missing");
+    assert.ok(fs.statSync(xpiPath).size > 1000, ".xpi looks unexpectedly small");
+
+    const storeManifest = JSON.parse(
+      fs.readFileSync(path.join(EXT_DIR, "dist", "chromium-store", "manifest.json"), "utf8")
+    );
+    assert.equal("key" in storeManifest, false, "chromium-store manifest must omit key");
+    assert.equal(storeManifest.default_locale, "en");
+    assert.ok(fs.existsSync(path.join(EXT_DIR, "dist", "chromium-store", "icons", "icon-128.png")));
+    assert.ok(fs.existsSync(path.join(EXT_DIR, "dist", "chromium-store", "_locales", "tr", "messages.json")));
+    assert.ok(fs.existsSync(path.join(EXT_DIR, "dist", "chromium-store", "_locales", "en", "messages.json")));
+  });
+});
+
+describe("v0.3.0 helpers: i18n, 206 MP4 rule, link classification, cross-origin redirect strip", () => {
+  it("resolves TR/EN strings cleanly", async () => {
+    const { getStrings, resolveLang } = await import("../src/shared/i18n.js");
+    assert.equal(resolveLang("tr"), "tr");
+    assert.equal(resolveLang("en"), "en");
+    assert.equal(getStrings("tr").tabSettings, "Ayarlar");
+    assert.equal(getStrings("en").tabSettings, "Settings");
+  });
+
+  it("ignores mid-file 206 MP4 range seeks and classifies links", async () => {
+    const rules = await import("../src/shared/rules.js");
+    assert.equal(
+      rules.requestVerdict({
+        url: "https://cdn.test/video.mp4",
+        contentType: "video/mp4",
+        resourceType: "media",
+        statusCode: 206,
+        contentRange: "bytes 1048576-2097151/10000000",
+      }),
+      false
+    );
+    assert.equal(
+      rules.requestVerdict({
+        url: "https://cdn.test/video.mp4",
+        contentType: "video/mp4",
+        resourceType: "media",
+        statusCode: 206,
+        contentRange: "bytes 0-1048575/10000000",
+      }),
+      true
+    );
+    assert.equal(rules.classifyLinkCategory("https://ex.test/movie.mkv"), "video");
+    assert.equal(rules.classifyLinkCategory("https://ex.test/archive.zip"), "archive");
+    assert.equal(rules.isLikelyDownloadUrl("https://ex.test/about", "a"), false);
+    assert.equal(rules.isLikelyDownloadUrl("https://ex.test/setup.exe", "a"), true);
+    assert.equal(rules.qualityLabelFromUrl("https://cdn.test/stream_1080p.m3u8"), "1080p");
+  });
+
+  it("strips Cookie and Authorization on cross-origin redirect in RequestCache", () => {
+    const cache = new RequestCache();
+    cache.recordSendHeaders({
+      requestId: "r-xorigin",
+      url: "https://a.example/download",
+      requestHeaders: [
+        { name: "Cookie", value: "sid=secret" },
+        { name: "Authorization", value: "Bearer tok" },
+      ],
+    });
+    cache.recordRedirect({
+      requestId: "r-xorigin",
+      url: "https://a.example/download",
+      redirectUrl: "https://b.cdn.example/file.bin",
+    });
+    const entry = cache.getByUrl("https://b.cdn.example/file.bin");
+    assert.ok(entry);
+    assert.equal(entry.cookie, "");
+    assert.equal(entry.authorization, "");
+  });
 });

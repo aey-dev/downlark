@@ -1,11 +1,12 @@
 ﻿param(
-  [string]$BinDir = ""
+  [string]$BinDir = "",
+  [string[]]$ExtraChromiumIds = @()
 )
 
 $ErrorActionPreference = "Stop"
 
 $HostName = "com.mydownloadmanager.host"
-$FirefoxExtId = "my-download-manager@local"
+$FirefoxExtIds = @("my-download-manager@aey-dev.github.io", "my-download-manager@local")
 $ChromiumExtId = "clfbglfpfmgfdfkpkdbakicjbbhjpeen"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -56,12 +57,21 @@ New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
 $firefoxManifestPath = Join-Path $manifestDir "$HostName.json"
 $chromiumManifestPath = Join-Path $manifestDir "$HostName.chromium.json"
 
+$origins = @("chrome-extension://$ChromiumExtId/")
+foreach ($cid in $ExtraChromiumIds) {
+  $trimmed = $cid.Trim().ToLowerInvariant()
+  if ($trimmed -match '^[a-p]{32}$') {
+    $origin = "chrome-extension://$trimmed/"
+    if ($origins -notcontains $origin) { $origins += $origin }
+  }
+}
+
 $firefoxManifest = [ordered]@{
   name = $HostName
   description = "My Download Manager native messaging host"
   path = $hostSrc
   type = "stdio"
-  allowed_extensions = @($FirefoxExtId)
+  allowed_extensions = $FirefoxExtIds
 } | ConvertTo-Json -Depth 4
 
 $chromiumManifest = [ordered]@{
@@ -69,19 +79,29 @@ $chromiumManifest = [ordered]@{
   description = "My Download Manager native messaging host"
   path = $hostSrc
   type = "stdio"
-  allowed_origins = @("chrome-extension://$ChromiumExtId/")
+  allowed_origins = $origins
 } | ConvertTo-Json -Depth 4
 
 Write-Utf8NoBom -Path $firefoxManifestPath -Content $firefoxManifest
 Write-Utf8NoBom -Path $chromiumManifestPath -Content $chromiumManifest
 
-Set-RegistryDefault -RegPath "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName" -Value $firefoxManifestPath
+$firefoxKeys = @(
+  "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\LibreWolf\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Waterfox\NativeMessagingHosts\$HostName"
+)
+foreach ($key in $firefoxKeys) {
+  Set-RegistryDefault -RegPath $key -Value $firefoxManifestPath
+}
 
 $chromiumKeys = @(
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-  "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName"
+  "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\BraveSoftware\Brave-Browser-Beta\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\BraveSoftware\Brave-Browser-Nightly\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Vivaldi\NativeMessagingHosts\$HostName"
 )
 foreach ($key in $chromiumKeys) {
   Set-RegistryDefault -RegPath $key -Value $chromiumManifestPath
@@ -96,5 +116,5 @@ Write-Host "  firefox manifest: $firefoxManifestPath"
 Write-Host "  chrome manifest:  $chromiumManifestPath"
 Write-Host "  host:             $hostSrc"
 if (Test-Path $appSrc) { Write-Host "  app:              $appSrc" }
-Write-Host "Firefox eklentisi:  $root\extension\dist\firefox\manifest.json (veya $root\extension\manifest.json)"
+Write-Host "Firefox eklentisi:  $root\extension\dist\mdm-extension-firefox.xpi"
 Write-Host "Chromium eklentisi: $root\extension\dist\chromium"

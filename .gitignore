@@ -3,7 +3,8 @@ target/
 **/target/
 
 # Staging & release packages
-dist/
+/dist/
+extension/dist/*.xpi
 release-assets/
 *.exe
 *.pdb
@@ -16,6 +17,7 @@ release-assets/
 .agent/
 .vscode/
 .idea/
+.gemini/
 
 # Runtime data, logs & temp files
 data/

@@ -142,10 +142,12 @@ fn system_search_dirs() -> Vec<PathBuf> {
 }
 
 /// Builds hardened `yt-dlp` JSON-resolution arguments, always placing `--` before the URL.
+/// Cookies are passed via a temporary Netscape cookie file (`--cookies`) instead of argv headers.
 pub fn build_ytdlp_resolve_args(
     url: &str,
     deno_path: Option<&Path>,
-    cookies_header: Option<&str>,
+    cookies_file: Option<&Path>,
+    proxy_url: Option<&str>,
     user_agent: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -158,9 +160,13 @@ pub fn build_ytdlp_resolve_args(
         args.push("--js-runtimes".to_string());
         args.push(format!("deno:{}", deno.to_string_lossy()));
     }
-    if let Some(cookie) = cookies_header.filter(|c| !c.trim().is_empty() && is_header_safe(c)) {
-        args.push("--add-header".to_string());
-        args.push(format!("Cookie:{cookie}"));
+    if let Some(cfile) = cookies_file.filter(|p| !p.as_os_str().is_empty()) {
+        args.push("--cookies".to_string());
+        args.push(cfile.to_string_lossy().into_owned());
+    }
+    if let Some(proxy) = proxy_url.filter(|p| !p.trim().is_empty() && is_header_safe(p)) {
+        args.push("--proxy".to_string());
+        args.push(proxy.trim().to_string());
     }
     if let Some(ua) = user_agent.filter(|u| !u.trim().is_empty() && is_header_safe(u)) {
         args.push("--user-agent".to_string());
@@ -170,6 +176,59 @@ pub fn build_ytdlp_resolve_args(
     args.push("--".to_string());
     args.push(url.to_string());
     args
+}
+
+/// Writes a Netscape-format cookie file for a single `url` host so `yt-dlp` never exposes cookies in CLI argv.
+pub fn write_netscape_cookies_file(path: &Path, target_url: &str, cookie_header: &str) -> io::Result<()> {
+    let domain = url::Url::parse(target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    if domain.is_empty() {
+        return Ok(());
+    }
+    let secure = if target_url.trim_start().to_ascii_lowercase().starts_with("https://") {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+    let mut body = String::from("# Netscape HTTP Cookie File\n");
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        let Some((name, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if !name.is_empty() && is_header_safe(name) && is_header_safe(val) {
+            body.push_str(&format!("{domain}\tFALSE\t/\t{secure}\t0\t{name}\t{val}\n"));
+        }
+    }
+    fs::write(path, body)
+}
+
+/// Probes an external tool's `--version` / `-version` first line.
+pub fn probe_tool_version(kind: ToolKind, path: &Path) -> Option<String> {
+    let flag = match kind {
+        ToolKind::Ffmpeg => "-version",
+        ToolKind::YtDlp | ToolKind::Deno => "--version",
+    };
+    let mut cmd = Command::new(path);
+    cmd.arg(flag);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .next()
+        .map(|l| l.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty())
 }
 
 fn is_header_safe(s: &str) -> bool {
@@ -447,7 +506,8 @@ mod tests {
         let args = build_ytdlp_resolve_args(
             "-evil-flag-looking-url",
             Some(Path::new("C:\\tools\\deno.exe")),
-            Some("a=1"),
+            Some(Path::new("C:\\tmp\\cookies.txt")),
+            Some("http://127.0.0.1:8080"),
             Some("UA/1.0"),
         );
         let len = args.len();

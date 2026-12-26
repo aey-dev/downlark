@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
@@ -104,6 +105,265 @@ pub enum HlsPlaylist {
         segments: Vec<HlsSegment>,
         single_file_byterange: Option<String>,
     },
+}
+
+/// Decodes an ISO-8601 duration string such as `PT1H2M3.5S` into seconds.
+pub fn parse_iso8601_duration(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let rest = s.strip_prefix("PT").or_else(|| s.strip_prefix("pt"))?;
+    let mut num = String::new();
+    let mut total = 0.0f64;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+        } else {
+            let val: f64 = num.parse().ok()?;
+            num.clear();
+            match ch.to_ascii_uppercase() {
+                'H' => total += val * 3600.0,
+                'M' => total += val * 60.0,
+                'S' => total += val,
+                _ => return None,
+            }
+        }
+    }
+    if total > 0.0 { Some(total) } else { None }
+}
+
+/// Parses an HLS `#EXT-X-KEY` `IV` attribute (`0x...`) or derives the RFC 8216 §5.2
+/// default 128-bit big-endian IV from `media_sequence + seg_index`.
+pub fn resolve_hls_aes128_iv(iv_hex: Option<&str>, media_sequence: u64, seg_index: u64) -> [u8; 16] {
+    if let Some(raw) = iv_hex {
+        let stripped = raw
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| raw.trim().strip_prefix("0X"))
+            .unwrap_or(raw.trim());
+        let padded = if stripped.len() < 32 {
+            format!("{:0>32}", stripped)
+        } else {
+            stripped[stripped.len() - 32..].to_string()
+        };
+        if let Ok(bytes) = hex::decode(&padded) {
+            if bytes.len() == 16 {
+                let mut out = [0u8; 16];
+                out.copy_from_slice(&bytes);
+                return out;
+            }
+        }
+    }
+    let seq = media_sequence.saturating_add(seg_index);
+    let mut out = [0u8; 16];
+    out[8..16].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+/// Decrypts an HLS `METHOD=AES-128` segment using Windows CNG (`BCryptDecrypt`).
+pub fn decrypt_hls_aes128_segment(
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, MediaError> {
+    crate::platform::decrypt_aes128_cbc_pkcs7(key, iv, ciphertext)
+        .map_err(MediaError::InvalidFormat)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaVideoOption {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub bandwidth: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub codecs: Option<String>,
+    pub audio_group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaAudioOption {
+    pub id: String,
+    pub label: String,
+    pub language: Option<String>,
+    pub url: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSubtitleOption {
+    pub label: String,
+    pub language: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInspection {
+    pub kind: String, // "hls" | "dash" | "ytdlp"
+    pub title: Option<String>,
+    pub video_options: Vec<MediaVideoOption>,
+    pub audio_options: Vec<MediaAudioOption>,
+    pub subtitle_options: Vec<MediaSubtitleOption>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSelection {
+    pub media_kind: Option<String>,
+    pub video_id: Option<String>,
+    pub video_url: Option<String>,
+    pub audio_id: Option<String>,
+    pub audio_url: Option<String>,
+    pub download_subtitles: bool,
+    pub subtitle_langs: Vec<String>,
+}
+
+pub fn inspect_hls_manifest(body: &str, base_url: &str) -> Result<MediaInspection, MediaError> {
+    let parsed = parse_hls(body, base_url)?;
+    match parsed {
+        HlsPlaylist::Master { variants, tracks } => {
+            let mut video_options: Vec<MediaVideoOption> = variants
+                .into_iter()
+                .enumerate()
+                .map(|(idx, v)| {
+                    let res = match (v.width, v.height) {
+                        (Some(w), Some(h)) => format!("{h}p ({w}x{h})"),
+                        (None, Some(h)) => format!("{h}p"),
+                        _ => v.name.clone().unwrap_or_else(|| format!("Stream #{}", idx + 1)),
+                    };
+                    let label = match v.bandwidth {
+                        Some(bw) if bw > 0 => format!("{res} · {:.1} Mbps", bw as f64 / 1_000_000.0),
+                        _ => res,
+                    };
+                    MediaVideoOption {
+                        id: format!("v{idx}"),
+                        label,
+                        url: v.url,
+                        bandwidth: v.bandwidth,
+                        width: v.width,
+                        height: v.height,
+                        codecs: v.codecs,
+                        audio_group: v.audio_group,
+                    }
+                })
+                .collect();
+            video_options.sort_by(|a, b| {
+                (b.height.unwrap_or(0), b.bandwidth.unwrap_or(0))
+                    .cmp(&(a.height.unwrap_or(0), a.bandwidth.unwrap_or(0)))
+            });
+            let audio_options = tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.media_type.eq_ignore_ascii_case("AUDIO"))
+                .map(|(idx, t)| MediaAudioOption {
+                    id: format!("a{idx}"),
+                    label: t
+                        .name
+                        .clone()
+                        .or_else(|| t.language.clone())
+                        .unwrap_or_else(|| format!("Audio #{}", idx + 1)),
+                    language: t.language.clone(),
+                    url: t.url.clone(),
+                    is_default: t.is_default,
+                })
+                .collect();
+            let subtitle_options = tracks
+                .iter()
+                .filter(|t| t.media_type.eq_ignore_ascii_case("SUBTITLES"))
+                .map(|t| MediaSubtitleOption {
+                    label: t
+                        .name
+                        .clone()
+                        .or_else(|| t.language.clone())
+                        .unwrap_or_else(|| "Subtitles".into()),
+                    language: t.language.clone(),
+                    url: t.url.clone(),
+                })
+                .collect();
+            Ok(MediaInspection {
+                kind: "hls".into(),
+                title: None,
+                video_options,
+                audio_options,
+                subtitle_options,
+            })
+        }
+        HlsPlaylist::Media { .. } => Ok(MediaInspection {
+            kind: "hls".into(),
+            title: None,
+            video_options: vec![MediaVideoOption {
+                id: "default".into(),
+                label: "Default stream".into(),
+                url: base_url.into(),
+                bandwidth: None,
+                width: None,
+                height: None,
+                codecs: None,
+                audio_group: None,
+            }],
+            audio_options: Vec::new(),
+            subtitle_options: Vec::new(),
+        }),
+    }
+}
+
+pub fn inspect_dash_manifest(xml: &str, base_url: &str) -> Result<MediaInspection, MediaError> {
+    let parsed = parse_dash(xml, base_url)?;
+    let mut video_options = Vec::new();
+    let mut audio_options = Vec::new();
+    for rep in parsed.representations {
+        let is_audio = rep
+            .mime_type
+            .as_deref()
+            .is_some_and(|m| m.starts_with("audio/"));
+        if is_audio {
+            let label = match rep.bandwidth {
+                Some(bw) => format!("{} · {} kbps", rep.id, bw / 1000),
+                None => rep.id.clone(),
+            };
+            audio_options.push(MediaAudioOption {
+                id: rep.id,
+                label,
+                language: None,
+                url: None,
+                is_default: false,
+            });
+        } else {
+            let res = match (rep.width, rep.height) {
+                (Some(w), Some(h)) => format!("{h}p ({w}x{h})"),
+                (None, Some(h)) => format!("{h}p"),
+                _ => rep.id.clone(),
+            };
+            let label = match rep.bandwidth {
+                Some(bw) if bw > 0 => format!("{res} · {:.1} Mbps", bw as f64 / 1_000_000.0),
+                _ => res,
+            };
+            video_options.push(MediaVideoOption {
+                id: rep.id,
+                label,
+                url: base_url.into(),
+                bandwidth: rep.bandwidth,
+                width: rep.width,
+                height: rep.height,
+                codecs: rep.codecs,
+                audio_group: None,
+            });
+        }
+    }
+    video_options.sort_by(|a, b| {
+        (b.height.unwrap_or(0), b.bandwidth.unwrap_or(0))
+            .cmp(&(a.height.unwrap_or(0), a.bandwidth.unwrap_or(0)))
+    });
+    Ok(MediaInspection {
+        kind: "dash".into(),
+        title: None,
+        video_options,
+        audio_options,
+        subtitle_options: Vec::new(),
+    })
 }
 
 /// Copies the query string from `base_url` onto `resolved` ONLY when `resolved` has no query
@@ -479,18 +739,28 @@ pub fn parse_dash(xml: &str, base_url: &str) -> Result<DashManifest, MediaError>
     }
 
     let mpd_base = apply_base_url(base_url, &root);
+    let mpd_duration = root
+        .attr("mediaPresentationDuration")
+        .and_then(parse_iso8601_duration);
     let mut representations = Vec::new();
     let mut total_url_bytes = 0usize;
 
     for period in root.children_named("Period") {
         let period_base = apply_base_url(&mpd_base, period);
+        let period_duration = period
+            .attr("duration")
+            .and_then(parse_iso8601_duration)
+            .or(mpd_duration);
+        let period_template = period.child("SegmentTemplate");
+        let period_list = period.child("SegmentList");
+
         for adapt in period.children_named("AdaptationSet") {
             if adapt.child("ContentProtection").is_some() {
                 return Err(MediaError::DrmProtected("DASH ContentProtection".into()));
             }
             let adapt_base = apply_base_url(&period_base, adapt);
-            let adapt_template = adapt.child("SegmentTemplate");
-            let adapt_list = adapt.child("SegmentList");
+            let adapt_template = adapt.child("SegmentTemplate").or(period_template);
+            let adapt_list = adapt.child("SegmentList").or(period_list);
 
             for rep in adapt.children_named("Representation") {
                 if rep.child("ContentProtection").is_some() {
@@ -517,9 +787,20 @@ pub fn parse_dash(xml: &str, base_url: &str) -> Result<DashManifest, MediaError>
                     .map(str::to_string);
 
                 let (init_url, segs) = if let Some(tpl) = rep.child("SegmentTemplate").or(adapt_template) {
-                    expand_segment_template(tpl, &rep_base, &rep_id, bw)?
+                    expand_segment_template(tpl, &rep_base, &rep_id, bw, period_duration)?
                 } else if let Some(list) = rep.child("SegmentList").or(adapt_list) {
                     expand_segment_list(list, &rep_base)?
+                } else if let Some(sb) = rep.child("SegmentBase") {
+                    let init_br = sb.child("Initialization").and_then(|n| n.attr("range")).and_then(parse_dash_range);
+                    let index_br = sb.attr("indexRange").and_then(parse_dash_range);
+                    let _ = (init_br, index_br);
+                    (
+                        None,
+                        vec![DashSegment {
+                            url: rep_base.clone(),
+                            byte_range: None,
+                        }],
+                    )
                 } else {
                     (
                         None,
@@ -572,6 +853,7 @@ fn expand_segment_template(
     base_url: &str,
     rep_id: &str,
     bandwidth: Option<u64>,
+    period_duration_secs: Option<f64>,
 ) -> Result<(Option<String>, Vec<DashSegment>), MediaError> {
     let init_url = tpl.attr("initialization").map(|pat| {
         let sub = replace_dash_vars(pat, rep_id, bandwidth, None, None);
@@ -620,11 +902,37 @@ fn expand_segment_template(
             }
         }
     } else {
-        let rel = replace_dash_vars(media_pat, rep_id, bandwidth, Some(start_number), Some(0));
-        segments.push(DashSegment {
-            url: resolve_media_url(base_url, &rel),
-            byte_range: None,
-        });
+        // Duration-based VOD SegmentTemplate: compute count from mediaPresentationDuration / (duration/timescale).
+        let timescale: f64 = tpl
+            .attr("timescale")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(1.0);
+        let seg_dur: Option<f64> = tpl
+            .attr("duration")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v > 0.0);
+        let count: u64 = match (period_duration_secs, seg_dur) {
+            (Some(total_s), Some(dur)) => {
+                let seg_s = dur / timescale;
+                if seg_s > 0.0 {
+                    ((total_s / seg_s).ceil() as u64).clamp(1, MAX_SEGMENTS as u64)
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        };
+        let dur_ticks = seg_dur.map(|d| d as u64).unwrap_or(0);
+        for offset in 0..count {
+            let num = start_number.saturating_add(offset);
+            let time = offset.saturating_mul(dur_ticks);
+            let rel = replace_dash_vars(media_pat, rep_id, bandwidth, Some(num), Some(time));
+            segments.push(DashSegment {
+                url: resolve_media_url(base_url, &rel),
+                byte_range: None,
+            });
+        }
     }
 
     Ok((init_url, segments))

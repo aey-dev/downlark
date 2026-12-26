@@ -84,8 +84,18 @@ export class RequestCache {
       existing.expiresAt = now + this.ttlMs;
       if (details.redirectUrl) {
         existing.lastRedirectUrl = details.redirectUrl;
+        let crossOrigin = true;
+        try {
+          crossOrigin = new URL(details.url).origin !== new URL(details.redirectUrl).origin;
+        } catch {
+          crossOrigin = true;
+        }
+        // Never carry Cookie/Authorization captured for origin A over to a cross-origin redirect target.
+        const carried = crossOrigin
+          ? { ...existing, cookie: "", authorization: "" }
+          : { ...existing };
         this.byUrl.set(details.redirectUrl, {
-          ...existing,
+          ...carried,
           url: details.redirectUrl,
           originalUrl,
           expiresAt: now + this.ttlMs,

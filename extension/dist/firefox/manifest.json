@@ -1,12 +1,24 @@
 {
   "manifest_version": 3,
-  "name": "My Download Manager",
-  "version": "0.2.0",
-  "description": "Firefox indirmelerini ve medya akışlarını My Download Manager uygulamasına aktarır.",
+  "name": "__MSG_extName__",
+  "version": "0.3.0",
+  "default_locale": "en",
+  "description": "__MSG_extDesc__",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "browser_specific_settings": {
     "gecko": {
-      "id": "my-download-manager@local",
-      "strict_min_version": "128.0"
+      "id": "my-download-manager@aey-dev.github.io",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
     }
   },
   "permissions": [
@@ -19,7 +31,8 @@
     "storage",
     "alarms",
     "tabs",
-    "scripting"
+    "scripting",
+    "contextMenus"
   ],
   "host_permissions": [
     "http://*/*",
@@ -56,6 +69,12 @@
   ],
   "action": {
     "default_title": "My Download Manager",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   }
 }

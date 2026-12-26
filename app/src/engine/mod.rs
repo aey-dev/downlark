@@ -69,8 +69,6 @@ pub const DEFAULT_MAX_CONCURRENT: u32 = 3;
 pub const MIN_SPLIT_SIZE: u64 = 1024 * 1024;
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0";
-const IGNORED_RANGES_LIMIT: u32 = 8;
-const SINGLE_STREAM_FALLBACK_MAX: u64 = 64 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(2500);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const OVERLAP_VERIFY_BYTES: u64 = 64 * 1024;
@@ -144,6 +142,14 @@ pub struct DownloadRequest {
     pub file_size_hint: Option<u64>,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub custom_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub subtitles: Vec<mdm_proto::SubtitleTrackDto>,
+    #[serde(default)]
+    pub media_meta_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +183,24 @@ pub struct DownloadView {
     pub priority: i32,
     #[serde(default)]
     pub total_speed_ready: bool,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub final_url: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub accept_ranges: bool,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub media_meta_json: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -199,6 +223,9 @@ fn default_theme_mode() -> String {
 }
 fn default_accent_color() -> String {
     "blue".into()
+}
+fn default_language() -> String {
+    "system".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +279,18 @@ pub struct Settings {
     pub accent_color: String,
     #[serde(default = "default_true")]
     pub mica_enabled: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub custom_deno_path: String,
+    #[serde(default)]
+    pub extra_chromium_ids: Vec<String>,
+    #[serde(default)]
+    pub check_updates_on_start: bool,
+    #[serde(default)]
+    pub window_state_json: String,
 }
 
 impl Default for Settings {
@@ -290,6 +329,12 @@ impl Default for Settings {
             theme_mode: "system".into(),
             accent_color: "blue".into(),
             mica_enabled: true,
+            language: "system".into(),
+            user_agent: String::new(),
+            custom_deno_path: String::new(),
+            extra_chromium_ids: Vec::new(),
+            check_updates_on_start: false,
+            window_state_json: String::new(),
         }
     }
 }
@@ -326,6 +371,12 @@ impl Settings {
             "coral" => "coral".into(),
             "amber" => "amber".into(),
             _ => "blue".into(),
+        };
+        let lang = self.language.trim().to_ascii_lowercase();
+        self.language = match lang.as_str() {
+            "tr" | "tr-tr" => "tr".into(),
+            "en" | "en-us" | "en-gb" => "en".into(),
+            _ => "system".into(),
         };
         self
     }
@@ -396,6 +447,23 @@ impl Settings {
                 "theme_mode" => s.theme_mode = value.clone(),
                 "accent_color" => s.accent_color = value.clone(),
                 "mica_enabled" => s.mica_enabled = parse_flag(value),
+                "language" => s.language = value.clone(),
+                "user_agent" => s.user_agent = value.clone(),
+                "custom_deno_path" => s.custom_deno_path = value.clone(),
+                "extra_chromium_ids" => {
+                    if let Ok(list) = serde_json::from_str::<Vec<String>>(value) {
+                        s.extra_chromium_ids = list;
+                    } else {
+                        s.extra_chromium_ids = value
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                    }
+                }
+                "check_updates_on_start" => s.check_updates_on_start = parse_flag(value),
+                "window_state_json" => s.window_state_json = value.clone(),
                 _ => {}
             }
         }
@@ -442,6 +510,19 @@ impl Settings {
             ("theme_mode", self.theme_mode.clone()),
             ("accent_color", self.accent_color.clone()),
             ("mica_enabled", flag_text(self.mica_enabled).into()),
+            ("language", self.language.clone()),
+            ("user_agent", self.user_agent.clone()),
+            ("custom_deno_path", self.custom_deno_path.clone()),
+            (
+                "extra_chromium_ids",
+                serde_json::to_string(&self.extra_chromium_ids)
+                    .unwrap_or_else(|_| "[]".into()),
+            ),
+            (
+                "check_updates_on_start",
+                flag_text(self.check_updates_on_start).into(),
+            ),
+            ("window_state_json", self.window_state_json.clone()),
         ]
     }
 }
@@ -629,10 +710,8 @@ pub fn http_client_with_opts(
         let proxy = reqwest::Proxy::all(&proxy_str)
             .map_err(|e| EngineError::Message(format!("Geçersiz proxy adresi: {e}")))?;
         builder = builder.proxy(proxy);
-    } else {
-        // Avoid routing loopback test traffic through environment proxies.
-        builder = builder.no_proxy();
     }
+    // When proxy_url is empty, allow reqwest/Windows system & env proxies to work naturally.
 
     builder.build().map_err(EngineError::from)
 }
@@ -670,6 +749,24 @@ pub fn build_headers(req: &DownloadRequest) -> HeaderMap {
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
     }
+    for (k, v) in &req.custom_headers {
+        let name_lower = k.trim().to_ascii_lowercase();
+        if name_lower.is_empty()
+            || site::is_blocked_header(&name_lower)
+            || name_lower == "authorization"
+            || name_lower == "cookie"
+            || name_lower == "host"
+            || name_lower == "content-length"
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            reqwest::header::HeaderName::from_bytes(name_lower.as_bytes()),
+            HeaderValue::from_str(v.trim()),
+        ) {
+            headers.insert(hn, hv);
+        }
+    }
     headers
 }
 
@@ -703,7 +800,11 @@ pub fn prepare_record_with_dir(
         .or_else(|| probe.filename.clone())
         .unwrap_or_else(|| filename_from_url(&probe.final_url));
     let safe_name = filename::apply_mime_extension(&raw_name, probe.content_type.as_deref());
-    let dest = unique_path(target_dir, &safe_name);
+    let dest = if settings.duplicate_strategy.eq_ignore_ascii_case("overwrite") {
+        target_dir.join(&safe_name)
+    } else {
+        unique_path(target_dir, &safe_name)
+    };
     let wanted_conns = request
         .connections
         .unwrap_or(settings.connections)
@@ -722,6 +823,24 @@ pub fn prepare_record_with_dir(
         None
     } else {
         request.cookies.clone()
+    };
+    let safe_headers: Vec<(String, String)> = request
+        .custom_headers
+        .into_iter()
+        .filter(|(k, _)| {
+            let l = k.trim().to_ascii_lowercase();
+            !l.is_empty() && l != "authorization" && l != "cookie" && l != "proxy-authorization"
+        })
+        .collect();
+    let custom_headers_json = if safe_headers.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&safe_headers).ok()
+    };
+    let subtitles_json = if request.subtitles.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&request.subtitles).ok()
     };
     let record = DownloadRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -755,6 +874,12 @@ pub fn prepare_record_with_dir(
         server_mtime: probe.last_modified.clone(),
         content_encoding: probe.content_encoding.clone(),
         content_type: probe.content_type.clone(),
+        speed_limit_bps: request.speed_limit_bps,
+        custom_headers_json,
+        whole_file_md5: probe.whole_file_md5.clone(),
+        completed_at: None,
+        media_meta_json: request.media_meta_json,
+        subtitles_json,
     };
     store.insert_download(&record)?;
     if let Some(size) = probe.size {
@@ -884,17 +1009,49 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     }
 
     let ram_auth = sensitive_headers.get(&id);
+    let ram_cookies = sensitive_headers.get_cookies(&id);
+    let ram_final_cookies = sensitive_headers.get_final_cookies(&id);
+    let ram_proxy_auth = sensitive_headers.get_proxy_auth(&id);
+    let custom_headers: Vec<(String, String)> = record
+        .custom_headers_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<Vec<(String, String)>>(j).ok())
+        .unwrap_or_else(|| sensitive_headers.get_custom_headers(&id));
+    let effective_ua = record
+        .user_agent
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| {
+            let s = settings.user_agent.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        });
+    let effective_cookies = if record.final_url != record.url && ram_final_cookies.is_some() {
+        ram_final_cookies.clone()
+    } else if record.cookies.is_some() {
+        record.cookies.clone()
+    } else {
+        ram_cookies.clone()
+    };
     let request = DownloadRequest {
         url: record.final_url.clone(),
         filename: Some(record.filename.clone()),
-        cookies: record.cookies.clone(),
+        cookies: effective_cookies,
         referrer: record.referrer.clone(),
-        user_agent: record.user_agent.clone(),
+        user_agent: effective_ua,
         authorization: ram_auth.clone(),
+        custom_headers,
         ..DownloadRequest::default()
     };
     let mut headers = build_headers(&request);
-    if !site::cookies_may_go(&record.url, &record.final_url) {
+    if let Some(pa) = ram_proxy_auth.as_deref() {
+        if let Ok(v) = HeaderValue::from_str(pa) {
+            headers.insert(reqwest::header::PROXY_AUTHORIZATION, v);
+        }
+    }
+    if site::is_account_lock_site(&record.final_url) {
+        headers.remove(reqwest::header::AUTHORIZATION);
+    }
+    if !site::cookies_may_go(&record.url, &record.final_url) && ram_final_cookies.is_none() {
         headers.remove(COOKIE);
     }
 
@@ -909,15 +1066,35 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     let mut current_record = record;
     let mut initial_response: Option<Response> = None;
 
-    if let Some(mut detected) = detect_media_kind(
+    let mut detected_media = detect_media_kind(
         &current_record.final_url,
-        media_kind.as_deref(),
+        media_kind.as_deref().or_else(|| {
+            current_record
+                .media_meta_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                .and_then(|v| v.get("mediaKind").and_then(|k| k.as_str()).map(String::from))
+                .as_deref()
+                .map(|_| "")
+        }),
         current_record.content_type.as_deref(),
         manifest_body.as_deref(),
-    ) {
+    );
+    if detected_media.is_none() {
+        if let Some(meta_raw) = current_record.media_meta_json.as_deref() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(meta_raw) {
+                if let Some(mk) = v.get("mediaKind").and_then(|k| k.as_str()) {
+                    detected_media = detect_media_kind(&current_record.final_url, Some(mk), None, None);
+                }
+            }
+        }
+    }
+    if let Some(mut detected) = detected_media {
         let mut active_manifest = manifest_body;
+        let mut ytdlp_split_audio: Option<String> = None;
         if detected == DetectedMedia::YtDlp {
             let resolved = resolve_ytdlp_media(&current_record, &settings).await?;
+            ytdlp_split_audio = resolved.audio_url;
             current_record.final_url = resolved.url.clone();
             if !site::cookies_may_go(&current_record.url, &current_record.final_url) {
                 headers.remove(COOKIE);
@@ -955,7 +1132,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                 detected = next_media;
                 active_manifest = None;
             } else {
-                // Direct HTTP stream resolved by yt-dlp; continue through standard segmented engine.
+                // Direct HTTP stream resolved by yt-dlp; continue through standard or split mux path.
                 detected = DetectedMedia::YtDlp;
             }
         }
@@ -994,7 +1171,125 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                 .await;
             }
             DetectedMedia::YtDlp => {
-                // Resolved to a direct HTTP file above; fall through to standard segmented download.
+                if let Some(audio_url) = ytdlp_split_audio {
+                    let orig_dest = PathBuf::from(&current_record.dest_path);
+                    let output_path = ensure_media_output_path(&orig_dest, "mp4");
+                    let work_dir = PathBuf::from(format!("{}.mdm-ytdlp", output_path.to_string_lossy()));
+                    let v_tasks = vec![MediaSegmentTask {
+                        url: current_record.final_url.clone(),
+                        byte_range: None,
+                        hls_key: None,
+                        media_seq: 0,
+                    }];
+                    let a_tasks = vec![MediaSegmentTask {
+                        url: audio_url,
+                        byte_range: None,
+                        hls_key: None,
+                        media_seq: 0,
+                    }];
+                    let mut total_dl = 0u64;
+                    let v_files = download_media_segments(
+                        &client,
+                        &current_record.url,
+                        &v_tasks,
+                        &work_dir,
+                        "yv",
+                        &headers,
+                        &control,
+                        &limiters,
+                        read_timeout,
+                        &current_record,
+                        &mut total_dl,
+                        &store,
+                        &on_progress,
+                    )
+                    .await?;
+                    let a_files = if !control.stopped() {
+                        download_media_segments(
+                            &client,
+                            &current_record.url,
+                            &a_tasks,
+                            &work_dir,
+                            "ya",
+                            &headers,
+                            &control,
+                            &limiters,
+                            read_timeout,
+                            &current_record,
+                            &mut total_dl,
+                            &store,
+                            &on_progress,
+                        )
+                        .await?
+                    } else {
+                        Vec::new()
+                    };
+                    if control.stopped() {
+                        return handle_media_stop(
+                            &store,
+                            &current_record,
+                            &control,
+                            &sensitive_headers,
+                            total_dl,
+                            Some(&work_dir),
+                            &on_progress,
+                        )
+                        .await;
+                    }
+                    let custom_ffmpeg = non_empty_path(&settings.custom_ffmpeg_path).map(Path::to_path_buf);
+                    let managed = managed_tools_dir();
+                    let out_c = output_path.clone();
+                    let work_c = work_dir.clone();
+                    let (final_path, final_size) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), EngineError> {
+                        if let (Some(ff), Some(vf), Some(af)) = (
+                            find_tool(ToolKind::Ffmpeg, custom_ffmpeg.as_deref(), managed.as_deref(), &[]),
+                            v_files.first(),
+                            a_files.first(),
+                        ) {
+                            let mut cmd = std::process::Command::new(&ff.path);
+                            cmd.args(["-y", "-nostdin", "-i"])
+                                .arg(vf)
+                                .arg("-i")
+                                .arg(af)
+                                .args(["-c", "copy", "-movflags", "+faststart"])
+                                .arg(&out_c);
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::CommandExt;
+                                cmd.creation_flags(MEDIA_CREATE_NO_WINDOW);
+                            }
+                            if cmd.status().is_ok_and(|s| s.success() && filename::long_path(&out_c).is_file()) {
+                                let sz = std::fs::metadata(filename::long_path(&out_c))
+                                    .map(|m| m.len())
+                                    .unwrap_or(total_dl);
+                                let _ = std::fs::remove_dir_all(filename::long_path(&work_c));
+                                return Ok((out_c, sz));
+                            }
+                        }
+                        if let Some(vf) = v_files.first() {
+                            std::fs::copy(filename::long_path(vf), filename::long_path(&out_c))?;
+                            let sz = std::fs::metadata(filename::long_path(&out_c))
+                                .map(|m| m.len())
+                                .unwrap_or(total_dl);
+                            let _ = std::fs::remove_dir_all(filename::long_path(&work_c));
+                            return Ok((out_c, sz));
+                        }
+                        Err(EngineError::Message("yt-dlp akışı indirilemedi".into()))
+                    })
+                    .await
+                    .map_err(|e| EngineError::Message(e.to_string()))??;
+                    save_attached_subtitles(&client, &current_record.url, &headers, &current_record, &final_path, read_timeout).await;
+                    return finalize_media_completion(
+                        &store,
+                        &mut current_record,
+                        &final_path,
+                        final_size,
+                        &settings,
+                        &sensitive_headers,
+                        &on_progress,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1024,20 +1319,63 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
         let allowed = host_limits
             .lock()
             .allowed_connections(&host, current_record.connections.max(1));
-        let connections = if probed.accept_ranges && probed.size.unwrap_or(0) >= MIN_SPLIT_SIZE {
+        let connections = if single_only {
+            1
+        } else if probed.accept_ranges && probed.size.unwrap_or(0) >= MIN_SPLIT_SIZE {
             allowed
         } else {
             1
         };
 
+        // Sync dest_path with resolved filename from Content-Disposition before file allocation.
+        let mut resolved_filename: Option<String> = None;
+        let mut resolved_dest: Option<String> = None;
+        if let Some(ref pf) = probed.filename {
+            let safe_pf = filename::apply_mime_extension(
+                &sanitize_filename(pf),
+                probed.content_type.as_deref(),
+            );
+            if current_record.downloaded == 0
+                && !safe_pf.eq_ignore_ascii_case(&current_record.filename)
+            {
+                let parent = Path::new(&current_record.dest_path)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(&settings.download_dir));
+                let next_dest = if settings.duplicate_strategy.eq_ignore_ascii_case("overwrite") {
+                    parent.join(&safe_pf)
+                } else {
+                    unique_path(&parent, &safe_pf)
+                };
+                let final_name = next_dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&safe_pf)
+                    .to_string();
+                let dest_str = next_dest.to_string_lossy().into_owned();
+                resolved_filename = Some(final_name.clone());
+                resolved_dest = Some(dest_str.clone());
+                current_record.filename = final_name;
+                current_record.dest_path = dest_str;
+            }
+        }
+
         {
             let store_c = store.clone();
             let id_c = id.clone();
             let probed_c = probed.clone();
+            let rf = resolved_filename.clone();
+            let rd = resolved_dest.clone();
             tokio::task::spawn_blocking(move || {
-                store_c
-                    .lock()
-                    .update_probe_full(&id_c, &probed_c, connections, None)
+                let db = store_c.lock();
+                db.update_probe_full(&id_c, &probed_c, connections, rf.as_deref())?;
+                if let (Some(f), Some(d)) = (rf.as_deref(), rd.as_deref()) {
+                    db.update_filename_and_dest(&id_c, f, d)?;
+                }
+                if probed_c.whole_file_md5.is_some() {
+                    let _ = db.update_whole_file_md5(&id_c, probed_c.whole_file_md5.as_deref());
+                }
+                Ok::<(), EngineError>(())
             })
             .await
             .map_err(|e| EngineError::Message(e.to_string()))??;
@@ -1051,6 +1389,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
         current_record.server_mtime = probed.last_modified;
         current_record.content_type = probed.content_type;
         current_record.content_encoding = probed.content_encoding;
+        current_record.whole_file_md5 = probed.whole_file_md5;
         current_record.connections = connections;
 
         if let Some(size) = current_record.total_size {
@@ -1151,20 +1490,17 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
 
     let dest_path = PathBuf::from(&current_record.dest_path);
 
-    // Pre-flight disk space check accounting for already allocated partial size.
+    // Pre-flight disk space check accounting for actually downloaded bytes (not sparse metadata.len()).
+    let already_downloaded: u64 = segments.iter().map(|s| s.downloaded).sum();
     let alloc_check_path = dest_path.clone();
-    let check_res = tokio::task::spawn_blocking(move || {
-        let existing_len = std::fs::metadata(filename::long_path(&alloc_check_path))
-            .map(|m| m.len())
-            .unwrap_or(0);
+    let avail = tokio::task::spawn_blocking(move || {
         let parent = alloc_check_path.parent().unwrap_or_else(|| Path::new("."));
-        let avail = available_disk_space(parent);
-        (existing_len, avail)
+        available_disk_space(parent)
     })
     .await
     .map_err(|e| EngineError::Message(e.to_string()))?;
-    let need = total_size.saturating_sub(check_res.0);
-    if let Some(avail) = check_res.1 {
+    let need = total_size.saturating_sub(already_downloaded);
+    if let Some(avail) = avail {
         if need > 0 && avail < need {
             return Err(EngineError::Message("Disk alanı yetersiz".into()));
         }
@@ -1220,7 +1556,11 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     clock.start_run();
 
     let host = host_from_url(&current_record.final_url);
-    let max_workers = if current_record.accept_ranges && total_size >= MIN_SPLIT_SIZE {
+    let now_unix_workers = chrono::Utc::now().timestamp();
+    let single_only_workers = site::one_request_only(&current_record.final_url, now_unix_workers);
+    let max_workers = if single_only_workers {
+        1
+    } else if current_record.accept_ranges && total_size >= MIN_SPLIT_SIZE {
         host_limits
             .lock()
             .allowed_connections(&host, current_record.connections.max(1))
@@ -1255,7 +1595,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
         .etag
         .as_deref()
         .and_then(probe::extract_strong_etag);
-    let whole_md5: Option<String> = None;
+    let whole_md5: Option<String> = current_record.whole_file_md5.clone();
     let first_error: Arc<Mutex<Option<EngineError>>> = Arc::new(Mutex::new(None));
     let peers_reading = Arc::new(AtomicU32::new(0));
     let done_workers = Arc::new(AtomicBool::new(false));
@@ -1294,6 +1634,8 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
         let whole_md5_w = whole_md5.clone();
         let allow_ranges = current_record.accept_ranges;
         let user_agent_w = current_record.user_agent.clone();
+        let sens_w = sensitive_headers.clone();
+        let id_w = id.clone();
 
         handles.push(tokio::spawn(async move {
             let mut retry_policy = RetryPolicy::new();
@@ -1368,9 +1710,18 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                 let fetch_start = start_pos.saturating_sub(overlap_len);
 
                 let mut req_headers = headers_w.clone();
+                if let Some(pa) = sens_w.get_proxy_auth(&id_w) {
+                    if let Ok(v) = HeaderValue::from_str(&pa) {
+                        req_headers.insert(reqwest::header::PROXY_AUTHORIZATION, v);
+                    }
+                }
                 if !site::cookies_may_go(&orig_url, &target_url) {
                     req_headers.remove(COOKIE);
                     req_headers.remove(reqwest::header::AUTHORIZATION);
+                } else if let Some(auth_val) = sens_w.get(&id_w) {
+                    if let Ok(v) = HeaderValue::from_str(&auth_val) {
+                        req_headers.insert(reqwest::header::AUTHORIZATION, v);
+                    }
                 }
 
                 // Prefer strong ETag -> else Last-Modified (mirror prefers Last-Modified).
@@ -1440,9 +1791,53 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
 
                     match trouble {
                         Trouble::AuthChallenge => {
+                            let is_proxy = status == 407;
+                            let challenge_hdr = if is_proxy {
+                                rh.get(reqwest::header::PROXY_AUTHENTICATE)
+                            } else {
+                                rh.get(reqwest::header::WWW_AUTHENTICATE)
+                            }
+                            .and_then(|v| v.to_str().ok());
+                            if let (Some(ch_raw), Some((user, pass))) = (
+                                challenge_hdr,
+                                sens_w.get_credentials(&id_w, is_proxy),
+                            ) {
+                                if let Some(digest) = auth::DigestChallenge::parse(ch_raw) {
+                                    let req_uri = url::Url::parse(&target_url)
+                                        .map(|u| {
+                                            let mut p = u.path().to_string();
+                                            if let Some(q) = u.query() {
+                                                p.push('?');
+                                                p.push_str(q);
+                                            }
+                                            p
+                                        })
+                                        .unwrap_or_else(|_| "/".into());
+                                    let hdr_val = digest.build_header(
+                                        &user,
+                                        &pass,
+                                        "GET",
+                                        &req_uri,
+                                        1,
+                                        None,
+                                    );
+                                    if is_proxy {
+                                        sens_w.set_proxy_auth(id_w.clone(), hdr_val);
+                                    } else {
+                                        sens_w.set(id_w.clone(), hdr_val);
+                                    }
+                                    if matches!(retry_policy.next_delay(false, None), RetryOutcome::Delay(_)) {
+                                        continue;
+                                    }
+                                }
+                            }
                             set_first_error(
                                 &first_err_w,
-                                EngineError::Message("Kimlik doğrulama gerekli".into()),
+                                EngineError::Message(if is_proxy {
+                                    "Proxy kimlik doğrulama gerekli (HTTP 407)".into()
+                                } else {
+                                    "Kimlik doğrulama gerekli (HTTP 401)".into()
+                                }),
                             );
                             control_w.request_fatal_cancel();
                             break;
@@ -1555,12 +1950,14 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     }
                 }
 
-                // Validate 200 vs 206 strictly (including segment 0 resume — C-3!).
+                // Validate 200 vs 206 strictly (including bounded 0-N and segment 0 resume — C-3!).
                 let check = if allow_ranges {
-                    probe::validate_partial_response(
+                    let is_bounded = !is_racer || fetch_start > 0;
+                    probe::validate_partial_response_bounded(
                         status,
                         response.headers(),
                         fetch_start,
+                        is_bounded,
                         Some(total_size),
                         strong_etag_w.as_deref(),
                         whole_md5_w.as_deref(),
@@ -1580,12 +1977,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     Err(err) => {
                         table_w.release(seg_idx, worker_id);
                         if status == 200 && allow_ranges {
-                            let count = ignored_w.fetch_add(1, Ordering::Relaxed) + 1;
-                            if count >= IGNORED_RANGES_LIMIT && total_size <= SINGLE_STREAM_FALLBACK_MAX {
-                                set_first_error(&first_err_w, err);
-                                control_w.request_fatal_cancel();
-                                break;
-                            }
+                            let _ = ignored_w.fetch_add(1, Ordering::Relaxed);
                         }
                         set_first_error(&first_err_w, err);
                         control_w.request_fatal_cancel();
@@ -1643,6 +2035,8 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         overlap_rem -= take;
                         slice = slice.slice(take..);
                         if overlap_rem == 0 {
+                            // Flush buffered writes to disk before comparing overlap bytes (#verify_overlap_64k).
+                            let _ = writer_w.checkpoint(true).await;
                             let dest_chk = dest_w.clone();
                             let chk_data = std::mem::take(&mut overlap_buf);
                             let ok = tokio::task::spawn_blocking(move || {
@@ -1830,6 +2224,15 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     error_action: None,
                     priority: rec_r.priority,
                     total_speed_ready: true,
+                    speed_limit_bps: rec_r.speed_limit_bps,
+                    final_url: rec_r.final_url.clone(),
+                    source_url: rec_r.source_url.clone(),
+                    content_type: rec_r.content_type.clone(),
+                    accept_ranges: rec_r.accept_ranges,
+                    etag: rec_r.etag.clone(),
+                    last_modified: rec_r.last_modified.clone(),
+                    completed_at: rec_r.completed_at,
+                    media_meta_json: rec_r.media_meta_json.clone(),
                 });
 
                 if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL && !writer_r.is_poisoned() {
@@ -1986,19 +2389,57 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
         }
 
         let mut size_out = total_size;
-        if let Ok(DecodeOutcome::Decoded {
-            path: decoded_path,
-            bytes_written,
-        }) = decode_file_if_needed(
+        match decode_file_if_needed(
             &target_long,
             content_enc.as_deref(),
             &fname,
             &cancel_ctrl.cancel,
-        )
-        {
-            if let Ok(()) = std::fs::remove_file(&target_long) {
-                rename_no_replace(&decoded_path, &final_path)?;
-                size_out = bytes_written;
+        ) {
+            Ok(DecodeOutcome::Decoded {
+                path: decoded_path,
+                bytes_written,
+            }) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    use windows::core::PCWSTR;
+                    use windows::Win32::Storage::FileSystem::{
+                        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                    };
+                    let src_w: Vec<u16> = decoded_path
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let dst_w: Vec<u16> = filename::long_path(&final_path)
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    unsafe {
+                        MoveFileExW(
+                            PCWSTR(src_w.as_ptr()),
+                            PCWSTR(dst_w.as_ptr()),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        )
+                        .map_err(|e| EngineError::Message(format!("Decoded dosya taşınamadı: {e}")))?;
+                    }
+                    size_out = bytes_written;
+                }
+                #[cfg(not(windows))]
+                {
+                    std::fs::rename(&decoded_path, &final_path)?;
+                    size_out = bytes_written;
+                }
+            }
+            Ok(DecodeOutcome::SkippedAlreadyCompressed)
+            | Ok(DecodeOutcome::NotNeeded)
+            | Ok(DecodeOutcome::AsIs)
+            | Ok(DecodeOutcome::Cancelled) => {}
+            Err(err) => {
+                return Err(EngineError::Message(format!(
+                    "İçerik çözme hatası (gzip/deflate): {err}"
+                )));
             }
         }
 
@@ -2061,14 +2502,17 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     .await
     .map_err(|e| EngineError::Message(e.to_string()))??;
 
+    host_limits.lock().maybe_probe_up(&host, max_workers);
     sensitive_headers.remove(&id);
     {
         let store_c = store.clone();
         let id_c = id.clone();
+        let now_ts = chrono::Utc::now().timestamp();
         tokio::task::spawn_blocking(move || {
             let db = store_c.lock();
             let _ = db.batch_upsert_progress(&[(id_c.clone(), final_size, final_segs)]);
             let _ = db.set_total_and_downloaded(&id_c, Some(final_size), final_size);
+            let _ = db.set_completed_at(&id_c, Some(now_ts));
             let _ = db.clear_cookies_for_download(&id_c);
             let _ = db.set_status(&id_c, "completed", None);
         })
@@ -2114,9 +2558,11 @@ async fn finalize_zero_byte_download(
     {
         let store_c = store.clone();
         let id_c = record.id.clone();
+        let now_ts = chrono::Utc::now().timestamp();
         tokio::task::spawn_blocking(move || {
             let db = store_c.lock();
             let _ = db.set_total_and_downloaded(&id_c, Some(0), 0);
+            let _ = db.set_completed_at(&id_c, Some(now_ts));
             let _ = db.clear_cookies_for_download(&id_c);
             let _ = db.set_status(&id_c, "completed", None);
         })
@@ -2501,6 +2947,15 @@ fn emit_live(
             .map(|g| error_action_label(g.action).to_string()),
         priority: record.priority,
         total_speed_ready: speed > 0,
+        speed_limit_bps: record.speed_limit_bps,
+        final_url: record.final_url.clone(),
+        source_url: record.source_url.clone(),
+        content_type: record.content_type.clone(),
+        accept_ranges: record.accept_ranges,
+        etag: record.etag.clone(),
+        last_modified: record.last_modified.clone(),
+        completed_at: record.completed_at,
+        media_meta_json: record.media_meta_json.clone(),
     });
 }
 
@@ -2521,12 +2976,16 @@ const MEDIA_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct ResolvedYtDlp {
     url: String,
+    audio_url: Option<String>,
     filename: Option<String>,
     media_kind: Option<String>,
 }
 
-fn managed_tools_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("MyDownloadManager").join("tools"))
+pub fn managed_tools_dir() -> Option<PathBuf> {
+    if mdm_proto::portable::is_portable() {
+        return Some(crate::data_dir().join("tools"));
+    }
+    dirs::data_local_dir().map(|d| d.join("my-download-manager").join("tools"))
 }
 
 fn non_empty_path(s: &str) -> Option<&Path> {
@@ -2543,116 +3002,149 @@ async fn resolve_ytdlp_media(
     settings: &Settings,
 ) -> Result<ResolvedYtDlp, EngineError> {
     let custom_ytdlp = non_empty_path(&settings.custom_ytdlp_path).map(Path::to_path_buf);
+    let custom_deno = non_empty_path(&settings.custom_deno_path).map(Path::to_path_buf);
+    let proxy_opt = {
+        let p = settings.proxy_url.trim();
+        (!p.is_empty()).then(|| p.to_string())
+    };
     let managed = managed_tools_dir();
     let url = record.final_url.clone();
     let cookies = record.cookies.clone();
-    let ua = record.user_agent.clone();
+    let ua = record.user_agent.clone().or_else(|| {
+        let u = settings.user_agent.trim();
+        (!u.is_empty()).then(|| u.to_string())
+    });
 
-    tokio::task::spawn_blocking(move || -> Result<ResolvedYtDlp, EngineError> {
-        let Some(ytdlp) = find_tool(
-            ToolKind::YtDlp,
-            custom_ytdlp.as_deref(),
-            managed.as_deref(),
-            &[],
-        ) else {
-            return Err(EngineError::Message(
-                "yt-dlp bulunamadı; ayarlardan özel yt-dlp yolunu belirtin".into(),
-            ));
-        };
-        let deno = find_tool(ToolKind::Deno, None, managed.as_deref(), &[]);
-        let args = build_ytdlp_resolve_args(
-            &url,
-            deno.as_ref().map(|t| t.path.as_path()),
-            cookies.as_deref(),
-            ua.as_deref(),
-        );
-        let mut cmd = std::process::Command::new(&ytdlp.path);
-        cmd.args(&args);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(MEDIA_CREATE_NO_WINDOW);
-        }
-        let output = cmd
-            .output()
-            .map_err(|e| EngineError::Message(format!("yt-dlp çalıştırılamadı: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = stderr.trim();
-            return Err(EngineError::Message(if msg.is_empty() {
-                format!("yt-dlp çözücü başarısız oldu (kod: {:?})", output.status.code())
-            } else {
-                format!("yt-dlp hatası: {msg}")
-            }));
-        }
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|e| EngineError::Message(format!("yt-dlp JSON ayrıştırılamadı: {e}")))?;
+    let Some(ytdlp) = find_tool(
+        ToolKind::YtDlp,
+        custom_ytdlp.as_deref(),
+        managed.as_deref(),
+        &[],
+    ) else {
+        return Err(EngineError::Message(
+            "yt-dlp bulunamadı; ayarlardan özel yt-dlp yolunu belirtin".into(),
+        ));
+    };
+    let deno = find_tool(ToolKind::Deno, custom_deno.as_deref(), managed.as_deref(), &[]);
 
-        let selected_fmt = if json
-            .get("url")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty())
-        {
-            None
-        } else {
-            json.get("requested_formats")
-                .and_then(|f| f.as_array())
-                .and_then(|arr| arr.first())
-                .filter(|fmt| {
-                    fmt.get("url")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.is_empty())
-                })
-                .or_else(|| {
-                    json.get("formats")
-                        .and_then(|f| f.as_array())
-                        .and_then(|arr| arr.last())
-                })
-        };
-
-        let resolved_url = json
-            .get("url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                selected_fmt
-                    .and_then(|fmt| fmt.get("url"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| EngineError::Message("yt-dlp geçerli medya bağlantısı döndürmedi".into()))?
-            .to_string();
-
-        let protocol = selected_fmt
-            .and_then(|fmt| fmt.get("protocol"))
-            .and_then(|v| v.as_str())
-            .or_else(|| json.get("protocol").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let media_kind = if protocol.contains("m3u8") {
-            Some("hls".to_string())
-        } else if protocol.contains("dash") {
-            Some("dash".to_string())
+    // Write Netscape cookiefile so cookies are NEVER exposed in process argv!
+    let cookie_file = if let Some(ck) = cookies.as_deref().filter(|c| !c.trim().is_empty()) {
+        let p = std::env::temp_dir().join(format!("mdm-ck-{}.txt", uuid::Uuid::new_v4()));
+        if external::write_netscape_cookies_file(&p, &url, ck).is_ok() {
+            Some(p)
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
 
-        let title = json.get("title").and_then(|v| v.as_str());
-        let ext = selected_fmt
-            .and_then(|fmt| fmt.get("ext"))
-            .and_then(|v| v.as_str())
-            .or_else(|| json.get("ext").and_then(|v| v.as_str()))
-            .unwrap_or("mp4");
-        let filename = title.map(|t| sanitize_filename(&format!("{t}.{ext}")));
+    struct CookieFileGuard(Option<PathBuf>);
+    impl Drop for CookieFileGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _cookie_guard = CookieFileGuard(cookie_file.clone());
 
-        Ok(ResolvedYtDlp {
-            url: resolved_url,
-            filename,
-            media_kind,
-        })
+    let args = build_ytdlp_resolve_args(
+        &url,
+        deno.as_ref().map(|t| t.path.as_path()),
+        cookie_file.as_deref(),
+        proxy_opt.as_deref(),
+        ua.as_deref(),
+    );
+
+    let mut cmd = tokio::process::Command::new(&ytdlp.path);
+    cmd.args(&args).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(MEDIA_CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| EngineError::Message(format!("yt-dlp çalıştırılamadı: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(EngineError::Message(if msg.is_empty() {
+            format!("yt-dlp çözücü başarısız oldu (kod: {:?})", output.status.code())
+        } else {
+            format!("yt-dlp hatası: {msg}")
+        }));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| EngineError::Message(format!("yt-dlp JSON ayrıştırılamadı: {e}")))?;
+
+    let mut video_url: Option<String> = None;
+    let mut audio_url: Option<String> = None;
+    let mut protocol = json
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut ext = json
+        .get("ext")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mp4")
+        .to_string();
+
+    if let Some(u) = json.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        video_url = Some(u.to_string());
+    } else if let Some(req_arr) = json.get("requested_formats").and_then(|f| f.as_array()) {
+        for fmt in req_arr {
+            let Some(fu) = fmt.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            if vcodec != "none" && video_url.is_none() {
+                video_url = Some(fu.to_string());
+                if let Some(p) = fmt.get("protocol").and_then(|v| v.as_str()) {
+                    protocol = p.to_ascii_lowercase();
+                }
+                if let Some(e) = fmt.get("ext").and_then(|v| v.as_str()) {
+                    ext = e.to_string();
+                }
+            } else if acodec != "none" && vcodec == "none" && audio_url.is_none() {
+                audio_url = Some(fu.to_string());
+            } else if video_url.is_none() {
+                video_url = Some(fu.to_string());
+            }
+        }
+    } else if let Some(last_fmt) = json.get("formats").and_then(|f| f.as_array()).and_then(|a| a.last()) {
+        if let Some(u) = last_fmt.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            video_url = Some(u.to_string());
+        }
+        if let Some(p) = last_fmt.get("protocol").and_then(|v| v.as_str()) {
+            protocol = p.to_ascii_lowercase();
+        }
+        if let Some(e) = last_fmt.get("ext").and_then(|v| v.as_str()) {
+            ext = e.to_string();
+        }
+    }
+
+    let resolved_url = video_url
+        .ok_or_else(|| EngineError::Message("yt-dlp geçerli medya bağlantısı döndürmedi".into()))?;
+    let media_kind = if protocol.contains("m3u8") {
+        Some("hls".to_string())
+    } else if protocol.contains("dash") {
+        Some("dash".to_string())
+    } else {
+        None
+    };
+    let title = json.get("title").and_then(|v| v.as_str());
+    let filename = title.map(|t| sanitize_filename(&format!("{t}.{ext}")));
+
+    Ok(ResolvedYtDlp {
+        url: resolved_url,
+        audio_url,
+        filename,
+        media_kind,
     })
-    .await
-    .map_err(|e| EngineError::Message(e.to_string()))?
 }
 
 async fn fetch_manifest_text(
@@ -2710,6 +3202,46 @@ async fn fetch_manifest_text(
 struct MediaSegmentTask {
     url: String,
     byte_range: Option<media::ByteRange>,
+    hls_key: Option<media::HlsKey>,
+    media_seq: u64,
+}
+
+async fn fetch_hls_aes128_key(
+    client: &Client,
+    origin_url: &str,
+    key_url: &str,
+    base_headers: &HeaderMap,
+    read_timeout: Duration,
+    key_cache: &mut std::collections::HashMap<String, [u8; 16]>,
+) -> Result<[u8; 16], EngineError> {
+    if let Some(k) = key_cache.get(key_url) {
+        return Ok(*k);
+    }
+    if site::is_ssrf_redirect_blocked(origin_url, key_url) {
+        return Err(EngineError::Message("Güvenlik nedeniyle HLS anahtar adresi engellendi".into()));
+    }
+    let mut hdrs = base_headers.clone();
+    if !site::cookies_may_go(origin_url, key_url) {
+        hdrs.remove(COOKIE);
+        hdrs.remove(reqwest::header::AUTHORIZATION);
+    }
+    let resp = tokio::time::timeout(read_timeout, client.get(key_url).headers(hdrs).send())
+        .await
+        .map_err(|_| EngineError::Message("HLS AES-128 anahtar isteği zaman aşımına uğradı".into()))??;
+    if !resp.status().is_success() {
+        return Err(EngineError::Message(format!(
+            "HLS AES-128 anahtarı alınamadı (HTTP {})",
+            resp.status().as_u16()
+        )));
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.len() != 16 {
+        return Err(EngineError::Message("Geçersiz HLS AES-128 anahtar uzunluğu".into()));
+    }
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&bytes);
+    key_cache.insert(key_url.to_string(), key);
+    Ok(key)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2734,10 +3266,12 @@ async fn download_media_segments(
         .map_err(|e| EngineError::Message(e.to_string()))??;
 
     let mut out_paths = Vec::with_capacity(tasks.len());
+    let mut key_cache: std::collections::HashMap<String, [u8; 16]> = std::collections::HashMap::new();
     let mut speed_meter = SpeedMeter::new();
     let mut shown = ShownSpeed::new();
     let mut last_emit = Instant::now();
     let mut last_db = Instant::now();
+    let total_tasks = tasks.len() as u64;
 
     for (idx, seg) in tasks.iter().enumerate() {
         if control.stopped() {
@@ -2772,76 +3306,156 @@ async fn download_media_segments(
             continue;
         }
 
-        let mut req_headers = base_headers.clone();
-        if !site::cookies_may_go(origin_url, &seg.url) {
-            req_headers.remove(COOKIE);
-            req_headers.remove(reqwest::header::AUTHORIZATION);
-        }
-        if let Some(ref br) = seg.byte_range {
-            let val = format!("bytes={}-{}", br.offset, br.end_inclusive());
-            if let Ok(hv) = HeaderValue::from_str(&val) {
-                req_headers.insert(RANGE, hv);
+        let mut seg_retry = RetryPolicy::new();
+        let buf = loop {
+            let mut req_headers = base_headers.clone();
+            if !site::cookies_may_go(origin_url, &seg.url) {
+                req_headers.remove(COOKIE);
+                req_headers.remove(reqwest::header::AUTHORIZATION);
             }
-        }
+            if let Some(ref br) = seg.byte_range {
+                let val = format!("bytes={}-{}", br.offset, br.end_inclusive());
+                if let Ok(hv) = HeaderValue::from_str(&val) {
+                    req_headers.insert(RANGE, hv);
+                }
+            }
 
-        let resp = tokio::select! {
-            _ = control.notify.notified() => return Ok(out_paths),
-            r = tokio::time::timeout(read_timeout, client.get(&seg.url).headers(req_headers).send()) => {
-                r.map_err(|_| EngineError::Message("Medya segmenti zaman aşımına uğradı".into()))??
-            }
-        };
-        let status = resp.status().as_u16();
-        if status != 200 && status != 206 {
-            return Err(EngineError::Message(format!(
-                "Medya segmenti HTTP {status}"
-            )));
-        }
-
-        let mut buf = Vec::new();
-        let mut stream = resp.bytes_stream();
-        loop {
-            if control.stopped() {
-                return Ok(out_paths);
-            }
-            let next = tokio::select! {
+            let resp_res = tokio::select! {
                 _ = control.notify.notified() => return Ok(out_paths),
-                item = tokio::time::timeout(read_timeout, stream.next()) => {
-                    item.map_err(|_| EngineError::Message("Medya segmenti okuma zaman aşımı".into()))?
+                r = tokio::time::timeout(read_timeout, client.get(&seg.url).headers(req_headers).send()) => r
+            };
+            let resp = match resp_res {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, None) {
+                        tokio::select! {
+                            _ = control.notify.notified() => return Ok(out_paths),
+                            _ = tokio::time::sleep(d) => continue,
+                        }
+                    }
+                    return Err(EngineError::from(e));
+                }
+                Err(_) => {
+                    if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, None) {
+                        tokio::select! {
+                            _ = control.notify.notified() => return Ok(out_paths),
+                            _ = tokio::time::sleep(d) => continue,
+                        }
+                    }
+                    return Err(EngineError::Message("Medya segmenti zaman aşımına uğradı".into()));
                 }
             };
-            let Some(chunk_res) = next else { break };
-            let chunk = chunk_res?;
-            if !limiters.is_empty() {
-                acquire_chain(limiters, chunk.len()).await;
+            let status = resp.status().as_u16();
+            if status != 200 && status != 206 {
+                if matches!(status, 429 | 500 | 502 | 503 | 504) {
+                    let retry_after = parse_retry_after(resp.headers(), std::time::SystemTime::now());
+                    if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, retry_after) {
+                        tokio::select! {
+                            _ = control.notify.notified() => return Ok(out_paths),
+                            _ = tokio::time::sleep(d) => continue,
+                        }
+                    }
+                }
+                return Err(EngineError::Message(format!("Medya segmenti HTTP {status}")));
             }
-            let len = chunk.len() as u64;
-            buf.extend_from_slice(&chunk);
-            *total_downloaded = total_downloaded.saturating_add(len);
-            speed_meter.record(len);
 
-            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                last_emit = Instant::now();
-                let now = Instant::now();
-                let spd = shown.update(speed_meter.rate(now), now);
-                emit_live(record, *total_downloaded, None, "downloading", spd, on_progress);
+            let mut seg_buf = Vec::new();
+            let mut stream = resp.bytes_stream();
+            let mut failed_stream = None;
+            loop {
+                if control.stopped() {
+                    return Ok(out_paths);
+                }
+                let next = tokio::select! {
+                    _ = control.notify.notified() => return Ok(out_paths),
+                    item = tokio::time::timeout(read_timeout, stream.next()) => item
+                };
+                match next {
+                    Ok(Some(Ok(chunk))) => {
+                        if !limiters.is_empty() {
+                            acquire_chain(limiters, chunk.len()).await;
+                        }
+                        let len = chunk.len() as u64;
+                        seg_buf.extend_from_slice(&chunk);
+                        *total_downloaded = total_downloaded.saturating_add(len);
+                        speed_meter.record(len);
+
+                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                            last_emit = Instant::now();
+                            let now = Instant::now();
+                            let spd = shown.update(speed_meter.rate(now), now);
+                            let done_segs = (idx as u64).max(1);
+                            let est_total = total_downloaded
+                                .saturating_mul(total_tasks)
+                                .checked_div(done_segs)
+                                .filter(|t| *t >= *total_downloaded);
+                            emit_live(record, *total_downloaded, est_total, "downloading", spd, on_progress);
+                        }
+                        if last_db.elapsed() >= CHECKPOINT_INTERVAL {
+                            last_db = Instant::now();
+                            let store_c = store.clone();
+                            let id_c = record.id.clone();
+                            let dl = *total_downloaded;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = store_c.lock().set_downloaded(&id_c, dl);
+                            })
+                            .await;
+                        }
+                    }
+                    Ok(Some(Err(e))) => {
+                        failed_stream = Some(EngineError::from(e));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        failed_stream = Some(EngineError::Message("Medya segmenti okuma zaman aşımı".into()));
+                        break;
+                    }
+                }
             }
-            if last_db.elapsed() >= CHECKPOINT_INTERVAL {
-                last_db = Instant::now();
-                let store_c = store.clone();
-                let id_c = record.id.clone();
-                let dl = *total_downloaded;
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = store_c.lock().set_downloaded(&id_c, dl);
-                })
-                .await;
+            if let Some(err) = failed_stream {
+                if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, None) {
+                    tokio::select! {
+                        _ = control.notify.notified() => return Ok(out_paths),
+                        _ = tokio::time::sleep(d) => continue,
+                    }
+                }
+                return Err(err);
             }
-        }
+            break seg_buf;
+        };
+
+        // Decrypt HLS METHOD=AES-128 segment via Windows CNG if encrypted.
+        let final_buf = if let Some(ref key_info) = seg.hls_key {
+            if key_info.method.eq_ignore_ascii_case("AES-128") {
+                if let Some(ref key_url) = key_info.uri {
+                    let key_bytes = fetch_hls_aes128_key(
+                        client,
+                        origin_url,
+                        key_url,
+                        base_headers,
+                        read_timeout,
+                        &mut key_cache,
+                    )
+                    .await?;
+                    let iv = media::resolve_hls_aes128_iv(key_info.iv.as_deref(), seg.media_seq, 0);
+                    media::decrypt_hls_aes128_segment(&key_bytes, &iv, &buf)
+                        .map_err(|e| EngineError::Message(format!("HLS AES-128 şifre çözme hatası: {e}")))?
+                } else {
+                    return Err(EngineError::Message("HLS AES-128 anahtar URI eksik".into()));
+                }
+            } else {
+                buf
+            }
+        } else {
+            buf
+        };
 
         // Write via temp file + rename so an interrupted write is never treated as complete on resume.
         let p_c = seg_path.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let tmp = PathBuf::from(format!("{}.part", p_c.to_string_lossy()));
-            std::fs::write(filename::long_path(&tmp), &buf)?;
+            std::fs::write(filename::long_path(&tmp), &final_buf)?;
             std::fs::rename(filename::long_path(&tmp), filename::long_path(&p_c))?;
             Ok(())
         })
@@ -2851,6 +3465,85 @@ async fn download_media_segments(
     }
 
     Ok(out_paths)
+}
+
+/// Streams multiple segment files sequentially into `dst` using a 64 KiB buffer (never loads full segments into RAM).
+fn stream_concat_files(parts: &[PathBuf], dst: &Path) -> std::io::Result<u64> {
+    use std::io::Write;
+    let mut out = std::fs::File::create(filename::long_path(dst))?;
+    let mut written = 0u64;
+    for p in parts {
+        let mut src = std::fs::File::open(filename::long_path(p))?;
+        let n = std::io::copy(&mut src, &mut out)?;
+        written = written.saturating_add(n);
+    }
+    out.flush()?;
+    Ok(written)
+}
+
+/// Downloads and converts attached WebVTT subtitles to UTF-8 BOM `.srt` files next to `output_path`.
+async fn save_attached_subtitles(
+    client: &Client,
+    origin_url: &str,
+    base_headers: &HeaderMap,
+    record: &DownloadRecord,
+    output_path: &Path,
+    read_timeout: Duration,
+) {
+    let Some(raw_json) = record.subtitles_json.as_deref() else {
+        return;
+    };
+    let Ok(subs) = serde_json::from_str::<Vec<mdm_proto::SubtitleTrackDto>>(raw_json) else {
+        return;
+    };
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    for (idx, sub) in subs.iter().enumerate() {
+        let vtt_text = if let Some(ref inline) = sub.vtt {
+            if !inline.trim().is_empty() {
+                inline.clone()
+            } else {
+                continue;
+            }
+        } else if let Some(ref sub_url) = sub.url {
+            let mut hdrs = base_headers.clone();
+            if !site::cookies_may_go(origin_url, sub_url) {
+                hdrs.remove(COOKIE);
+                hdrs.remove(reqwest::header::AUTHORIZATION);
+            }
+            match tokio::time::timeout(read_timeout, client.get(sub_url).headers(hdrs).send()).await {
+                Ok(Ok(r)) if r.status().is_success() => match r.text().await {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                },
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        let srt_bytes = media::webvtt_to_srt(&vtt_text, 0.0);
+        let body = srt_bytes
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(&srt_bytes);
+        if body.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let fallback_tag = format!("sub{}", idx + 1);
+        let raw_lang = if sub.lang.trim().is_empty() {
+            fallback_tag.as_str()
+        } else {
+            sub.lang.trim()
+        };
+        let lang_tag = sanitize_filename(raw_lang);
+        let sub_path = parent.join(format!("{stem}.{lang_tag}.srt"));
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::write(filename::long_path(&sub_path), srt_bytes);
+        })
+        .await;
+    }
 }
 
 fn ensure_media_output_path(original_dest: &Path, desired_ext: &str) -> PathBuf {
@@ -3132,34 +3825,50 @@ async fn run_hls_download(
         return Err(EngineError::Message("HLS bildiriminde segment yok".into()));
     }
 
-    let mut video_tasks = Vec::with_capacity(video_segments.len() + 1);
-    if let Some(ref map) = video_segments[0].init_map {
-        video_tasks.push(MediaSegmentTask {
-            url: map.url.clone(),
-            byte_range: map.byte_range.clone(),
-        });
-    }
-    for s in &video_segments {
+    let mut video_tasks = Vec::with_capacity(video_segments.len() + 2);
+    let mut last_map_url: Option<String> = None;
+    let mut has_fmp4_map = false;
+    for (i, s) in video_segments.iter().enumerate() {
+        if let Some(ref map) = s.init_map {
+            has_fmp4_map = true;
+            if last_map_url.as_deref() != Some(map.url.as_str()) {
+                video_tasks.push(MediaSegmentTask {
+                    url: map.url.clone(),
+                    byte_range: map.byte_range.clone(),
+                    hls_key: None,
+                    media_seq: 0,
+                });
+                last_map_url = Some(map.url.clone());
+            }
+        }
         video_tasks.push(MediaSegmentTask {
             url: s.url.clone(),
             byte_range: s.byte_range.clone(),
+            hls_key: s.key.clone(),
+            media_seq: i as u64,
         });
     }
 
     let audio_tasks: Option<Vec<MediaSegmentTask>> = audio_segments.map(|segs| {
-        let mut tasks = Vec::with_capacity(segs.len() + 1);
-        if let Some(first) = segs.first() {
-            if let Some(ref map) = first.init_map {
-                tasks.push(MediaSegmentTask {
-                    url: map.url.clone(),
-                    byte_range: map.byte_range.clone(),
-                });
+        let mut tasks = Vec::with_capacity(segs.len() + 2);
+        let mut last_amap: Option<String> = None;
+        for (i, s) in segs.into_iter().enumerate() {
+            if let Some(ref map) = s.init_map {
+                if last_amap.as_deref() != Some(map.url.as_str()) {
+                    tasks.push(MediaSegmentTask {
+                        url: map.url.clone(),
+                        byte_range: map.byte_range.clone(),
+                        hls_key: None,
+                        media_seq: 0,
+                    });
+                    last_amap = Some(map.url.clone());
+                }
             }
-        }
-        for s in segs {
             tasks.push(MediaSegmentTask {
                 url: s.url,
                 byte_range: s.byte_range,
+                hls_key: s.key,
+                media_seq: i as u64,
             });
         }
         tasks
@@ -3255,7 +3964,32 @@ async fn run_hls_download(
             managed.as_deref(),
             &[],
         ) {
-            try_run_ffmpeg_concat(&ff.path, &v_c, a_c.as_deref(), &work_c, &out_c).unwrap_or(false)
+            if has_fmp4_map {
+                // Stream-concatenate fMP4 init + fragments instead of passing headerless .m4s to concat demuxer.
+                let v_joined = work_c.join("hls_video_track.mp4");
+                if stream_concat_files(&v_c, &v_joined).is_ok() {
+                    let a_joined = a_c.as_ref().and_then(|af| {
+                        let ap = work_c.join("hls_audio_track.m4a");
+                        stream_concat_files(af, &ap).ok().map(|_| ap)
+                    });
+                    let mut cmd = std::process::Command::new(&ff.path);
+                    cmd.args(["-y", "-nostdin", "-i"]).arg(&v_joined);
+                    if let Some(ref ap) = a_joined {
+                        cmd.arg("-i").arg(ap);
+                    }
+                    cmd.args(["-c", "copy", "-movflags", "+faststart"]).arg(&out_c);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(MEDIA_CREATE_NO_WINDOW);
+                    }
+                    cmd.status().is_ok_and(|s| s.success() && filename::long_path(&out_c).is_file())
+                } else {
+                    false
+                }
+            } else {
+                try_run_ffmpeg_concat(&ff.path, &v_c, a_c.as_deref(), &work_c, &out_c).unwrap_or(false)
+            }
         } else {
             false
         };
@@ -3275,6 +4009,8 @@ async fn run_hls_download(
     .await
     .map_err(|e| EngineError::Message(e.to_string()))??;
 
+    save_attached_subtitles(&client, &manifest_url, &headers, &record, &final_path, read_timeout).await;
+    save_attached_subtitles(&client, &manifest_url, &headers, &record, &final_path, read_timeout).await;
     finalize_media_completion(
         &store,
         &mut record,
@@ -3355,12 +4091,16 @@ async fn run_dash_download(
             tasks.push(MediaSegmentTask {
                 url: init.clone(),
                 byte_range: None,
+                hls_key: None,
+                media_seq: 0,
             });
         }
         for s in &rep.segments {
             tasks.push(MediaSegmentTask {
                 url: s.url.clone(),
                 byte_range: s.byte_range.clone(),
+                hls_key: None,
+                media_seq: 0,
             });
         }
         tasks
@@ -3454,25 +4194,12 @@ async fn run_dash_download(
     let out_c = output_path.clone();
 
     let (final_path, final_size) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), EngineError> {
-        let concat_to_file = |parts: &[PathBuf], dst: &Path| -> std::io::Result<u64> {
-            use std::io::Write;
-            let mut f = std::fs::File::create(filename::long_path(dst))?;
-            let mut written = 0u64;
-            for p in parts {
-                let data = std::fs::read(filename::long_path(p))?;
-                f.write_all(&data)?;
-                written = written.saturating_add(data.len() as u64);
-            }
-            f.flush()?;
-            Ok(written)
-        };
-
         let video_joined = work_c.join("video_track.mp4");
-        let v_bytes = concat_to_file(&video_files, &video_joined)?;
+        let v_bytes = stream_concat_files(&video_files, &video_joined)?;
         let audio_joined = if let Some(ref a_files) = audio_files {
             if !a_files.is_empty() {
                 let ap = work_c.join("audio_track.m4a");
-                let _ = concat_to_file(a_files, &ap)?;
+                let _ = stream_concat_files(a_files, &ap)?;
                 Some(ap)
             } else {
                 None
@@ -3524,6 +4251,7 @@ async fn run_dash_download(
     .await
     .map_err(|e| EngineError::Message(e.to_string()))??;
 
+    save_attached_subtitles(&client, &manifest_url, &headers, &record, &final_path, read_timeout).await;
     finalize_media_completion(
         &store,
         &mut record,

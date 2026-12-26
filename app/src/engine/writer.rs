@@ -179,19 +179,29 @@ impl MemoryBudget {
     }
 
     /// Drops a permit while absorbing any deferred shrink from [`Self::resize`].
-    pub fn release_permit(&self, permit: OwnedSemaphorePermit) {
-        let pending = self.pending_shrink.load(Ordering::Acquire);
-        if pending > 0 {
+    pub fn release_permit(&self, mut permit: OwnedSemaphorePermit) {
+        let mut pending = self.pending_shrink.load(Ordering::Acquire);
+        while pending > 0 {
             let num = permit.num_permits();
             let take = pending.min(num);
-            if self
-                .pending_shrink
-                .compare_exchange(pending, pending - take, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                && take == num
-            {
-                permit.forget();
-                return;
+            match self.pending_shrink.compare_exchange_weak(
+                pending,
+                pending - take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if take == num {
+                        permit.forget();
+                        return;
+                    }
+                    if let Some(shrunk) = permit.split(take) {
+                        shrunk.forget();
+                    }
+                    drop(permit);
+                    return;
+                }
+                Err(actual) => pending = actual,
             }
         }
         drop(permit);
@@ -1109,10 +1119,10 @@ fn parse_tz_offset(s: &str) -> Option<i64> {
     if t.eq_ignore_ascii_case("GMT") || t.eq_ignore_ascii_case("UTC") || t == "Z" {
         return Some(0);
     }
-    if t.len() == 5 && (t.starts_with('+') || t.starts_with('-')) {
+    if t.len() == 5 && t.is_ascii() && (t.starts_with('+') || t.starts_with('-')) {
         let sign: i64 = if t.starts_with('+') { 1 } else { -1 };
-        let hours: i64 = t[1..3].parse().ok()?;
-        let mins: i64 = t[3..5].parse().ok()?;
+        let hours: i64 = t.get(1..3)?.parse().ok()?;
+        let mins: i64 = t.get(3..5)?.parse().ok()?;
         return Some(sign * (hours * 3_600 + mins * 60));
     }
     None

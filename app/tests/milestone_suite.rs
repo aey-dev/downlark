@@ -691,6 +691,12 @@ async fn m4_m5_queues_categories_scheduler_batch_media_security_proto() {
             server_mtime: None,
             content_encoding: None,
             content_type: None,
+            speed_limit_bps: 0,
+            custom_headers_json: None,
+            whole_file_md5: None,
+            completed_at: None,
+            media_meta_json: None,
+            subtitles_json: None,
         })
         .unwrap();
         db.upsert_queue_item(&QueueItemRecord {

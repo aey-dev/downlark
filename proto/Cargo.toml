@@ -1,9 +1,9 @@
 [package]
 name = "mdm-proto"
-version = "0.2.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
-repository = "https://github.com/aey-dev/mdm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "mdm_proto"

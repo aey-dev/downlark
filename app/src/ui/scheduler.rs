@@ -18,23 +18,25 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
-                        egui::RichText::new("Zamanlayıcı")
+                        egui::RichText::new(crate::i18n::t(app.lang, "Zamanlayıcı", "Scheduler"))
                             .font(FontId::new(22.0, bold_family()))
                             .color(p.text_primary),
                     );
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(crate::i18n::t(
+                            app.lang,
                             "Kuyrukları belirlediğiniz saatlerde otomatik başlatıp durdurun.",
-                        )
+                            "Automatically start and stop queues on your schedule.",
+                        ))
                         .size(12.5)
                         .color(p.text_secondary),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let lbl = if app.schedule_form.open {
-                        "Formu gizle"
+                        crate::i18n::t(app.lang, "Formu gizle", "Hide form")
                     } else {
-                        "Yeni Zamanlama"
+                        crate::i18n::t(app.lang, "Yeni Zamanlama", "New Schedule")
                     };
                     let icon = if app.schedule_form.open {
                         icons::X
@@ -44,9 +46,11 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                     if app.schedule_form.open {
                         if secondary_button(ui, Some(icon), lbl, &p).clicked() {
                             app.schedule_form.open = false;
+                            app.schedule_form.editing_id = None;
                         }
                     } else if primary_button(ui, Some(icon), lbl, &p).clicked() {
                         app.schedule_form.open = true;
+                        app.schedule_form.editing_id = None;
                     }
                 });
             });
@@ -61,15 +65,20 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
 
                     if app.schedule_form.open {
                         card_frame(&p).show(ui, |ui| {
+                            let form_title = if app.schedule_form.editing_id.is_some() {
+                                crate::i18n::t(app.lang, "Zamanlama Kuralını Düzenle", "Edit Schedule Rule")
+                            } else {
+                                crate::i18n::t(app.lang, "Yeni Zamanlama Kuralı", "New Schedule Rule")
+                            };
                             ui.label(
-                                egui::RichText::new("Yeni Zamanlama Kuralı")
+                                egui::RichText::new(form_title)
                                     .font(FontId::new(14.5, semibold_family()))
                                     .color(p.text_primary),
                             );
                             ui.add_space(8.0);
 
                             let queue_names: Vec<String> = if app.queues.is_empty() {
-                                vec!["Genel".to_string()]
+                                vec![crate::i18n::t(app.lang, "Genel", "General").to_string()]
                             } else {
                                 app.queues.iter().map(|q| q.name.clone()).collect()
                             };
@@ -77,11 +86,11 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                 app.schedule_form.queue_index = 0;
                             }
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Kuyruk")
+                                        egui::RichText::new(crate::i18n::t(app.lang, "Kuyruk", "Queue"))
                                             .size(11.5)
                                             .color(p.text_secondary),
                                     );
@@ -101,11 +110,14 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
 
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Tür")
+                                        egui::RichText::new(crate::i18n::t(app.lang, "Tür", "Type"))
                                             .size(11.5)
                                             .color(p.text_secondary),
                                     );
-                                    let kinds = ["Haftalık (her gün)", "Tek seferlik"];
+                                    let kinds = [
+                                        crate::i18n::t(app.lang, "Haftalık", "Weekly"),
+                                        crate::i18n::t(app.lang, "Tek seferlik", "One-time"),
+                                    ];
                                     egui::ComboBox::from_id_salt("sched_kind_cb")
                                         .width(160.0)
                                         .selected_text(kinds[app.schedule_form.kind_index.min(1)])
@@ -122,12 +134,17 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
 
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Bitiş güç eylemi")
+                                        egui::RichText::new(crate::i18n::t(app.lang, "Bitiş güç eylemi", "Power action"))
                                             .size(11.5)
                                             .color(p.text_secondary),
                                     );
-                                    let powers =
-                                        ["Yok", "Uyku", "Hazırda beklet", "Kilitle", "Kapat"];
+                                    let powers = [
+                                        crate::i18n::t(app.lang, "Yok", "None"),
+                                        crate::i18n::t(app.lang, "Uyku", "Sleep"),
+                                        crate::i18n::t(app.lang, "Hazırda beklet", "Hibernate"),
+                                        crate::i18n::t(app.lang, "Kilitle", "Lock"),
+                                        crate::i18n::t(app.lang, "Kapat", "Shutdown"),
+                                    ];
                                     egui::ComboBox::from_id_salt("sched_power_cb")
                                         .width(150.0)
                                         .selected_text(powers[app.schedule_form.power_index.min(4)])
@@ -143,12 +160,52 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                 });
                             });
 
+                            ui.add_space(8.0);
+                            if app.schedule_form.kind_index == 0 {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::t(app.lang, "Günler:", "Days:"))
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    for day in 0..7u8 {
+                                        let bit = 1u8 << day;
+                                        let active = (app.schedule_form.days_mask & bit) != 0;
+                                        let lbl = crate::i18n::weekday_short(app.lang, day);
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(lbl)
+                                                .size(11.5)
+                                                .color(if active { egui::Color32::WHITE } else { p.text_secondary }),
+                                        )
+                                        .fill(if active { p.accent_solid } else { p.surface_subtle })
+                                        .corner_radius(CornerRadius::same(7));
+                                        if ui.add(btn).clicked() {
+                                            app.schedule_form.days_mask ^= bit;
+                                        }
+                                    }
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::t(app.lang, "Tarih (YYYY-AA-GG)", "Date (YYYY-MM-DD)"))
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.schedule_form.one_time_date)
+                                            .desired_width(130.0)
+                                            .hint_text("2026-12-31"),
+                                    );
+                                });
+                            }
+
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Başlama (SS:DD)")
+                                        egui::RichText::new(crate::i18n::t(app.lang, "Başlama (SS:DD)", "Start (HH:MM)"))
                                             .size(11.5)
                                             .color(p.text_secondary),
                                     );
@@ -162,7 +219,7 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                 });
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Durdurma (SS:DD, opsiyonel)")
+                                        egui::RichText::new(crate::i18n::t(app.lang, "Durdurma (SS:DD, opsiyonel)", "Stop (HH:MM, optional)"))
                                             .size(11.5)
                                             .color(p.text_secondary),
                                     );
@@ -173,13 +230,19 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                     );
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(Align::Max), |ui| {
-                                    if primary_button(ui, Some(icons::CHECK), "Kural ekle", &p)
+                                    let save_lbl = if app.schedule_form.editing_id.is_some() {
+                                        crate::i18n::t(app.lang, "Kaydet", "Save")
+                                    } else {
+                                        crate::i18n::t(app.lang, "Kural ekle", "Add rule")
+                                    };
+                                    if primary_button(ui, Some(icons::CHECK), save_lbl, &p)
                                         .clicked()
                                     {
                                         app.submit_add_schedule();
                                     }
-                                    if secondary_button(ui, None, "Vazgeç", &p).clicked() {
+                                    if secondary_button(ui, None, crate::i18n::t(app.lang, "Vazgeç", "Cancel"), &p).clicked() {
                                         app.schedule_form.open = false;
+                                        app.schedule_form.editing_id = None;
                                     }
                                 });
                             });
@@ -301,7 +364,7 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                         if icon_button(
                                             ui,
                                             icons::TRASH,
-                                            "Zamanlamayı sil",
+                                            crate::i18n::t(app.lang, "Zamanlamayı sil", "Delete schedule"),
                                             true,
                                             30.0,
                                             &p,
@@ -309,6 +372,41 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                         .clicked()
                                         {
                                             app.delete_schedule(&sc.id);
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            icons::PENCIL_SIMPLE,
+                                            crate::i18n::t(app.lang, "Düzenle", "Edit"),
+                                            false,
+                                            30.0,
+                                            &p,
+                                        )
+                                        .clicked()
+                                        {
+                                            let q_idx = app.queues.iter().position(|q| q.id == sc.queue_id).unwrap_or(0);
+                                            let pw_idx = match sc.power_action.as_deref() {
+                                                Some("sleep") => 1,
+                                                Some("hibernate") => 2,
+                                                Some("lock") => 3,
+                                                Some("shutdown") => 4,
+                                                _ => 0,
+                                            };
+                                            let ot_date = sc
+                                                .one_time_ts
+                                                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                                                .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                                                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+                                            app.schedule_form = super::ScheduleFormState {
+                                                open: true,
+                                                editing_id: Some(sc.id.clone()),
+                                                queue_index: q_idx,
+                                                kind_index: usize::from(sc.kind.eq_ignore_ascii_case("one_time")),
+                                                days_mask: sc.days_mask as u8,
+                                                one_time_date: ot_date,
+                                                start_hm: sc.start_hm.clone().unwrap_or_else(|| "02:00".into()),
+                                                stop_hm: sc.stop_hm.clone().unwrap_or_default(),
+                                                power_index: pw_idx,
+                                            };
                                         }
                                         let mut enabled = sc.enabled;
                                         if toggle_switch(ui, &mut enabled, &p).changed() {

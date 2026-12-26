@@ -34,6 +34,12 @@ impl AuthScope {
 #[derive(Default)]
 pub struct SensitiveHeaders {
     inner: Mutex<HashMap<String, String>>,
+    cookies: Mutex<HashMap<String, String>>,
+    final_cookies: Mutex<HashMap<String, String>>,
+    proxy_auth: Mutex<HashMap<String, String>>,
+    credentials: Mutex<HashMap<String, (String, String)>>,
+    proxy_credentials: Mutex<HashMap<String, (String, String)>>,
+    custom_headers: Mutex<HashMap<String, Vec<(String, String)>>>,
 }
 
 impl fmt::Debug for SensitiveHeaders {
@@ -63,11 +69,86 @@ impl SensitiveHeaders {
     }
 
     pub fn remove(&self, download_id: &str) -> Option<String> {
+        self.cookies.lock().remove(download_id);
+        self.final_cookies.lock().remove(download_id);
+        self.proxy_auth.lock().remove(download_id);
+        self.credentials.lock().remove(download_id);
+        self.proxy_credentials.lock().remove(download_id);
+        self.custom_headers.lock().remove(download_id);
         self.inner.lock().remove(download_id)
+    }
+
+    pub fn set_credentials(&self, download_id: impl Into<String>, user: String, pass: String, is_proxy: bool) {
+        if is_proxy {
+            self.proxy_credentials.lock().insert(download_id.into(), (user, pass));
+        } else {
+            self.credentials.lock().insert(download_id.into(), (user, pass));
+        }
+    }
+
+    pub fn get_credentials(&self, download_id: &str, is_proxy: bool) -> Option<(String, String)> {
+        if is_proxy {
+            self.proxy_credentials.lock().get(download_id).cloned()
+        } else {
+            self.credentials.lock().get(download_id).cloned()
+        }
+    }
+
+    pub fn set_cookies(&self, download_id: impl Into<String>, cookie_header: impl Into<String>) {
+        let val = cookie_header.into();
+        if val.trim().is_empty() {
+            return;
+        }
+        self.cookies.lock().insert(download_id.into(), val);
+    }
+
+    pub fn get_cookies(&self, download_id: &str) -> Option<String> {
+        self.cookies.lock().get(download_id).cloned()
+    }
+
+    pub fn set_final_cookies(&self, download_id: impl Into<String>, cookie_header: impl Into<String>) {
+        let val = cookie_header.into();
+        if val.trim().is_empty() {
+            return;
+        }
+        self.final_cookies.lock().insert(download_id.into(), val);
+    }
+
+    pub fn get_final_cookies(&self, download_id: &str) -> Option<String> {
+        self.final_cookies.lock().get(download_id).cloned()
+    }
+
+    pub fn set_proxy_auth(&self, download_id: impl Into<String>, auth_header: impl Into<String>) {
+        let val = auth_header.into();
+        if val.trim().is_empty() {
+            return;
+        }
+        self.proxy_auth.lock().insert(download_id.into(), val);
+    }
+
+    pub fn get_proxy_auth(&self, download_id: &str) -> Option<String> {
+        self.proxy_auth.lock().get(download_id).cloned()
+    }
+
+    pub fn set_custom_headers(&self, download_id: impl Into<String>, headers: Vec<(String, String)>) {
+        if headers.is_empty() {
+            return;
+        }
+        self.custom_headers.lock().insert(download_id.into(), headers);
+    }
+
+    pub fn get_custom_headers(&self, download_id: &str) -> Vec<(String, String)> {
+        self.custom_headers.lock().get(download_id).cloned().unwrap_or_default()
     }
 
     pub fn clear(&self) {
         self.inner.lock().clear();
+        self.cookies.lock().clear();
+        self.final_cookies.lock().clear();
+        self.proxy_auth.lock().clear();
+        self.credentials.lock().clear();
+        self.proxy_credentials.lock().clear();
+        self.custom_headers.lock().clear();
     }
 
     pub fn len(&self) -> usize {
@@ -131,7 +212,7 @@ pub struct DigestChallenge {
 impl DigestChallenge {
     pub fn parse(header_value: &str) -> Option<Self> {
         let trimmed = header_value.trim();
-        let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("digest ") {
+        let rest = if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("digest ")) {
             trimmed[7..].trim()
         } else {
             return None;

@@ -490,17 +490,22 @@ pub fn speed_sparkline(
         line_pts.push(Pos2::new(x, y));
     }
 
-    let mut area_pts = Vec::with_capacity(n + 2);
-    area_pts.push(Pos2::new(line_pts[0].x, rect.bottom() - pad_bottom));
-    area_pts.extend_from_slice(&line_pts);
-    area_pts.push(Pos2::new(
-        line_pts[line_pts.len() - 1].x,
-        rect.bottom() - pad_bottom,
-    ));
-
+    // Render filled area using vertical quad strips instead of convex_polygon so concave multi-peak graphs never overlap.
     let fill_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if p.dark { 36 } else { 28 });
-    ui.painter()
-        .add(PathShape::convex_polygon(area_pts, fill_color, Stroke::NONE));
+    let baseline = rect.bottom() - pad_bottom;
+    let mut mesh = egui::Mesh::default();
+    for pair in line_pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let base_idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(a, fill_color);
+        mesh.colored_vertex(b, fill_color);
+        mesh.colored_vertex(Pos2::new(b.x, baseline), fill_color);
+        mesh.colored_vertex(Pos2::new(a.x, baseline), fill_color);
+        mesh.add_triangle(base_idx, base_idx + 1, base_idx + 2);
+        mesh.add_triangle(base_idx, base_idx + 2, base_idx + 3);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
     ui.painter()
         .add(PathShape::line(line_pts, Stroke::new(1.6, color)));
 }
@@ -707,7 +712,7 @@ pub fn custom_titlebar(
     }
 }
 
-/// 6px border & corner hit-test for frameless window resizing.
+/// 6px border & corner hit-test for frameless window resizing (excluding titlebar caption buttons).
 pub fn handle_frameless_resize(ctx: &egui::Context, is_maximized: bool) {
     if is_maximized {
         return;
@@ -716,6 +721,14 @@ pub fn handle_frameless_resize(ctx: &egui::Context, is_maximized: bool) {
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
         return;
     };
+    // Keep top-right caption buttons (Min / Max / Close = 3 * 46px wide, 38px tall) clickable without resize hijack.
+    let caption_zone = Rect::from_min_max(
+        Pos2::new(rect.right() - 140.0, rect.top()),
+        Pos2::new(rect.right(), rect.top() + 38.0),
+    );
+    if caption_zone.contains(pos) {
+        return;
+    }
     let border = 6.0;
     let left = pos.x - rect.left() < border;
     let right = rect.right() - pos.x < border;

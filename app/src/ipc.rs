@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mdm_proto::{
-    parse_request, CapturePayload, CaptureRulesDto, IpcReply, IpcRequest, RejectReason,
-    MAX_IPC_FRAME,
+    parse_request, CapturePayload, CaptureRulesDto, DownloadSummaryDto, IpcReply, IpcRequest,
+    RejectReason, MAX_IPC_FRAME,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -267,6 +267,32 @@ fn validate_capture_rules(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ExtensionConnectionInfo {
+    pub extension_version: Option<String>,
+    pub last_seen_unix: Option<i64>,
+    pub ping_count: u64,
+}
+
+static EXT_STATUS: std::sync::OnceLock<Mutex<ExtensionConnectionInfo>> = std::sync::OnceLock::new();
+
+pub fn extension_connection_info() -> ExtensionConnectionInfo {
+    EXT_STATUS
+        .get_or_init(|| Mutex::new(ExtensionConnectionInfo::default()))
+        .lock()
+        .clone()
+}
+
+fn record_extension_heartbeat(extension_version: Option<String>) {
+    let slot = EXT_STATUS.get_or_init(|| Mutex::new(ExtensionConnectionInfo::default()));
+    let mut guard = slot.lock();
+    if let Some(v) = extension_version.filter(|s| !s.trim().is_empty()) {
+        guard.extension_version = Some(v);
+    }
+    guard.last_seen_unix = Some(chrono::Utc::now().timestamp());
+    guard.ping_count = guard.ping_count.saturating_add(1);
+}
+
 fn capture_to_request(payload: CapturePayload, playlists: &PlaylistTextCache) -> DownloadRequest {
     let manifest_body = payload
         .manifest_body
@@ -287,6 +313,11 @@ fn capture_to_request(payload: CapturePayload, playlists: &PlaylistTextCache) ->
         manifest_body,
         content_type: payload.content_type,
         file_size_hint: payload.file_size,
+        queue_id: payload.queue_id,
+        category_id: payload.category_id,
+        dest_dir: payload.dest_dir,
+        custom_headers: payload.custom_headers,
+        subtitles: payload.subtitles,
         ..DownloadRequest::default()
     }
 }
@@ -511,10 +542,28 @@ async fn process_payload(
     };
 
     match request {
-        IpcRequest::Ping | IpcRequest::Hello { .. } => IpcReply::ok_ping(
-            Some(env!("CARGO_PKG_VERSION").to_string()),
-            Some(manager.capture_rules()),
-        ),
+        IpcRequest::Ping => {
+            record_extension_heartbeat(None);
+            let mut rules = manager.capture_rules();
+            rules.language = Some(
+                crate::i18n::resolve_lang(&manager.settings.lock().language)
+                    .as_code()
+                    .to_string(),
+            );
+            IpcReply::ok_ping(Some(env!("CARGO_PKG_VERSION").to_string()), Some(rules))
+        }
+        IpcRequest::Hello {
+            extension_version, ..
+        } => {
+            record_extension_heartbeat(extension_version);
+            let mut rules = manager.capture_rules();
+            rules.language = Some(
+                crate::i18n::resolve_lang(&manager.settings.lock().language)
+                    .as_code()
+                    .to_string(),
+            );
+            IpcReply::ok_ping(Some(env!("CARGO_PKG_VERSION").to_string()), Some(rules))
+        }
         IpcRequest::Show => {
             on_show();
             IpcReply::ok_accepted(None)
@@ -526,7 +575,101 @@ async fn process_payload(
             if state.playlists.put(tab_id, &url, body) {
                 IpcReply::ok_accepted(None)
             } else {
-                IpcReply::rejected(RejectReason::MinSize, "Playlist boyut sınırı aşıldı")
+                IpcReply::rejected(
+                    RejectReason::PayloadTooLarge,
+                    "Playlist boyut sınırı aşıldı",
+                )
+            }
+        }
+        IpcRequest::CliAdd(capture) => {
+            let capture = *capture;
+            if !is_http_url(&capture.url) {
+                return IpcReply::rejected(RejectReason::UnsupportedUrl, "Desteklenmeyen URL");
+            }
+            let req = capture_to_request(capture, &state.playlists);
+            match manager.enqueue_fast(req).await {
+                Ok(view) => IpcReply::ok_accepted(Some(view.id)),
+                Err(err) => IpcReply::err(err.to_string()),
+            }
+        }
+        IpcRequest::ListDownloads { limit } => {
+            let cap = limit.unwrap_or(20).clamp(1, 50);
+            let (dl_cnt, _q_cnt, total_speed) = manager.active_summary();
+            let list = manager
+                .snapshot()
+                .unwrap_or_default()
+                .into_iter()
+                .take(cap)
+                .map(|v| DownloadSummaryDto {
+                    id: v.id,
+                    filename: v.filename,
+                    status: v.status,
+                    downloaded: v.downloaded,
+                    total_size: v.total_size,
+                    speed_bps: v.speed_bps,
+                    eta_secs: v.eta_secs,
+                    error: v.error_title.or(v.error),
+                })
+                .collect();
+            IpcReply::ok_downloads(list, dl_cnt, total_speed)
+        }
+        IpcRequest::DownloadAction { id, action } => {
+            let res = match action.trim().to_ascii_lowercase().as_str() {
+                "pause" => manager.pause(&id).await,
+                "resume" | "retry" => manager.resume(&id).await,
+                "cancel" => manager.cancel(&id).await,
+                "pauseall" | "pause_all" => manager.pause_all().await,
+                "resumeall" | "resume_all" => manager.resume_all().await,
+                "open" => {
+                    if let Ok(Some(rec)) = manager.store.lock().get_download(&id) {
+                        if rec.status == "completed" {
+                            crate::platform::open_path(&rec.dest_path);
+                        }
+                    }
+                    Ok(())
+                }
+                "reveal" => {
+                    if let Ok(Some(rec)) = manager.store.lock().get_download(&id) {
+                        crate::platform::reveal_path(&rec.dest_path);
+                    }
+                    Ok(())
+                }
+                _ => return IpcReply::err_with_reason(RejectReason::InvalidMessage, "Unknown action"),
+            };
+            match res {
+                Ok(()) => IpcReply::ok_accepted(Some(id)),
+                Err(err) => IpcReply::err(err.to_string()),
+            }
+        }
+        IpcRequest::UpdateRules(rules) => {
+            let mut next = manager.settings.lock().clone();
+            next.capture_enabled = rules.enabled;
+            next.min_capture_size_kb = rules.min_size_kb;
+            next.hold_to_capture = rules.hold_to_capture;
+            next.allow_incognito_capture = rules.allow_incognito;
+            next.excluded_sites = rules
+                .excluded_sites
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(lang) = rules.language.as_deref() {
+                if matches!(lang, "tr" | "en" | "system") {
+                    next.language = lang.to_string();
+                }
+            }
+            match manager.update_settings(next) {
+                Ok(_) => {
+                    manager.emit_snapshot();
+                    let mut updated = manager.capture_rules();
+                    updated.language = Some(
+                        crate::i18n::resolve_lang(&manager.settings.lock().language)
+                            .as_code()
+                            .to_string(),
+                    );
+                    IpcReply::ok_ping(Some(env!("CARGO_PKG_VERSION").to_string()), Some(updated))
+                }
+                Err(err) => IpcReply::err(err.to_string()),
             }
         }
         IpcRequest::Capture(capture) => {
@@ -578,21 +721,26 @@ async fn process_payload(
             }
 
             let rules = manager.capture_rules();
+            let total_items = items.len();
             let reqs: Vec<DownloadRequest> = items
                 .into_iter()
                 .filter(|item| validate_capture_rules(item, &rules, now_ms).is_ok())
                 .map(|item| capture_to_request(item, &state.playlists))
                 .collect();
+            let rejected = total_items.saturating_sub(reqs.len());
 
             if reqs.is_empty() {
-                return IpcReply::rejected(
+                let mut reply = IpcReply::rejected(
                     RejectReason::UnsupportedUrl,
                     "Kabul edilen indirme yok",
                 );
+                reply.accepted_count = Some(0);
+                reply.rejected_count = Some(rejected);
+                return reply;
             }
 
             match manager.enqueue_batch(reqs).await {
-                Ok(_) => IpcReply::ok_accepted(None),
+                Ok(views) => IpcReply::ok_batch(views.len(), total_items.saturating_sub(views.len())),
                 Err(err) => IpcReply::err(err.to_string()),
             }
         }
@@ -647,6 +795,7 @@ mod tests {
             hold_to_capture: false,
             excluded_sites: vec![],
             allow_incognito: false,
+            language: Some("system".into()),
         }
     }
 

@@ -44,23 +44,31 @@ pub fn classify_filename(filename: &str) -> FileKind {
 }
 
 pub fn format_status_short(status: &str) -> &'static str {
+    format_status_short_lang(status, crate::i18n::Lang::Tr)
+}
+
+pub fn format_status_short_lang(status: &str, lang: crate::i18n::Lang) -> &'static str {
     match status {
-        "queued" => "Kuyrukta",
-        "downloading" => "İndiriliyor",
-        "paused" => "Duraklatıldı",
-        "completed" => "Tamamlandı",
-        "error" => "Hata",
-        "cancelled" => "İptal",
-        _ => "Bilinmiyor",
+        "queued" => crate::i18n::t(lang, "Kuyrukta", "Queued"),
+        "downloading" => crate::i18n::t(lang, "İndiriliyor", "Downloading"),
+        "paused" => crate::i18n::t(lang, "Duraklatıldı", "Paused"),
+        "completed" => crate::i18n::t(lang, "Tamamlandı", "Completed"),
+        "error" => crate::i18n::t(lang, "Hata", "Error"),
+        "cancelled" => crate::i18n::t(lang, "İptal", "Cancelled"),
+        _ => crate::i18n::t(lang, "Bilinmiyor", "Unknown"),
     }
 }
 
 pub fn format_power_action(action: &str) -> &'static str {
+    format_power_action_lang(action, crate::i18n::Lang::Tr)
+}
+
+pub fn format_power_action_lang(action: &str, lang: crate::i18n::Lang) -> &'static str {
     match action.trim().to_ascii_lowercase().as_str() {
-        "sleep" => "Uyku",
-        "hibernate" => "Hazırda beklet",
-        "lock" => "Ekran kilitle",
-        "shutdown" => "Kapatma",
+        "sleep" => crate::i18n::t(lang, "Uyku", "Sleep"),
+        "hibernate" => crate::i18n::t(lang, "Hazırda beklet", "Hibernate"),
+        "lock" => crate::i18n::t(lang, "Ekran kilitle", "Lock"),
+        "shutdown" => crate::i18n::t(lang, "Kapatma", "Shutdown"),
         _ => "",
     }
 }
@@ -91,28 +99,37 @@ pub fn format_speed(bps: u64) -> String {
     }
 }
 
-/// Formats ETA using crisp Turkish units (`sa` / `dk` / `sn`).
+/// Formats ETA using crisp TR (`sa`/`dk`/`sn`) or EN (`h`/`m`/`s`) units.
 pub fn format_eta(secs: Option<u64>) -> String {
+    format_eta_lang(secs, crate::i18n::Lang::Tr)
+}
+
+pub fn format_eta_lang(secs: Option<u64>, lang: crate::i18n::Lang) -> String {
     let Some(secs) = secs else {
         return "—".into();
     };
+    let (h_u, m_u, s_u) = if lang.is_en() {
+        ("h", "m", "s")
+    } else {
+        ("sa", "dk", "sn")
+    };
     if secs < 60 {
-        return format!("{secs} sn");
+        return format!("{secs} {s_u}");
     }
     if secs < 3600 {
         let mins = secs / 60;
         let rem = secs % 60;
         if rem == 0 {
-            return format!("{mins} dk");
+            return format!("{mins} {m_u}");
         }
-        return format!("{mins} dk {rem} sn");
+        return format!("{mins} {m_u} {rem} {s_u}");
     }
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
     if mins == 0 {
-        format!("{hours} sa")
+        format!("{hours} {h_u}")
     } else {
-        format!("{hours} sa {mins} dk")
+        format!("{hours} {h_u} {mins} {m_u}")
     }
 }
 
@@ -129,12 +146,18 @@ pub fn progress_ratio(item: &DownloadView) -> f32 {
 }
 
 pub fn percent_text(item: &DownloadView) -> String {
+    percent_text_lang(item, crate::i18n::Lang::Tr)
+}
+
+pub fn percent_text_lang(item: &DownloadView, lang: crate::i18n::Lang) -> String {
     let ratio = progress_ratio(item);
     let pct = (ratio * 100.0).clamp(0.0, 100.0);
     if item.status == "completed" || pct >= 100.0 {
-        "%100".into()
+        if lang.is_en() { "100%".into() } else { "%100".into() }
     } else if pct <= 0.0 {
-        "%0".into()
+        if lang.is_en() { "0%".into() } else { "%0".into() }
+    } else if lang.is_en() {
+        format!("{pct:.1}%")
     } else {
         format!("%{pct:.1}")
     }
@@ -167,12 +190,29 @@ pub fn size_text(item: &DownloadView) -> String {
 }
 
 pub fn speed_limit_label(index: i32) -> &'static str {
+    speed_limit_label_lang(index, crate::i18n::Lang::Tr)
+}
+
+pub fn speed_limit_label_lang(index: i32, lang: crate::i18n::Lang) -> &'static str {
     match index {
         1 => "512 KB/s",
         2 => "1 MB/s",
         3 => "5 MB/s",
         4 => "10 MB/s",
-        _ => "Limitsiz",
+        _ => crate::i18n::t(lang, "Limitsiz", "Unlimited"),
+    }
+}
+
+pub fn speed_limit_display_label(bps: u64, mode: &str, lang: crate::i18n::Lang) -> String {
+    if mode.eq_ignore_ascii_case("off") || bps == 0 {
+        return crate::i18n::t(lang, "Limitsiz", "Unlimited").to_string();
+    }
+    match bps {
+        v if v == 512 * 1024 => "512 KB/s".into(),
+        v if v == 1024 * 1024 => "1 MB/s".into(),
+        v if v == 5 * 1024 * 1024 => "5 MB/s".into(),
+        v if v == 10 * 1024 * 1024 => "10 MB/s".into(),
+        custom => format_speed(custom),
     }
 }
 
@@ -193,7 +233,7 @@ pub fn speed_limit_index_for_bps(bps: u64) -> i32 {
         v if v == 1024 * 1024 => 2,
         v if v == 5 * 1024 * 1024 => 3,
         v if v == 10 * 1024 * 1024 => 4,
-        _ => 0,
+        _ => -1, // custom value — never falsely display as "Unlimited"
     }
 }
 
@@ -223,6 +263,15 @@ mod tests {
             error_action: None,
             priority: 0,
             total_speed_ready: true,
+            speed_limit_bps: 0,
+            final_url: "https://example.com/a.zip".into(),
+            source_url: None,
+            content_type: None,
+            accept_ranges: true,
+            etag: None,
+            last_modified: None,
+            completed_at: None,
+            media_meta_json: None,
         }
     }
 

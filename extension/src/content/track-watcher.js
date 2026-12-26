@@ -102,6 +102,12 @@
     if (!root || typeof root.querySelectorAll !== "function") return;
     const tracks = root.querySelectorAll("track");
     for (const track of tracks) watchTrack(track);
+    const elements = root.querySelectorAll("*");
+    for (const el of elements) {
+      if (el.shadowRoot) {
+        scan(el.shadowRoot);
+      }
+    }
   }
 
   scan(document);

@@ -52,9 +52,27 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Copy-Item -Path $appSrc -Destination (Join-Path $OutDir "my-download-manager.exe") -Force
 Copy-Item -Path $hostSrc -Destination (Join-Path $OutDir "mdm-native-host.exe") -Force
 
-$extDistDst = Join-Path $OutDir "extension\dist"
-New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "extension") | Out-Null
-Copy-Item -Path $extDistSrc -Destination $extDistDst -Recurse -Force
+foreach ($asset in @("LICENSE", "OFL-Inter.txt")) {
+  $srcAsset = Join-Path $root $asset
+  if (Test-Path $srcAsset) {
+    Copy-Item -Path $srcAsset -Destination (Join-Path $OutDir $asset) -Force
+  }
+}
+
+$extDst = Join-Path $OutDir "extension"
+New-Item -ItemType Directory -Force -Path $extDst | Out-Null
+$extFirefoxXpi = Join-Path $extDistSrc "mdm-extension-firefox.xpi"
+if (Test-Path $extFirefoxXpi) {
+  Copy-Item -Path $extFirefoxXpi -Destination (Join-Path $extDst "mdm-extension-firefox.xpi") -Force
+}
+$extChromiumSrc = Join-Path $extDistSrc "chromium"
+if (Test-Path $extChromiumSrc) {
+  Copy-Item -Path $extChromiumSrc -Destination (Join-Path $extDst "chromium") -Recurse -Force
+}
+$extFirefoxSrc = Join-Path $extDistSrc "firefox"
+if (Test-Path $extFirefoxSrc) {
+  Copy-Item -Path $extFirefoxSrc -Destination (Join-Path $extDst "firefox") -Recurse -Force
+}
 
 Write-Utf8NoBom -Path (Join-Path $OutDir "portable.txt") -Content "Portable mode enabled. Application data is stored in .\data\`n"
 
@@ -63,25 +81,27 @@ My Download Manager - Portable Surum / Portable Edition
 =======================================================
 
 Kullanim (TR):
-1. Bu klasoru istediginiz konuma tasiyabilirsiniz.
+1. Bu klasoru istediginiz konuma (USB bellek dahil) tasiyabilirsiniz.
 2. portable.txt dosyasi bulundugu surece veritabani, ayarlar ve native host
    manifest dosyalari .\data\ klasorunde saklanir.
-3. Uygulamayi baslatmak icin my-download-manager.exe dosyasini calistirin.
-   Ilk acilista tarayici native messaging kayitlari otomatik guncellenir.
+3. USB'de veya bilgisayarda iz birakmamak icin tarayici kaydi OTOMATIK yapilmaz.
+   Tarayici entegrasyonu isterseniz: Ayarlar -> Tarayici -> "Native Host Kaydet / Onar"
+   butonuna tiklayin; cikarirken ayni ekrandan "Kayitlari Temizle" ile silebilirsiniz.
 4. Tarayici eklentisini yukleyin:
-   - Firefox: about:debugging -> Bu Firefox -> Gecici Eklenti Yukle ->
-     extension\dist\firefox\manifest.json
-   - Chrome/Edge/Brave/Chromium: chrome://extensions -> Gelistirici modu ->
-     Paketlenmemis oge yukle -> extension\dist\chromium
+   - Firefox: extension\mdm-extension-firefox.xpi veya about:debugging ->
+     extension\firefox\manifest.json
+   - Chrome/Edge/Brave/Vivaldi: chrome://extensions -> Gelistirici modu ->
+     Paketlenmemis oge yukle -> extension\chromium
 
 Usage (EN):
-1. Move this folder anywhere you like.
+1. Move this folder anywhere you like (including a USB drive).
 2. While portable.txt is present, database, settings, and native messaging
    manifests are stored inside .\data\.
-3. Launch my-download-manager.exe. Native messaging host registration is
-   updated automatically on startup.
-4. Load the browser extension from extension\dist\firefox or
-   extension\dist\chromium.
+3. To leave zero traces on the host PC, browser registration is NOT automatic.
+   To enable it, open Settings -> Browser -> "Register / Repair Native Host";
+   before unplugging, click "Unregister / Clean" on the same page.
+4. Load the browser extension from extension\mdm-extension-firefox.xpi (Firefox)
+   or extension\chromium (Chrome/Edge/Brave/Vivaldi).
 '@
 
 Write-Utf8NoBom -Path (Join-Path $OutDir "PORTABLE-README.txt") -Content $readme

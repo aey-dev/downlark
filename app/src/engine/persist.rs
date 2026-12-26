@@ -6,7 +6,75 @@ use serde::{Deserialize, Serialize};
 
 use super::{DownloadView, EngineError, Settings};
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
+
+const DOWNLOAD_COLS: &str = "id, url, final_url, filename, dest_path, total_size, downloaded, status, error, \
+    connections, accept_ranges, etag, last_modified, cookies, referrer, user_agent, \
+    created_at, updated_at, category_id, queue_id, expected_checksum, source_url, \
+    min_speed_note, priority, server_mtime, content_encoding, content_type, \
+    speed_limit_bps, custom_headers_json, whole_file_md5, completed_at, media_meta_json, \
+    subtitles_json, cookies_encrypted";
+
+fn protect_secret(plaintext: &str) -> (String, bool) {
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        if let Some(enc) = super::auth::dpapi_protect(plaintext.as_bytes()) {
+            return (
+                format!("dpapi:{}", base64::engine::general_purpose::STANDARD.encode(enc)),
+                true,
+            );
+        }
+    }
+    (plaintext.to_string(), false)
+}
+
+fn unprotect_secret(stored: &str) -> String {
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        if let Some(b64) = stored.strip_prefix("dpapi:") {
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                if let Some(plain) = super::auth::dpapi_unprotect(&raw) {
+                    if let Ok(text) = String::from_utf8(plain) {
+                        return text;
+                    }
+                }
+            }
+        }
+    }
+    stored.to_string()
+}
+
+pub fn redact_proxy_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
+        }
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            return format!("{scheme}://{host}");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn proxy_has_credentials(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return !parsed.username().is_empty() || parsed.password().is_some();
+    }
+    trimmed
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.contains('@'))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRecord {
@@ -46,6 +114,18 @@ pub struct DownloadRecord {
     pub content_encoding: Option<String>,
     #[serde(default)]
     pub content_type: Option<String>,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub custom_headers_json: Option<String>,
+    #[serde(default)]
+    pub whole_file_md5: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub media_meta_json: Option<String>,
+    #[serde(default)]
+    pub subtitles_json: Option<String>,
 }
 
 impl DownloadRecord {
@@ -74,6 +154,15 @@ impl DownloadRecord {
                 .map(|g| super::error_action_label(g.action).to_string()),
             priority: self.priority,
             total_speed_ready: speed_bps > 0,
+            speed_limit_bps: self.speed_limit_bps,
+            final_url: self.final_url.clone(),
+            source_url: self.source_url.clone(),
+            content_type: self.content_type.clone(),
+            accept_ranges: self.accept_ranges,
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+            completed_at: self.completed_at,
+            media_meta_json: self.media_meta_json.clone(),
         }
     }
 }
@@ -151,6 +240,37 @@ pub struct ScheduleRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedDownloadRecord {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub final_url: String,
+    pub filename: String,
+    pub dest_path: String,
+    #[serde(default)]
+    pub total_size: Option<u64>,
+    #[serde(default)]
+    pub downloaded: u64,
+    pub status: String,
+    #[serde(default)]
+    pub connections: u32,
+    #[serde(default)]
+    pub queue_id: Option<String>,
+    #[serde(default)]
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub expected_checksum: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotPayload {
     #[serde(default)]
     queues: Vec<QueueRecord>,
@@ -160,6 +280,8 @@ struct SnapshotPayload {
     settings: BTreeMap<String, String>,
     #[serde(default)]
     schedules: Vec<ScheduleRecord>,
+    #[serde(default)]
+    downloads: Vec<ExportedDownloadRecord>,
 }
 
 /// Safely converts `u64` to SQLite signed `INTEGER` without silent wraparound.
@@ -250,6 +372,17 @@ impl Store {
         Ok(())
     }
 
+    /// Runs `PRAGMA optimize`, WAL checkpoint truncate, and returns `integrity_check` result.
+    pub fn maintain_db(&self) -> Result<String, EngineError> {
+        self.conn.execute_batch(
+            "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        let res: String = self
+            .conn
+            .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+        Ok(res)
+    }
+
     pub fn schema_version(&self) -> Result<i32, EngineError> {
         let v: i32 = self
             .conn
@@ -260,17 +393,28 @@ impl Store {
     pub fn insert_download(&self, record: &DownloadRecord) -> Result<(), EngineError> {
         let total_size = record.total_size.map(to_i64).transpose()?;
         let downloaded = to_i64(record.downloaded)?;
+        let (stored_cookies, cookies_enc) = match record.cookies.as_deref() {
+            Some(c) if !c.is_empty() => {
+                let (val, enc) = protect_secret(c);
+                (Some(val), enc)
+            }
+            _ => (None, false),
+        };
         self.conn.execute(
             "INSERT INTO downloads (
                 id, url, final_url, filename, dest_path, total_size, downloaded, status, error,
                 connections, accept_ranges, etag, last_modified, cookies, referrer, user_agent,
                 created_at, updated_at, category_id, queue_id, expected_checksum, source_url,
-                min_speed_note, priority, server_mtime, content_encoding, content_type
+                min_speed_note, priority, server_mtime, content_encoding, content_type,
+                speed_limit_bps, custom_headers_json, whole_file_md5, completed_at, media_meta_json,
+                subtitles_json, cookies_encrypted
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24, ?25, ?26, ?27
+                ?23, ?24, ?25, ?26, ?27,
+                ?28, ?29, ?30, ?31, ?32,
+                ?33, ?34
             )",
             params![
                 record.id,
@@ -286,7 +430,7 @@ impl Store {
                 record.accept_ranges as i64,
                 record.etag,
                 record.last_modified,
-                record.cookies,
+                stored_cookies,
                 record.referrer,
                 record.user_agent,
                 record.created_at,
@@ -299,32 +443,31 @@ impl Store {
                 record.priority,
                 record.server_mtime,
                 record.content_encoding,
-                record.content_type
+                record.content_type,
+                to_i64(record.speed_limit_bps)?,
+                record.custom_headers_json,
+                record.whole_file_md5,
+                record.completed_at,
+                record.media_meta_json,
+                record.subtitles_json,
+                cookies_enc as i64
             ],
         )?;
         Ok(())
     }
 
     pub fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>, EngineError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, url, final_url, filename, dest_path, total_size, downloaded, status, error,
-                    connections, accept_ranges, etag, last_modified, cookies, referrer, user_agent,
-                    created_at, updated_at, category_id, queue_id, expected_checksum, source_url,
-                    min_speed_note, priority, server_mtime, content_encoding, content_type
-             FROM downloads WHERE id = ?1",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {DOWNLOAD_COLS} FROM downloads WHERE id = ?1"
+        ))?;
         let row = stmt.query_row(params![id], map_download).optional()?;
         Ok(row)
     }
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>, EngineError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, url, final_url, filename, dest_path, total_size, downloaded, status, error,
-                    connections, accept_ranges, etag, last_modified, cookies, referrer, user_agent,
-                    created_at, updated_at, category_id, queue_id, expected_checksum, source_url,
-                    min_speed_note, priority, server_mtime, content_encoding, content_type
-             FROM downloads ORDER BY created_at DESC",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {DOWNLOAD_COLS} FROM downloads ORDER BY created_at DESC"
+        ))?;
         let rows = stmt.query_map([], map_download)?;
         let mut out = Vec::new();
         for row in rows {
@@ -343,17 +486,13 @@ impl Store {
     ) -> Result<Vec<DownloadRecord>, EngineError> {
         let size_i64 = total_size.map(to_i64).transpose()?;
         let etag_clean = etag.map(str::trim).filter(|s| !s.is_empty());
-        let mut stmt = self.conn.prepare(
-            "SELECT id, url, final_url, filename, dest_path, total_size, downloaded, status, error,
-                    connections, accept_ranges, etag, last_modified, cookies, referrer, user_agent,
-                    created_at, updated_at, category_id, queue_id, expected_checksum, source_url,
-                    min_speed_note, priority, server_mtime, content_encoding, content_type
-             FROM downloads
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {DOWNLOAD_COLS} FROM downloads
              WHERE url = ?1
                 OR (?3 IS NOT NULL AND filename = ?2 AND total_size = ?3)
                 OR (?4 IS NOT NULL AND etag = ?4)
-             ORDER BY created_at DESC",
-        )?;
+             ORDER BY created_at DESC"
+        ))?;
         let rows = stmt.query_map(params![url, filename, size_i64, etag_clean], map_download)?;
         let mut out = Vec::new();
         for row in rows {
@@ -493,8 +632,112 @@ impl Store {
     /// Clears persisted cookies for a download after completion or cancellation.
     pub fn clear_cookies_for_download(&self, id: &str) -> Result<(), EngineError> {
         self.conn.execute(
-            "UPDATE downloads SET cookies = NULL, updated_at = ?1 WHERE id = ?2",
+            "UPDATE downloads SET cookies = NULL, cookies_encrypted = 0, updated_at = ?1 WHERE id = ?2",
             params![chrono::Utc::now().timestamp(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_completed_at(&self, id: &str, ts: Option<i64>) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE downloads SET completed_at = ?1, updated_at = ?2 WHERE id = ?3",
+            params![ts, chrono::Utc::now().timestamp(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_whole_file_md5(&self, id: &str, md5: Option<&str>) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE downloads SET whole_file_md5 = ?1, updated_at = ?2 WHERE id = ?3",
+            params![md5, chrono::Utc::now().timestamp(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_media_meta(
+        &self,
+        id: &str,
+        media_meta_json: Option<&str>,
+        subtitles_json: Option<&str>,
+    ) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE downloads SET media_meta_json = ?1, subtitles_json = ?2, updated_at = ?3 WHERE id = ?4",
+            params![media_meta_json, subtitles_json, chrono::Utc::now().timestamp(), id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_download_metadata(
+        &self,
+        id: &str,
+        queue_id: Option<&str>,
+        category_id: Option<&str>,
+        priority: i32,
+        connections: u32,
+        speed_limit_bps: u64,
+        expected_checksum: Option<&str>,
+    ) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE downloads
+             SET queue_id = ?1,
+                 category_id = ?2,
+                 priority = ?3,
+                 connections = ?4,
+                 speed_limit_bps = ?5,
+                 expected_checksum = ?6,
+                 updated_at = ?7
+             WHERE id = ?8",
+            params![
+                queue_id,
+                category_id,
+                priority,
+                connections.clamp(1, 16) as i64,
+                to_i64(speed_limit_bps)?,
+                expected_checksum,
+                chrono::Utc::now().timestamp(),
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_refresh_credentials(
+        &self,
+        id: &str,
+        final_url: &str,
+        cookies: Option<&str>,
+        referrer: Option<&str>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let (stored_cookies, enc) = match cookies {
+            Some(c) if !c.is_empty() => {
+                let (v, e) = protect_secret(c);
+                (Some(v), e)
+            }
+            _ => (None, false),
+        };
+        self.conn.execute(
+            "UPDATE downloads
+             SET final_url = ?1,
+                 cookies = COALESCE(?2, cookies),
+                 cookies_encrypted = CASE WHEN ?2 IS NOT NULL THEN ?3 ELSE cookies_encrypted END,
+                 referrer = COALESCE(?4, referrer),
+                 etag = ?5,
+                 last_modified = ?6,
+                 updated_at = ?7
+             WHERE id = ?8",
+            params![
+                final_url,
+                stored_cookies,
+                enc as i64,
+                referrer,
+                etag,
+                last_modified,
+                chrono::Utc::now().timestamp(),
+                id
+            ],
         )?;
         Ok(())
     }
@@ -636,7 +879,39 @@ impl Store {
     }
 
     pub fn queued_ids(&self) -> Result<Vec<String>, EngineError> {
-        self.ids_with_status("queued")
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id FROM downloads d
+             LEFT JOIN queue_items qi
+               ON qi.download_id = d.id AND qi.queue_id = COALESCE(d.queue_id, 'default')
+             WHERE d.status = 'queued'
+             ORDER BY COALESCE(qi.position, 9223372036854775807) ASC,
+                      d.priority DESC,
+                      d.created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn queued_records_for_queue(&self, queue_id: &str) -> Result<Vec<String>, EngineError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id FROM downloads d
+             LEFT JOIN queue_items qi
+               ON qi.download_id = d.id AND qi.queue_id = ?1
+             WHERE d.status = 'queued' AND COALESCE(d.queue_id, 'default') = ?1
+             ORDER BY COALESCE(qi.position, 9223372036854775807) ASC,
+                      d.priority DESC,
+                      d.created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![queue_id], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn ids_with_status(&self, status: &str) -> Result<Vec<String>, EngineError> {
@@ -741,12 +1016,21 @@ impl Store {
     }
 
     pub fn load_settings(&self) -> Result<Settings, EngineError> {
-        let map = self.load_all_settings_map()?;
+        let mut map = self.load_all_settings_map()?;
+        if let Some(proxy) = map.get_mut("proxy_url") {
+            *proxy = unprotect_secret(proxy);
+        }
         Ok(Settings::from_map(&map))
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<(), EngineError> {
-        let owned = settings.to_map();
+        let mut owned = settings.to_map();
+        if let Some((_, proxy)) = owned.iter_mut().find(|(k, _)| *k == "proxy_url") {
+            if !proxy.is_empty() && proxy_has_credentials(proxy) {
+                let (enc, _) = protect_secret(proxy);
+                *proxy = enc;
+            }
+        }
         let refs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         self.save_settings_map(&refs)
     }
@@ -978,6 +1262,17 @@ impl Store {
         Ok(out)
     }
 
+    pub fn delete_host_limit(&self, host: &str) -> Result<(), EngineError> {
+        self.conn
+            .execute("DELETE FROM host_limits WHERE host = ?1", params![host])?;
+        Ok(())
+    }
+
+    pub fn clear_host_limits(&self) -> Result<(), EngineError> {
+        self.conn.execute("DELETE FROM host_limits", [])?;
+        Ok(())
+    }
+
     // ---- Tool cache ----
 
     pub fn upsert_tool_cache(&self, rec: &ToolCacheRecord) -> Result<(), EngineError> {
@@ -1092,14 +1387,66 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_schedule_stop_pending(
+        &self,
+        id: &str,
+        stop_pending: bool,
+    ) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE schedules SET stop_pending = ?1 WHERE id = ?2",
+            params![stop_pending as i64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE schedules SET enabled = ?1 WHERE id = ?2",
+            params![enabled as i64, id],
+        )?;
+        Ok(())
+    }
+
     // ---- JSON Snapshot Export / Import (never exports cookies/credentials) ----
 
     pub fn export_snapshot_json(&self) -> Result<String, EngineError> {
+        let mut settings = self.load_all_settings_map()?;
+        if let Some(proxy) = settings.get_mut("proxy_url") {
+            let plain = unprotect_secret(proxy);
+            *proxy = redact_proxy_url_credentials(&plain);
+        }
+        let downloads = self
+            .list_downloads()?
+            .into_iter()
+            .map(|d| ExportedDownloadRecord {
+                id: d.id,
+                url: d.url,
+                final_url: d.final_url,
+                filename: d.filename,
+                dest_path: d.dest_path,
+                total_size: d.total_size,
+                downloaded: d.downloaded,
+                status: if d.status == "downloading" {
+                    "paused".into()
+                } else {
+                    d.status
+                },
+                connections: d.connections,
+                queue_id: d.queue_id,
+                category_id: d.category_id,
+                expected_checksum: d.expected_checksum,
+                priority: d.priority,
+                speed_limit_bps: d.speed_limit_bps,
+                created_at: d.created_at,
+                completed_at: d.completed_at,
+            })
+            .collect();
         let payload = SnapshotPayload {
             queues: self.list_queues()?,
             categories: self.list_categories()?,
-            settings: self.load_all_settings_map()?,
+            settings,
             schedules: self.list_schedules()?,
+            downloads,
         };
         serde_json::to_string_pretty(&payload)
             .map_err(|e| EngineError::Message(format!("JSON dışa aktarma hatası: {e}")))
@@ -1148,10 +1495,15 @@ impl Store {
         }
         for (k, v) in &payload.settings {
             if is_safe_import_setting_key(k) {
+                let sanitized = if k.eq_ignore_ascii_case("proxy_url") {
+                    redact_proxy_url_credentials(v)
+                } else {
+                    v.clone()
+                };
                 tx.execute(
                     "INSERT INTO settings (key, value) VALUES (?1, ?2)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![k, v],
+                    params![k, sanitized],
                 )?;
                 imported += 1;
             }
@@ -1183,6 +1535,49 @@ impl Store {
                     s.power_action,
                     s.enabled as i64,
                     s.stop_pending as i64
+                ],
+            )?;
+            imported += 1;
+        }
+        let now = chrono::Utc::now().timestamp();
+        for d in &payload.downloads {
+            let lower_url = d.url.trim().to_ascii_lowercase();
+            if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
+                continue;
+            }
+            let safe_status = match d.status.as_str() {
+                "completed" | "failed" | "queued" | "cancelled" | "paused" => d.status.as_str(),
+                _ => "paused",
+            };
+            let final_url = if d.final_url.is_empty() {
+                &d.url
+            } else {
+                &d.final_url
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO downloads (
+                    id, url, final_url, filename, dest_path, total_size, downloaded, status,
+                    error, connections, accept_ranges, created_at, updated_at,
+                    category_id, queue_id, expected_checksum, priority, speed_limit_bps, completed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    d.id,
+                    d.url,
+                    final_url,
+                    d.filename,
+                    d.dest_path,
+                    d.total_size.map(to_i64).transpose()?,
+                    to_i64(d.downloaded)?,
+                    safe_status,
+                    d.connections.clamp(1, 16) as i64,
+                    if d.created_at > 0 { d.created_at } else { now },
+                    now,
+                    d.category_id,
+                    d.queue_id.as_deref().or(Some("default")),
+                    d.expected_checksum,
+                    d.priority,
+                    to_i64(d.speed_limit_bps)?,
+                    d.completed_at
                 ],
             )?;
             imported += 1;
@@ -1379,6 +1774,19 @@ fn migrate(conn: &mut Connection) -> Result<(), EngineError> {
         tx.commit()?;
     }
 
+    if current < 5 {
+        let tx = conn.transaction()?;
+        add_column_if_missing(&tx, "downloads", "speed_limit_bps", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&tx, "downloads", "custom_headers_json", "TEXT")?;
+        add_column_if_missing(&tx, "downloads", "whole_file_md5", "TEXT")?;
+        add_column_if_missing(&tx, "downloads", "completed_at", "INTEGER")?;
+        add_column_if_missing(&tx, "downloads", "media_meta_json", "TEXT")?;
+        add_column_if_missing(&tx, "downloads", "subtitles_json", "TEXT")?;
+        add_column_if_missing(&tx, "downloads", "cookies_encrypted", "INTEGER NOT NULL DEFAULT 0")?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
 
@@ -1387,6 +1795,15 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         Some(v) => Some(from_i64_sql(v)?),
         None => None,
     };
+    let raw_cookies: Option<String> = row.get(13)?;
+    let cookies_encrypted = row.get::<_, i64>(33).unwrap_or(0) != 0;
+    let cookies = raw_cookies.map(|c| {
+        if cookies_encrypted || c.starts_with("dpapi:") {
+            unprotect_secret(&c)
+        } else {
+            c
+        }
+    });
     Ok(DownloadRecord {
         id: row.get(0)?,
         url: row.get(1)?,
@@ -1401,7 +1818,7 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         accept_ranges: row.get::<_, i64>(10)? != 0,
         etag: row.get(11)?,
         last_modified: row.get(12)?,
-        cookies: row.get(13)?,
+        cookies,
         referrer: row.get(14)?,
         user_agent: row.get(15)?,
         created_at: row.get(16)?,
@@ -1415,6 +1832,12 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         server_mtime: row.get(24)?,
         content_encoding: row.get(25)?,
         content_type: row.get(26)?,
+        speed_limit_bps: from_i64_sql(row.get::<_, i64>(27).unwrap_or(0))?,
+        custom_headers_json: row.get(28)?,
+        whole_file_md5: row.get(29)?,
+        completed_at: row.get(30)?,
+        media_meta_json: row.get(31)?,
+        subtitles_json: row.get(32)?,
     })
 }
 
@@ -1451,6 +1874,12 @@ mod tests {
             server_mtime: None,
             content_encoding: None,
             content_type: None,
+            speed_limit_bps: 0,
+            custom_headers_json: None,
+            whole_file_md5: None,
+            completed_at: None,
+            media_meta_json: None,
+            subtitles_json: None,
         }
     }
 
@@ -1661,7 +2090,7 @@ mod tests {
         }
 
         let store = Store::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let cats = store.list_categories().unwrap();
         let find = |id: &str| cats.iter().find(|c| c.id == id).unwrap();
         assert_eq!(find("videos").name, "Videolar");

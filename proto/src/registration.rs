@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::{chromium_origin, FIREFOX_EXTENSION_IDS, HOST_NAME};
+use crate::{chromium_origins, FIREFOX_EXTENSION_IDS, HOST_NAME};
 
 pub const FIREFOX_MANIFEST_NAME: &str = "com.mydownloadmanager.host.json";
 pub const CHROMIUM_MANIFEST_NAME: &str = "com.mydownloadmanager.host.chromium.json";
@@ -12,12 +12,31 @@ pub const CHROMIUM_MANIFEST_NAME: &str = "com.mydownloadmanager.host.chromium.js
 pub const FIREFOX_REG_SUBKEY: &str =
     r"Software\Mozilla\NativeMessagingHosts\com.mydownloadmanager.host";
 
+pub const FIREFOX_REG_SUBKEYS: &[&str] = &[
+    r"Software\Mozilla\NativeMessagingHosts\com.mydownloadmanager.host",
+    r"Software\LibreWolf\NativeMessagingHosts\com.mydownloadmanager.host",
+    r"Software\Waterfox\NativeMessagingHosts\com.mydownloadmanager.host",
+];
+
 pub const CHROMIUM_REG_SUBKEYS: &[&str] = &[
     r"Software\Google\Chrome\NativeMessagingHosts\com.mydownloadmanager.host",
     r"Software\Chromium\NativeMessagingHosts\com.mydownloadmanager.host",
     r"Software\Microsoft\Edge\NativeMessagingHosts\com.mydownloadmanager.host",
     r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.mydownloadmanager.host",
+    r"Software\BraveSoftware\Brave-Browser-Beta\NativeMessagingHosts\com.mydownloadmanager.host",
+    r"Software\BraveSoftware\Brave-Browser-Nightly\NativeMessagingHosts\com.mydownloadmanager.host",
+    r"Software\Vivaldi\NativeMessagingHosts\com.mydownloadmanager.host",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserRegistrationStatus {
+    pub name: &'static str,
+    pub family: &'static str, // "gecko" | "chromium"
+    pub installed: bool,
+    pub registered: bool,
+    pub host_exists: bool,
+    pub manifest_path: Option<String>,
+}
 
 #[derive(Serialize)]
 struct FirefoxManifest<'a> {
@@ -36,7 +55,7 @@ struct ChromiumManifest<'a> {
     path: String,
     #[serde(rename = "type")]
     host_type: &'a str,
-    allowed_origins: [String; 1],
+    allowed_origins: Vec<String>,
 }
 
 fn clean_display_path(path: &Path) -> String {
@@ -56,12 +75,16 @@ pub fn firefox_manifest_json(host_exe: &Path) -> String {
 }
 
 pub fn chromium_manifest_json(host_exe: &Path) -> String {
+    chromium_manifest_json_with_ids(host_exe, &[])
+}
+
+pub fn chromium_manifest_json_with_ids(host_exe: &Path, extra_ids: &[String]) -> String {
     let manifest = ChromiumManifest {
         name: HOST_NAME,
         description: "My Download Manager native messaging host",
         path: clean_display_path(host_exe),
         host_type: "stdio",
-        allowed_origins: [chromium_origin()],
+        allowed_origins: chromium_origins(extra_ids),
     };
     serde_json::to_string_pretty(&manifest).expect("manifest serialization cannot fail")
 }
@@ -103,12 +126,23 @@ pub fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-pub fn ensure_registered(host_exe: &Path, data_dir: &Path) -> io::Result<()> {
-    let ff_manifest = firefox_manifest_path(data_dir);
-    let cr_manifest = chromium_manifest_path(data_dir);
+pub fn ensure_registered(host_exe: &Path, manifest_dir: &Path) -> io::Result<()> {
+    ensure_registered_with_ids(host_exe, manifest_dir, &[])
+}
+
+pub fn ensure_registered_with_ids(
+    host_exe: &Path,
+    manifest_dir: &Path,
+    extra_chromium_ids: &[String],
+) -> io::Result<()> {
+    let ff_manifest = firefox_manifest_path(manifest_dir);
+    let cr_manifest = chromium_manifest_path(manifest_dir);
 
     write_if_changed(&ff_manifest, &firefox_manifest_json(host_exe))?;
-    write_if_changed(&cr_manifest, &chromium_manifest_json(host_exe))?;
+    write_if_changed(
+        &cr_manifest,
+        &chromium_manifest_json_with_ids(host_exe, extra_chromium_ids),
+    )?;
 
     #[cfg(windows)]
     {
@@ -117,23 +151,177 @@ pub fn ensure_registered(host_exe: &Path, data_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn unregister(data_dir: &Path) -> io::Result<()> {
-    let ff_manifest = firefox_manifest_path(data_dir);
-    let cr_manifest = chromium_manifest_path(data_dir);
+pub fn unregister(manifest_dir: &Path) -> io::Result<()> {
+    unregister_with_legacy(manifest_dir, &[])
+}
 
-    #[cfg(windows)]
-    {
-        unregister_windows_keys(&ff_manifest, &cr_manifest)?;
+pub fn unregister_with_legacy(manifest_dir: &Path, legacy_dirs: &[&Path]) -> io::Result<()> {
+    let mut dirs_to_clean = vec![manifest_dir];
+    for d in legacy_dirs {
+        if !dirs_to_clean.contains(d) {
+            dirs_to_clean.push(d);
+        }
     }
 
-    for path in [ff_manifest, cr_manifest] {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+    for dir in dirs_to_clean {
+        let ff_manifest = firefox_manifest_path(dir);
+        let cr_manifest = chromium_manifest_path(dir);
+
+        #[cfg(windows)]
+        {
+            unregister_windows_keys(&ff_manifest, &cr_manifest)?;
+        }
+
+        for path in [ff_manifest, cr_manifest] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
         }
     }
     Ok(())
+}
+
+pub fn detect_browsers_and_status(manifest_dir: &Path) -> Vec<BrowserRegistrationStatus> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let pf = std::env::var("ProgramFiles").unwrap_or_default();
+        let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_default();
+
+        let exists_any = |paths: &[PathBuf]| paths.iter().any(|p| p.exists());
+        let expected_ff = normalize_win_path(&clean_display_path(&firefox_manifest_path(manifest_dir)));
+        let expected_cr = normalize_win_path(&clean_display_path(&chromium_manifest_path(manifest_dir)));
+
+        let specs: &[(&str, &str, &str, &[&str])] = &[
+            (
+                "Firefox / Zen / Floorp",
+                "gecko",
+                r"Software\Mozilla\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[
+                    r"Mozilla Firefox\firefox.exe",
+                    r"Zen Browser\zen.exe",
+                    r"Ablaze Floorp\floorp.exe",
+                ],
+            ),
+            (
+                "LibreWolf",
+                "gecko",
+                r"Software\LibreWolf\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[r"LibreWolf\librewolf.exe"],
+            ),
+            (
+                "Waterfox",
+                "gecko",
+                r"Software\Waterfox\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[r"Waterfox\waterfox.exe"],
+            ),
+            (
+                "Google Chrome",
+                "chromium",
+                r"Software\Google\Chrome\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[r"Google\Chrome\Application\chrome.exe"],
+            ),
+            (
+                "Microsoft Edge",
+                "chromium",
+                r"Software\Microsoft\Edge\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[r"Microsoft\Edge\Application\msedge.exe"],
+            ),
+            (
+                "Brave",
+                "chromium",
+                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[r"BraveSoftware\Brave-Browser\Application\brave.exe"],
+            ),
+            (
+                "Vivaldi",
+                "chromium",
+                r"Software\Vivaldi\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[r"Vivaldi\Application\vivaldi.exe"],
+            ),
+            (
+                "Chromium",
+                "chromium",
+                r"Software\Chromium\NativeMessagingHosts\com.mydownloadmanager.host",
+                &[r"Chromium\Application\chrome.exe"],
+            ),
+        ];
+
+        specs
+            .iter()
+            .map(|(name, family, subkey, rel_exes)| {
+                let mut candidates = Vec::new();
+                for rel in *rel_exes {
+                    if !pf.is_empty() {
+                        candidates.push(Path::new(&pf).join(rel));
+                    }
+                    if !pf86.is_empty() {
+                        candidates.push(Path::new(&pf86).join(rel));
+                    }
+                    if !local.is_empty() {
+                        candidates.push(Path::new(&local).join(rel));
+                    }
+                }
+                let reg_installed = hkcu
+                    .open_subkey_with_flags(
+                        subkey.split(r"\NativeMessagingHosts").next().unwrap_or(subkey),
+                        KEY_READ,
+                    )
+                    .is_ok()
+                    || hklm
+                        .open_subkey_with_flags(
+                            subkey.split(r"\NativeMessagingHosts").next().unwrap_or(subkey),
+                            KEY_READ,
+                        )
+                        .is_ok();
+                let installed = exists_any(&candidates) || reg_installed;
+                let manifest_path = hkcu
+                    .open_subkey_with_flags(subkey, KEY_READ)
+                    .ok()
+                    .and_then(|k| k.get_value::<String, _>("").ok());
+                let expected = if *family == "gecko" {
+                    &expected_ff
+                } else {
+                    &expected_cr
+                };
+                let (registered, host_exists) = match manifest_path.as_deref() {
+                    Some(mp) => {
+                        let norm = normalize_win_path(mp);
+                        let matches_dir = norm == *expected || Path::new(mp).is_file();
+                        let host_ok = fs::read_to_string(mp)
+                            .ok()
+                            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+                            .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
+                            .is_some_and(|p| Path::new(&p).is_file());
+                        (matches_dir, host_ok)
+                    }
+                    None => (false, false),
+                };
+
+                BrowserRegistrationStatus {
+                    name,
+                    family,
+                    installed,
+                    registered,
+                    host_exists,
+                    manifest_path,
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = manifest_dir;
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
@@ -145,7 +333,9 @@ fn register_windows_keys(ff_manifest: &Path, cr_manifest: &Path) -> io::Result<(
     let ff_value = clean_display_path(ff_manifest);
     let cr_value = clean_display_path(cr_manifest);
 
-    set_default_if_changed(&hkcu, FIREFOX_REG_SUBKEY, &ff_value)?;
+    for subkey in FIREFOX_REG_SUBKEYS {
+        set_default_if_changed(&hkcu, subkey, &ff_value)?;
+    }
     for subkey in CHROMIUM_REG_SUBKEYS {
         set_default_if_changed(&hkcu, subkey, &cr_value)?;
     }
@@ -171,7 +361,9 @@ fn unregister_windows_keys(ff_manifest: &Path, cr_manifest: &Path) -> io::Result
     let ff_expected = normalize_win_path(&clean_display_path(ff_manifest));
     let cr_expected = normalize_win_path(&clean_display_path(cr_manifest));
 
-    delete_subkey_if_matches(&hkcu, FIREFOX_REG_SUBKEY, &ff_expected, KEY_READ)?;
+    for subkey in FIREFOX_REG_SUBKEYS {
+        delete_subkey_if_matches(&hkcu, subkey, &ff_expected, KEY_READ)?;
+    }
     for subkey in CHROMIUM_REG_SUBKEYS {
         delete_subkey_if_matches(&hkcu, subkey, &cr_expected, KEY_READ)?;
     }
@@ -256,11 +448,18 @@ mod tests {
             r"C:\Programs\MyDownloadManager\mdm-native-host.exe"
         );
         assert_eq!(ff["allowed_extensions"][0], FIREFOX_EXTENSION_IDS[0]);
+        assert!(ff["allowed_extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "my-download-manager@local"));
         assert!(ff.get("allowed_origins").is_none());
 
-        let cr: serde_json::Value = serde_json::from_str(&chromium_manifest_json(host)).unwrap();
+        let extra = vec!["abcdefghijklmnopabcdefghijklmnop".to_string()];
+        let cr: serde_json::Value =
+            serde_json::from_str(&chromium_manifest_json_with_ids(host, &extra)).unwrap();
         assert_eq!(cr["name"], HOST_NAME);
-        assert_eq!(cr["allowed_origins"][0], chromium_origin());
+        assert_eq!(cr["allowed_origins"].as_array().unwrap().len(), 2);
         assert!(cr.get("allowed_extensions").is_none());
     }
 }

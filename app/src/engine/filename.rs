@@ -102,7 +102,10 @@ pub fn sanitize_filename(name: &str) -> String {
         }
     }
 
-    let mut out = cleaned.trim().trim_end_matches('.').to_string();
+    let mut out = cleaned
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_string();
     if out.is_empty() || out == "." || out == ".." {
         return "download.bin".into();
     }
@@ -113,7 +116,10 @@ pub fn sanitize_filename(name: &str) -> String {
 
     out = clamp_filename(&out);
 
-    let out = out.trim().trim_end_matches('.').to_string();
+    let out = out
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_string();
     if out.is_empty() || out == "." || out == ".." {
         return "download.bin".into();
     }

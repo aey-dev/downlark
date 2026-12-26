@@ -191,7 +191,9 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                                 .count();
                             let active =
                                 matches!(&app.nav, NavSection::Category(id) if id == &c.id);
-                            if nav_item(ui, icons::TAG, &c.name, count, true, active, &p) {
+                            let display_name =
+                                crate::i18n::category_display_name(app.lang, &c.id, &c.name);
+                            if nav_item(ui, icons::TAG, &display_name, count, true, active, &p) {
                                 app.nav = NavSection::Category(c.id);
                             }
                         }
@@ -210,7 +212,7 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                     if nav_item_sized(
                         ui,
                         icons::GEAR,
-                        "Ayarlar",
+                        crate::i18n::t(app.lang, "Ayarlar", "Settings"),
                         0,
                         false,
                         settings_active,
@@ -218,7 +220,10 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                         &p,
                     ) {
                         app.nav = NavSection::Settings;
-                        app.sync_settings_draft();
+                        if !app.settings_draft.dirty {
+                            app.sync_settings_draft();
+                        }
+                        app.refresh_diagnostics_async();
                     }
 
                     let (theme_icon, theme_tip) = match app.theme_mode {

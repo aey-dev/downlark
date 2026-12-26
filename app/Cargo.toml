@@ -1,10 +1,10 @@
 [package]
 name = "my-download-manager"
-version = "0.2.0"
+version.workspace = true
 description = "Segmented download manager with browser capture"
-edition = "2021"
-license = "GPL-3.0-or-later"
-repository = "https://github.com/aey-dev/mdm"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 build = "build.rs"
 
 [lib]
@@ -16,7 +16,7 @@ name = "my-download-manager"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["media"]
 media = []
 
 [dependencies]
@@ -92,6 +92,7 @@ windows = { version = "0.61", features = [
 
 [build-dependencies]
 winresource = "0.1"
+static_vcruntime = "3.0"
 
 [dev-dependencies]
 tokio = { version = "1", features = [

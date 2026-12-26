@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>My Download Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div class="brand-text">
+            <h1>My Download Manager</h1>
+            <span id="statusText" class="status-pill status-off">Checking…</span>
+          </div>
+        </div>
+        <button id="showAppBtn" type="button" class="btn-ghost">Open</button>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab-btn is-active" data-tab="downloads" role="tab" aria-selected="true" id="tabBtnDownloads">Downloads</button>
+        <button type="button" class="tab-btn" data-tab="media" role="tab" aria-selected="false" id="tabBtnMedia">Media <span id="mediaCount" class="count-badge">0</span></button>
+        <button type="button" class="tab-btn" data-tab="batch" role="tab" aria-selected="false" id="tabBtnBatch">Batch</button>
+        <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false" id="tabBtnSettings">Settings</button>
+      </nav>
+
+      <!-- Tab: Downloads -->
+      <section class="card tab-panel" data-panel="downloads">
+        <div class="section-head">
+          <h2 id="lblDownloadsTitle">Downloads</h2>
+          <button id="refreshDownloadsBtn" type="button" class="btn-link">↻</button>
+        </div>
+        <div id="downloadsList" class="item-list">
+          <p class="empty" id="downloadsEmpty">No active or recent downloads.</p>
+        </div>
+      </section>
+
+      <!-- Tab: Media -->
+      <section class="card tab-panel hidden" data-panel="media">
+        <div class="section-head">
+          <h2 id="lblMediaTitle">Media</h2>
+          <button id="clearMediaBtn" type="button" class="btn-link">Clear</button>
+        </div>
+        <div id="mediaList" class="item-list">
+          <p class="empty" id="mediaEmpty">No HLS, DASH, video, or audio stream detected on this tab yet.</p>
+        </div>
+      </section>
+
+      <!-- Tab: Batch -->
+      <section class="card tab-panel hidden" data-panel="batch">
+        <div class="section-head">
+          <h2 id="lblBatchTitle">Batch</h2>
+          <span id="batchCount" class="count-badge hidden">0</span>
+        </div>
+        <div class="batch-actions">
+          <button id="collectBtn" type="button" class="btn-primary">Collect page links</button>
+          <button id="sendBatchBtn" type="button" class="btn-secondary hidden">Send (0)</button>
+        </div>
+        <div id="batchCats" class="cat-chips hidden"></div>
+        <div id="batchTools" class="batch-tools hidden">
+          <input id="batchFilter" type="search" placeholder="Filter extension or URL…" />
+          <label class="select-all">
+            <input id="selectAllBatch" type="checkbox" />
+            <span id="lblSelectAll">All</span>
+          </label>
+        </div>
+        <div id="batchList" class="item-list batch-list hidden"></div>
+      </section>
+
+      <!-- Tab: Settings -->
+      <section class="card tab-panel controls hidden" data-panel="settings">
+        <label class="toggle-row" for="enabledToggle">
+          <span class="toggle-copy">
+            <strong id="lblCaptureEnabled">Capture downloads</strong>
+            <small id="lblCaptureEnabledSub">Send matching downloads to the desktop app</small>
+          </span>
+          <input id="enabledToggle" type="checkbox" class="switch" />
+        </label>
+
+        <label class="toggle-row" for="holdToggle">
+          <span class="toggle-copy">
+            <strong id="lblHoldAlt">Hold Alt to capture</strong>
+            <small id="lblHoldAltSub">When off, holding Alt lets the browser handle it</small>
+          </span>
+          <input id="holdToggle" type="checkbox" class="switch" />
+        </label>
+
+        <label class="toggle-row" for="incognitoToggle">
+          <span class="toggle-copy">
+            <strong id="lblIncognito">Capture in incognito</strong>
+            <small id="lblIncognitoSub">Off by default; uses an isolated cookie store</small>
+          </span>
+          <input id="incognitoToggle" type="checkbox" class="switch" />
+        </label>
+
+        <div class="divider"></div>
+
+        <div class="size-row">
+          <label for="langSelect" class="size-label" id="lblLanguage">Language</label>
+          <select id="langSelect">
+            <option value="system" id="optLangSystem">System</option>
+            <option value="tr">Türkçe</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+
+        <form id="sizeForm" class="size-row">
+          <label for="minSizeInput" class="size-label" id="lblMinSize">Minimum size (KB)</label>
+          <div class="size-inputs">
+            <input id="minSizeInput" type="number" min="0" step="1" value="0" />
+            <button type="submit" class="btn-secondary" id="btnSaveSize">Save</button>
+          </div>
+        </form>
+
+        <div class="divider"></div>
+
+        <div class="site-row">
+          <div class="site-meta">
+            <span class="muted" id="lblActiveSite">Active site</span>
+            <strong id="activeHost">—</strong>
+          </div>
+          <button id="excludeSiteBtn" type="button" class="btn-secondary" disabled>Exclude</button>
+        </div>
+
+        <div class="excluded-block">
+          <h2 id="lblExcludedTitle">Excluded sites</h2>
+          <form id="addSiteForm" class="add-site-row">
+            <input id="addSiteInput" type="text" placeholder="example.com" />
+            <button type="submit" class="btn-secondary" id="btnAddSite">Add</button>
+          </form>
+          <div id="excludedList" class="excluded-list"></div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="diag-block">
+          <div class="section-head">
+            <h2 id="lblDiagTitle">Diagnostics</h2>
+            <button id="testConnBtn" type="button" class="btn-link">Test</button>
+          </div>
+          <div id="diagRows" class="diag-rows"></div>
+        </div>
+      </section>
+
+      <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

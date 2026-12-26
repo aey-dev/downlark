@@ -47,6 +47,10 @@ impl ActiveCounter {
         }
     }
 
+    fn current(&self) -> usize {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn wait_zero(&self) {
         let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
         while *guard > 0 {
@@ -65,7 +69,7 @@ fn main() {
     let stdout_lock = Arc::new(Mutex::new(io::stdout()));
     let active = Arc::new(ActiveCounter::new());
 
-    spawn_update_watcher(Arc::clone(&stdout_lock));
+    spawn_update_watcher(Arc::clone(&stdout_lock), Arc::clone(&active));
 
     if let Err(err) = run(&stdout_lock, &active) {
         let reply = serde_json::to_value(IpcReply::err(err)).unwrap_or_else(|_| {
@@ -105,6 +109,16 @@ fn run(stdout_lock: &Arc<Mutex<io::Stdout>>, active: &Arc<ActiveCounter>) -> Res
 
         let stdout = Arc::clone(stdout_lock);
         let counter = Arc::clone(active);
+        // Bound concurrent frame worker threads to prevent unbounded spawning under flood.
+        if counter.current() >= 32 {
+            let reply = json!({
+                "ok": false,
+                "accepted": false,
+                "error": "Too many concurrent requests"
+            });
+            let _ = write_message(&stdout, &reply);
+            continue;
+        }
         counter.inc();
         thread::spawn(move || {
             let _guard = ActiveGuard(counter);
@@ -138,7 +152,7 @@ fn exe_fingerprint(path: &PathBuf) -> Option<(u64, Option<SystemTime>)> {
     Some((meta.len(), meta.modified().ok()))
 }
 
-fn spawn_update_watcher(stdout_lock: Arc<Mutex<io::Stdout>>) {
+fn spawn_update_watcher(stdout_lock: Arc<Mutex<io::Stdout>>, active: Arc<ActiveCounter>) {
     let Ok(exe_path) = env::current_exe() else {
         return;
     };
@@ -152,7 +166,11 @@ fn spawn_update_watcher(stdout_lock: Arc<Mutex<io::Stdout>>) {
             continue;
         };
         if current != initial {
-            // Hold stdout mutex across exit so an in-flight frame is never torn.
+            // Drain active requests briefly before exiting on binary update.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while active.current() > 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
             let _guard = stdout_lock.lock().unwrap_or_else(|e| e.into_inner());
             process::exit(0);
         }
@@ -235,6 +253,7 @@ fn send_to_app_once(message: &Value) -> Result<Value, PipeError> {
     let encoded = serde_json::to_vec(message).map_err(|e| PipeError::Other(e.to_string()))?;
     write_frame_sync(&mut pipe, &encoded, MAX_IPC_FRAME)
         .map_err(|e| PipeError::Other(e.to_string()))?;
+    let _ = pipe.flush();
     let payload =
         read_frame_sync(&mut pipe, MAX_IPC_FRAME).map_err(|e| PipeError::Other(e.to_string()))?;
     serde_json::from_slice(&payload).map_err(|e| PipeError::Other(e.to_string()))
@@ -318,6 +337,18 @@ fn find_app_exe() -> Option<PathBuf> {
             if path.is_file() {
                 return Some(path);
             }
+        }
+    }
+
+    // Prefer sibling binary next to mdm-native-host.exe before checking global install dir.
+    if let Some(d) = dir {
+        let sibling = d.join("my-download-manager.exe");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        let alt = d.join("My Download Manager.exe");
+        if alt.is_file() {
+            return Some(alt);
         }
     }
 

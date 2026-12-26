@@ -3,6 +3,12 @@ members = ["proto", "app", "native-host"]
 exclude = ["fuzz"]
 resolver = "2"
 
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/aey-dev/mdm"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

@@ -10,7 +10,7 @@ use crate::engine::DownloadView;
 
 use super::format::{
     format_bytes, format_eta, format_power_action, format_speed, format_status_short,
-    progress_ratio, size_text, speed_limit_label,
+    progress_ratio, size_text,
 };
 use super::theme::{
     bold_family, icon_family, icon_rich, icon_text_job, medium_family, semibold_family,
@@ -105,16 +105,31 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    if primary_button(ui, Some(icons::PLUS), "Yeni İndirme", &p).clicked() {
+                    if primary_button(
+                        ui,
+                        Some(icons::PLUS),
+                        crate::i18n::t(app.lang, "Yeni İndirme", "New Download"),
+                        &p,
+                    )
+                    .clicked()
+                    {
                         app.open_new_dialog();
                     }
 
-                    // Uniform 32px Speed limit dropdown pill
+                    // Uniform 32px Speed limit dropdown pill (displays custom values accurately!)
                     let spd_idx = app.speed_limit_index;
-                    let spd_col = if spd_idx > 0 { p.accent } else { p.text_secondary };
+                    let settings_snap = app.manager.settings.lock().clone();
+                    let spd_active = !settings_snap.speed_limit_mode.eq_ignore_ascii_case("off")
+                        && settings_snap.speed_limit_bps > 0;
+                    let spd_text = super::format::speed_limit_display_label(
+                        settings_snap.speed_limit_bps,
+                        &settings_snap.speed_limit_mode,
+                        app.lang,
+                    );
+                    let spd_col = if spd_active { p.accent } else { p.text_secondary };
                     let spd_job = icon_text_job(
                         icons::SPEEDOMETER,
-                        speed_limit_label(spd_idx),
+                        &spd_text,
                         13.0,
                         12.0,
                         medium_family(),
@@ -122,15 +137,13 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                         spd_col,
                     );
                     egui::ComboBox::from_id_salt("header_speed_limit")
-                        .width(118.0)
+                        .width(124.0)
                         .height(220.0)
                         .selected_text(spd_job)
                         .show_ui(ui, |ui| {
                             for idx in 0..=4 {
-                                if ui
-                                    .selectable_label(spd_idx == idx, speed_limit_label(idx))
-                                    .clicked()
-                                {
+                                let lbl = super::format::speed_limit_label_lang(idx, app.lang);
+                                if ui.selectable_label(spd_idx == idx, lbl).clicked() {
                                     app.apply_speed_limit_preset(idx);
                                 }
                             }
@@ -139,7 +152,7 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                     if icon_button(
                         ui,
                         icons::BROOM,
-                        "Tamamlananları temizle",
+                        crate::i18n::t(app.lang, "Tamamlananları temizle", "Clear completed"),
                         false,
                         32.0,
                         &p,
@@ -148,10 +161,28 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                     {
                         app.clear_completed();
                     }
-                    if icon_button(ui, icons::PLAY, "Tümünü sürdür", false, 32.0, &p).clicked() {
+                    if icon_button(
+                        ui,
+                        icons::PLAY,
+                        crate::i18n::t(app.lang, "Tümünü sürdür", "Resume all"),
+                        false,
+                        32.0,
+                        &p,
+                    )
+                    .clicked()
+                    {
                         app.resume_all();
                     }
-                    if icon_button(ui, icons::PAUSE, "Tümünü duraklat", false, 32.0, &p).clicked() {
+                    if icon_button(
+                        ui,
+                        icons::PAUSE,
+                        crate::i18n::t(app.lang, "Tümünü duraklat", "Pause all"),
+                        false,
+                        32.0,
+                        &p,
+                    )
+                    .clicked()
+                    {
                         app.pause_all();
                     }
 
@@ -193,40 +224,62 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
 
             ui.add_space(12.0);
 
-            // Clean neutral filter pills + compact sort dropdown
+            // Clean neutral filter pills + compact sort dropdown (localized)
             let counts = app.status_counts();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 let chips = [
-                    ("all", "Tümü", counts.all),
-                    ("downloading", "İndiriliyor", counts.downloading),
-                    ("queued", "Kuyrukta", counts.queued),
-                    ("paused", "Duraklatıldı", counts.paused),
-                    ("completed", "Tamamlandı", counts.completed),
-                    ("error", "Hata", counts.error),
+                    ("all", crate::i18n::t(app.lang, "Tümü", "All"), counts.all),
+                    ("downloading", crate::i18n::t(app.lang, "İndiriliyor", "Downloading"), counts.downloading),
+                    ("queued", crate::i18n::t(app.lang, "Kuyrukta", "Queued"), counts.queued),
+                    ("paused", crate::i18n::t(app.lang, "Duraklatıldı", "Paused"), counts.paused),
+                    ("completed", crate::i18n::t(app.lang, "Tamamlandı", "Completed"), counts.completed),
+                    ("error", crate::i18n::t(app.lang, "Hata", "Failed"), counts.error),
                 ];
                 for (id, label, count) in chips {
                     if filter_chip(ui, label, count, app.status_filter == id, &p).clicked() {
                         app.status_filter = id.to_string();
                     }
                 }
+                if counts.error > 1
+                    && secondary_button(
+                        ui,
+                        Some(icons::ARROW_CLOCKWISE),
+                        crate::i18n::t(app.lang, "Hataları yeniden dene", "Retry failed"),
+                        &p,
+                    )
+                    .clicked()
+                {
+                    app.retry_all_failed();
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let (dir_icon, dir_tip) = if app.sort_asc {
-                        (icons::SORT_ASCENDING, "Artan sıralama")
+                        (
+                            icons::SORT_ASCENDING,
+                            crate::i18n::t(app.lang, "Artan sıralama", "Ascending"),
+                        )
                     } else {
-                        (icons::SORT_DESCENDING, "Azalan sıralama")
+                        (
+                            icons::SORT_DESCENDING,
+                            crate::i18n::t(app.lang, "Azalan sıralama", "Descending"),
+                        )
                     };
                     if icon_button(ui, dir_icon, dir_tip, false, 28.0, &p).clicked() {
                         app.sort_asc = !app.sort_asc;
                     }
                     egui::ComboBox::from_id_salt("sort_col_cb")
                         .width(102.0)
-                        .selected_text(egui::RichText::new(app.sort_col.label()).size(12.0))
+                        .selected_text(egui::RichText::new(app.sort_col.label_lang(app.lang)).size(12.0))
                         .show_ui(ui, |ui| {
                             for col in SortCol::ALL {
-                                ui.selectable_value(&mut app.sort_col, col, col.label());
+                                ui.selectable_value(
+                                    &mut app.sort_col,
+                                    col,
+                                    col.label_lang(app.lang),
+                                );
                             }
                         });
                 });
@@ -250,18 +303,19 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
             } else {
                 let avail_h = (ui.available_height() - batch_bar_reserve).max(80.0);
                 let mut pending_action: Option<(String, RowAction)> = None;
-                let mut pending_select: Option<(String, bool, bool)> = None;
+                let mut pending_select: Option<(String, bool, bool, bool)> = None;
                 let mut pending_toggle_sel: Option<String> = None;
                 let mut pending_open_row: Option<String> = None;
                 let multi_mode = app.selected_ids.len() > 1;
+                let row_h = 82.0;
 
                 ScrollArea::vertical()
                     .id_salt("mdm_downloads_scroll")
                     .max_height(avail_h)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show_rows(ui, row_h, visible_items.len(), |ui, row_range| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        for item in &visible_items {
+                        for item in &visible_items[row_range] {
                             let is_selected = app.selected_ids.contains(&item.id);
                             let is_primary_selected = app.selected_id.as_deref() == Some(&item.id);
                             draw_download_card(
@@ -280,8 +334,10 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                         ui.add_space(8.0);
                     });
 
-                if let Some((id, ctrl, open_insp)) = pending_select {
-                    if ctrl {
+                if let Some((id, ctrl, shift, open_insp)) = pending_select {
+                    if shift {
+                        app.select_range_to(&id);
+                    } else if ctrl {
                         app.toggle_row_selection(&id);
                     } else {
                         app.select_single_row(&id, open_insp);
@@ -513,7 +569,7 @@ fn draw_download_card(
     multi_mode: bool,
     p: &ThemePalette,
     pending_action: &mut Option<(String, RowAction)>,
-    pending_select: &mut Option<(String, bool, bool)>,
+    pending_select: &mut Option<(String, bool, bool, bool)>,
     pending_toggle_sel: &mut Option<String>,
     pending_open_row: &mut Option<String>,
 ) {
@@ -693,8 +749,13 @@ fn draw_download_card(
     if more_resp.hovered() {
         action_btn_hovered = true;
     }
+    let lang = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("mdm_lang_en"))
+            .map(|en| if en { crate::i18n::Lang::En } else { crate::i18n::Lang::Tr })
+            .unwrap_or(crate::i18n::Lang::Tr)
+    });
     Popup::menu(&more_resp).show(|ui| {
-        render_row_menu(ui, item, p, pending_action);
+        render_row_menu(ui, item, lang, p, pending_action);
     });
 
     if hovered || selected {
@@ -742,32 +803,35 @@ fn draw_download_card(
         paint_status_pill(ui.painter(), pill_rect, pill_fg, pill_bg, pill_galley);
     }
 
-    // Context menu & click handlers
     base_resp.context_menu(|ui| {
-        render_row_menu(ui, item, p, pending_action);
+        render_row_menu(ui, item, lang, p, pending_action);
     });
-    if base_resp.secondary_clicked() {
-        *pending_select = Some((item.id.clone(), false, false));
+    if base_resp.secondary_clicked() && !selected {
+        *pending_select = Some((item.id.clone(), false, false, false));
     }
 
     if base_resp.hovered() && !action_btn_hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        if item.filename.chars().count() > 42 {
+            base_resp.clone().on_hover_text(&item.filename);
+        }
     }
-    if base_resp.double_clicked() && !action_btn_hovered {
+    if base_resp.double_clicked() && !action_btn_hovered && item.status == "completed" {
         *pending_open_row = Some(item.id.clone());
     } else if base_resp.clicked() && !action_btn_hovered {
-        let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-        *pending_select = Some((item.id.clone(), ctrl, true));
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+        *pending_select = Some((item.id.clone(), ctrl, shift, true));
     }
 }
 
 fn render_row_menu(
     ui: &mut Ui,
     item: &DownloadView,
+    lang: crate::i18n::Lang,
     p: &ThemePalette,
     pending_action: &mut Option<(String, RowAction)>,
 ) {
-    ui.set_min_width(196.0);
+    ui.set_min_width(214.0);
     let can_pause = matches!(item.status.as_str(), "downloading" | "queued");
     let can_resume = matches!(item.status.as_str(), "paused" | "error");
     let is_completed = item.status == "completed";
@@ -788,56 +852,65 @@ fn render_row_menu(
         clicked
     };
 
-    if menu_item(ui, can_pause, icons::PAUSE, "Duraklat", false) {
+    if menu_item(ui, can_pause, icons::PAUSE, crate::i18n::t(lang, "Duraklat", "Pause"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Pause));
     }
-    if menu_item(ui, can_resume, icons::PLAY, "Sürdür", false) {
+    if menu_item(ui, can_resume, icons::PLAY, crate::i18n::t(lang, "Sürdür", "Resume"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Resume));
     }
-    if menu_item(ui, can_resume, icons::ARROW_CLOCKWISE, "Yeniden dene", false) {
+    if menu_item(ui, can_resume, icons::ARROW_CLOCKWISE, crate::i18n::t(lang, "Yeniden dene", "Retry"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Retry));
     }
-    if menu_item(ui, true, icons::ARROWS_CLOCKWISE, "Linki yenile…", false) {
+    if menu_item(ui, true, icons::ARROWS_CLOCKWISE, crate::i18n::t(lang, "Linki yenile…", "Refresh link…"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Refresh));
     }
-    if menu_item(ui, is_completed, icons::SHIELD_CHECK, "Checksum doğrula", false) {
+    if menu_item(ui, is_completed, icons::SHIELD_CHECK, crate::i18n::t(lang, "Checksum doğrula", "Verify checksum"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Checksum));
     }
 
     ui.separator();
 
-    if menu_item(ui, true, icons::ARROW_LINE_UP, "Sıranın başına al", false) {
+    if menu_item(ui, true, icons::ARROW_LINE_UP, crate::i18n::t(lang, "Sıranın başına al", "Move to top"), false) {
         *pending_action = Some((item.id.clone(), RowAction::MoveTop));
     }
-    if menu_item(ui, true, icons::ARROW_UP, "Yukarı taşı", false) {
+    if menu_item(ui, true, icons::ARROW_UP, crate::i18n::t(lang, "Yukarı taşı", "Move up"), false) {
         *pending_action = Some((item.id.clone(), RowAction::MoveUp));
     }
-    if menu_item(ui, true, icons::ARROW_DOWN, "Aşağı taşı", false) {
+    if menu_item(ui, true, icons::ARROW_DOWN, crate::i18n::t(lang, "Aşağı taşı", "Move down"), false) {
         *pending_action = Some((item.id.clone(), RowAction::MoveDown));
     }
-    if menu_item(ui, true, icons::ARROW_LINE_DOWN, "Sıranın sonuna al", false) {
+    if menu_item(ui, true, icons::ARROW_LINE_DOWN, crate::i18n::t(lang, "Sıranın sonuna al", "Move to bottom"), false) {
         *pending_action = Some((item.id.clone(), RowAction::MoveBottom));
     }
 
     ui.separator();
 
-    if menu_item(ui, true, icons::ARROW_SQUARE_OUT, "Dosyayı aç", false) {
+    if menu_item(ui, is_completed, icons::ARROW_SQUARE_OUT, crate::i18n::t(lang, "Dosyayı aç", "Open file"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Open));
     }
-    if menu_item(ui, true, icons::FOLDER_OPEN, "Klasörde göster", false) {
+    if menu_item(ui, is_completed, icons::APP_WINDOW, crate::i18n::t(lang, "Birlikte aç…", "Open with…"), false) {
+        *pending_action = Some((item.id.clone(), RowAction::OpenWith));
+    }
+    if menu_item(ui, true, icons::FOLDER_OPEN, crate::i18n::t(lang, "Klasörde göster", "Show in folder"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Reveal));
     }
-    if menu_item(ui, true, icons::COPY, "URL kopyala", false) {
+    if menu_item(ui, true, icons::COPY, crate::i18n::t(lang, "URL kopyala", "Copy URL"), false) {
         *pending_action = Some((item.id.clone(), RowAction::CopyUrl));
+    }
+    if menu_item(ui, true, icons::FILE_TEXT, crate::i18n::t(lang, "Dosya yolunu kopyala", "Copy file path"), false) {
+        *pending_action = Some((item.id.clone(), RowAction::CopyPath));
     }
 
     ui.separator();
 
-    if menu_item(ui, true, icons::PROHIBIT, "İptal et", false) {
+    if menu_item(ui, !is_completed, icons::PROHIBIT, crate::i18n::t(lang, "İptal et", "Cancel"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Cancel));
     }
-    if menu_item(ui, true, icons::TRASH, "Listeden sil", true) {
+    if menu_item(ui, true, icons::FILE_MINUS, crate::i18n::t(lang, "Listeden kaldır (dosyayı koru)", "Remove from list (keep file)"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Remove));
+    }
+    if menu_item(ui, true, icons::TRASH, crate::i18n::t(lang, "Listeden ve diskten sil…", "Delete from list & disk…"), true) {
+        *pending_action = Some((item.id.clone(), RowAction::DeleteFromDisk));
     }
 }
 

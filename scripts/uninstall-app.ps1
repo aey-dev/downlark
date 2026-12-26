@@ -6,11 +6,19 @@ param(
 $ErrorActionPreference = "Stop"
 
 $HostName = "com.mydownloadmanager.host"
+$AppAumid = "MyDownloadManager.App"
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\MyDownloadManager"
 $manifestDir = Join-Path $env:LOCALAPPDATA "my-download-manager"
 $appDataDir = Join-Path $env:APPDATA "my-download-manager"
-$firefoxManifestPath = Join-Path $manifestDir "$HostName.json"
-$chromiumManifestPath = Join-Path $manifestDir "$HostName.chromium.json"
+
+$firefoxManifests = @(
+  (Join-Path $manifestDir "$HostName.json"),
+  (Join-Path $appDataDir "$HostName.json")
+)
+$chromiumManifests = @(
+  (Join-Path $manifestDir "$HostName.chromium.json"),
+  (Join-Path $appDataDir "$HostName.chromium.json")
+)
 
 function Normalize-WinPath {
   param([string]$Value)
@@ -21,12 +29,20 @@ function Normalize-WinPath {
 function Remove-RegistryHostKeyIfMatch {
   param(
     [Parameter(Mandatory = $true)][string]$RegPath,
-    [Parameter(Mandatory = $true)][string]$ExpectedManifest
+    [Parameter(Mandatory = $true)][string[]]$ExpectedManifests
   )
   if (-not (Test-Path $RegPath)) { return }
   $item = Get-ItemProperty -Path $RegPath -Name "(default)" -ErrorAction SilentlyContinue
   $current = if ($null -ne $item) { [string]$item.'(default)' } else { "" }
-  if ((Normalize-WinPath $current) -eq (Normalize-WinPath $ExpectedManifest)) {
+  $normCurrent = Normalize-WinPath $current
+  $matched = $false
+  foreach ($exp in $ExpectedManifests) {
+    if ($normCurrent -eq (Normalize-WinPath $exp)) {
+      $matched = $true
+      break
+    }
+  }
+  if ($matched) {
     Remove-Item -Path $RegPath -Force -ErrorAction SilentlyContinue
     Write-Host "Kayit anahtari silindi: $RegPath"
   } elseif (-not [string]::IsNullOrWhiteSpace($current)) {
@@ -34,38 +50,76 @@ function Remove-RegistryHostKeyIfMatch {
   }
 }
 
-Remove-RegistryHostKeyIfMatch -RegPath "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName" -ExpectedManifest $firefoxManifestPath
+# Stop running app and native host processes before removing files
+foreach ($procName in @("my-download-manager", "mdm-native-host")) {
+  Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+      Write-Host "Calisan islem durduruldu: $procName ($($_.Id))"
+    } catch {
+      # Ignore if already exited
+    }
+  }
+}
+
+$firefoxKeys = @(
+  "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\LibreWolf\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Waterfox\NativeMessagingHosts\$HostName"
+)
+foreach ($key in $firefoxKeys) {
+  Remove-RegistryHostKeyIfMatch -RegPath $key -ExpectedManifests $firefoxManifests
+}
 
 $chromiumKeys = @(
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-  "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName"
+  "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\BraveSoftware\Brave-Browser-Beta\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\BraveSoftware\Brave-Browser-Nightly\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Vivaldi\NativeMessagingHosts\$HostName"
 )
 foreach ($key in $chromiumKeys) {
-  Remove-RegistryHostKeyIfMatch -RegPath $key -ExpectedManifest $chromiumManifestPath
+  Remove-RegistryHostKeyIfMatch -RegPath $key -ExpectedManifests $chromiumManifests
 }
 
-# Remove autostart value if set
+# Remove autostart & StartupApproved values
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 if (Test-Path $runKey) {
   Remove-ItemProperty -Path $runKey -Name "MyDownloadManager" -ErrorAction SilentlyContinue
 }
+$approvedKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+if (Test-Path $approvedKey) {
+  Remove-ItemProperty -Path $approvedKey -Name "MyDownloadManager" -ErrorAction SilentlyContinue
+}
 
-# Remove manifests
-foreach ($manifest in @($firefoxManifestPath, $chromiumManifestPath)) {
+# Remove AUMID and Add/Remove Programs entries
+$aumidKey = "HKCU:\Software\Classes\AppUserModelId\$AppAumid"
+if (Test-Path $aumidKey) {
+  Remove-Item -Path $aumidKey -Recurse -Force -ErrorAction SilentlyContinue
+}
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager"
+if (Test-Path $uninstallKey) {
+  Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Remove manifests (both %LOCALAPPDATA% and legacy %APPDATA%)
+foreach ($manifest in ($firefoxManifests + $chromiumManifests)) {
   if (Test-Path $manifest) {
     Remove-Item -Path $manifest -Force -ErrorAction SilentlyContinue
     Write-Host "Manifest silindi: $manifest"
   }
 }
 
-# Remove desktop shortcut
-$desktop = [Environment]::GetFolderPath("Desktop")
-$shortcutPath = Join-Path $desktop "My Download Manager.lnk"
-if (Test-Path $shortcutPath) {
-  Remove-Item -Path $shortcutPath -Force -ErrorAction SilentlyContinue
-  Write-Host "Kisayol silindi: $shortcutPath"
+# Remove Desktop and Start Menu shortcuts
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "My Download Manager.lnk"
+$startShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "My Download Manager.lnk"
+foreach ($lnk in @($desktopShortcut, $startShortcut)) {
+  if (Test-Path $lnk) {
+    Remove-Item -Path $lnk -Force -ErrorAction SilentlyContinue
+    Write-Host "Kisayol silindi: $lnk"
+  }
 }
 
 # Clear user environment variable
@@ -84,7 +138,7 @@ if (Test-Path $installDir) {
   }
 }
 
-# Optionally clean manifest directory if empty
+# Clean manifest directory if empty
 if ((Test-Path $manifestDir) -and -not (Get-ChildItem -Path $manifestDir -Force -ErrorAction SilentlyContinue)) {
   Remove-Item -Path $manifestDir -Force -ErrorAction SilentlyContinue
 }

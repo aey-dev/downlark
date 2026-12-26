@@ -9,12 +9,14 @@ Push-Location $root
 
 try {
   $hasGit = Test-Path ".git"
+  $stagedMode = $false
   $filesToScan = @()
 
   if (-not $All -and $hasGit) {
     $staged = @(git diff --cached --name-only --diff-filter=ACM 2>$null | Where-Object { $_ -and $_.Trim().Length -gt 0 })
     if ($staged.Count -gt 0) {
       $filesToScan = $staged
+      $stagedMode = $true
       Write-Host "Security check mode: STAGED ($($filesToScan.Count) files)"
     } else {
       Write-Host "No staged files found; falling back to full project scan."
@@ -49,10 +51,10 @@ try {
   $forbiddenPathRules = @(
     @{ Name = "Machine-local Cargo config"; Regex = '(^|/)\.cargo/config\.toml$' },
     @{ Name = "Env secret file"; Regex = '(^|/)\.env($|\.)' },
-    @{ Name = "Local IDE/agent config"; Regex = '(^|/)(\.cursor|\.agent)/' },
-    @{ Name = "Compiled binary/symbol"; Regex = '\.(exe|pdb|old\.exe)$' },
+    @{ Name = "Local IDE/agent config"; Regex = '(^|/)(\.cursor|\.agent|\.claude)/' },
+    @{ Name = "Compiled binary/symbol"; Regex = '\.(exe|pdb|old\.exe|dll|so|dylib)$' },
     @{ Name = "Database/runtime state"; Regex = '\.sqlite(-wal|-shm)?$' },
-    @{ Name = "Private key/certificate file"; Regex = '\.(pem|key)$' },
+    @{ Name = "Private key/certificate file"; Regex = '\.(pem|key|pfx|p12|jks)$' },
     @{ Name = "Portable marker/data"; Regex = '(^|/)portable\.txt$|(^|/)data/' },
     @{ Name = "Excluded research folder"; Regex = '(^|/)takebests_from_opensource/' }
   )
@@ -71,17 +73,18 @@ try {
     @{ Name = "Windows user profile path"; Regex = '(?i)C:\\Users\\[^\\.\s`"''\)]+' },
     @{ Name = "macOS/Linux home path"; Regex = '(?i)/(Users|home)/[A-Za-z0-9._-]+/' },
     @{ Name = "Private key block"; Regex = '-----BEGIN [A-Z ]{0,24}PRIVATE KEY-----' },
-    @{ Name = "Personal email address"; Regex = '(?i)[A-Za-z0-9._%+-]+@(gmail|hotmail|outlook|yahoo|icloud|proton(mail)?)\.[A-Za-z]{2,}' },
+    @{ Name = "Personal email address"; Regex = '(?i)[A-Za-z0-9._%+-]+@(gmail|hotmail|outlook|yahoo|icloud|proton(mail)?|yandex)\.[A-Za-z]{2,}' },
     @{ Name = "Private LAN IPv4"; Regex = '\b(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b' },
-    @{ Name = "API token or cloud key"; Regex = '\b(ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-(proj|live)-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})\b' }
+    @{ Name = "API token or cloud key"; Regex = '\b(ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-(proj|live)-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,})\b' }
   )
 
-  $binaryExt = '\.(png|ico|jpg|jpeg|gif|webp|woff|woff2|ttf|otf|exe|dll|pdb|zip|sqlite|lock)$'
+  $binaryExt = '\.(png|ico|jpg|jpeg|gif|webp|woff|woff2|ttf|otf|exe|dll|pdb|zip|xpi|sqlite|lock)$'
   $allowList = @(
     'C:\Users\...',
     'C:\Users\Test\',
     'users.noreply.github.com',
     'my-download-manager@local',
+    'my-download-manager@aey-dev.github.io',
     '@example.com',
     '@ornek.com',
     'Bearer super-secret-token'
@@ -91,10 +94,20 @@ try {
     $norm = $rel -replace '\\', '/'
     if ($norm -eq 'scripts/security-check.ps1') { continue }
     if ($norm -match $binaryExt) { continue }
-    if (-not (Test-Path -LiteralPath $rel -PathType Leaf)) { continue }
+
+    $lines = $null
+    if ($stagedMode) {
+      # Inspect exact staged index blob, not working tree.
+      $blob = git show ":$norm" 2>$null
+      if ($LASTEXITCODE -ne 0 -or $null -eq $blob) { continue }
+      $lines = @($blob)
+    } else {
+      if (-not (Test-Path -LiteralPath $rel -PathType Leaf)) { continue }
+      $lines = [System.IO.File]::ReadLines((Resolve-Path -LiteralPath $rel).Path)
+    }
 
     $lineNo = 0
-    foreach ($line in [System.IO.File]::ReadLines((Resolve-Path -LiteralPath $rel).Path)) {
+    foreach ($line in $lines) {
       $lineNo++
       $skipLine = $false
       foreach ($allow in $allowList) {

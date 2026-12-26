@@ -60,8 +60,23 @@ jobs:
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-check.ps1 -All -SkipGitEmailCheck
 
-      - name: Cargo clippy
+      - name: Verify workspace and extension version sync
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw "Missing workspace version" }
+          $vCargo = $Matches[1]
+          $consts = Get-Content extension/src/shared/constants.js -Raw
+          if ($consts -notmatch 'EXTENSION_VERSION\s*=\s*"([^"]+)"') { throw "Missing extension version" }
+          $vExt = $Matches[1]
+          if ($vCargo -ne $vExt) { throw "Version mismatch: Cargo.toml=$vCargo constants.js=$vExt" }
+          Write-Host "Version sync OK: $vCargo"
+
+      - name: Cargo clippy (default)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo clippy (media feature)
+        run: cargo clippy --workspace --all-targets --features media -- -D warnings
 
       - name: Cargo test (workspace)
         run: cargo test --workspace
@@ -69,11 +84,13 @@ jobs:
       - name: Cargo test (media feature)
         run: cargo test --package my-download-manager --features media
 
-      - name: Build and test browser extension
+      - name: Build, drift-check, and test browser extension
         shell: pwsh
         run: |
           node extension/build.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code extension/
+          if ($LASTEXITCODE -ne 0) { throw "Extension dist/mirror out of sync! Run node extension/build.mjs and commit." }
           node --test extension/tests/extension.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

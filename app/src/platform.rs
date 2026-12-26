@@ -29,8 +29,292 @@ const DOWNLOADABLE_EXTENSIONS: &[&str] = &[
     "appx", "dmg", "pkg", "deb", "rpm", "appimage", "apk", "ipa", "iso", "img", "vhd", "vhdx",
     "ova", "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "mp4",
     "mkv", "webm", "avi", "mov", "flv", "mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "bin",
-    "whl", "jar", "torrent", "onnx", "gguf", "safetensors",
+    "whl", "jar", "torrent", "onnx", "gguf", "safetensors", "m3u8", "mpd",
 ];
+
+pub const APP_AUMID: &str = "com.mydownloadmanager.app";
+const MAX_LOG_ENTRIES: usize = 500;
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub level: &'static str,
+    pub module: &'static str,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct AppLogger {
+    entries: Mutex<std::collections::VecDeque<LogEntry>>,
+}
+
+static APP_LOGGER: std::sync::OnceLock<AppLogger> = std::sync::OnceLock::new();
+
+fn logger() -> &'static AppLogger {
+    APP_LOGGER.get_or_init(AppLogger::default)
+}
+
+pub fn log_event(level: &'static str, module: &'static str, message: impl Into<String>) {
+    let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+    let entry = LogEntry {
+        timestamp: ts,
+        level,
+        module,
+        message: message.into(),
+    };
+    let mut guard = logger().entries.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_LOG_ENTRIES {
+        guard.pop_front();
+    }
+    guard.push_back(entry);
+}
+
+pub fn log_info(module: &'static str, message: impl Into<String>) {
+    log_event("INFO", module, message);
+}
+
+pub fn log_warn(module: &'static str, message: impl Into<String>) {
+    log_event("WARN", module, message);
+}
+
+pub fn log_error(module: &'static str, message: impl Into<String>) {
+    log_event("ERROR", module, message);
+}
+
+pub fn recent_logs() -> Vec<LogEntry> {
+    let guard = logger().entries.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().cloned().collect()
+}
+
+pub fn clear_logs() {
+    let mut guard = logger().entries.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+pub fn set_explicit_aumid() {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        let wide = wide_null(APP_AUMID);
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
+pub fn detect_system_language() -> &'static str {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        if (lang_id & 0x3FF) == 0x1F {
+            "tr"
+        } else {
+            "en"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "en"
+    }
+}
+
+/// Decrypts AES-128-CBC with PKCS#7 padding via Windows CNG (`bcrypt.dll`).
+/// Zero external crypto crate dependency.
+pub fn decrypt_aes128_cbc_pkcs7(
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::Security::Cryptography::{
+            BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey,
+            BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
+            BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_BLOCK_PADDING, BCRYPT_CHAINING_MODE,
+            BCRYPT_CHAIN_MODE_CBC, BCRYPT_KEY_HANDLE,
+        };
+
+        if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+            return Err("AES-128 ciphertext length must be a non-zero multiple of 16".into());
+        }
+
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        let status = unsafe {
+            BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_AES_ALGORITHM, None, Default::default())
+        };
+        if !status.is_ok() {
+            return Err(format!("BCryptOpenAlgorithmProvider failed: {status:?}"));
+        }
+
+        struct AlgGuard(BCRYPT_ALG_HANDLE);
+        impl Drop for AlgGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+                }
+            }
+        }
+        let _alg_guard = AlgGuard(alg);
+
+        let mode_wide: Vec<u16> = unsafe { BCRYPT_CHAIN_MODE_CBC.as_wide() }
+            .iter()
+            .copied()
+            .chain(std::iter::once(0))
+            .collect();
+        let mode_bytes = unsafe {
+            std::slice::from_raw_parts(mode_wide.as_ptr() as *const u8, mode_wide.len() * 2)
+        };
+        let status = unsafe { BCryptSetProperty(alg.into(), BCRYPT_CHAINING_MODE, mode_bytes, 0) };
+        if !status.is_ok() {
+            return Err(format!("BCryptSetProperty(CBC) failed: {status:?}"));
+        }
+
+        let mut key_handle = BCRYPT_KEY_HANDLE::default();
+        let status = unsafe {
+            BCryptGenerateSymmetricKey(alg, &mut key_handle, None, key, 0)
+        };
+        if !status.is_ok() {
+            return Err(format!("BCryptGenerateSymmetricKey failed: {status:?}"));
+        }
+
+        struct KeyGuard(BCRYPT_KEY_HANDLE);
+        impl Drop for KeyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = BCryptDestroyKey(self.0);
+                }
+            }
+        }
+        let _key_guard = KeyGuard(key_handle);
+
+        let mut iv_copy = *iv;
+        let mut out = vec![0u8; ciphertext.len()];
+        let mut written = 0u32;
+        let _ = w!("");
+        let status = unsafe {
+            BCryptDecrypt(
+                key_handle,
+                Some(ciphertext),
+                None,
+                Some(&mut iv_copy),
+                Some(&mut out),
+                &mut written,
+                BCRYPT_BLOCK_PADDING,
+            )
+        };
+        if !status.is_ok() {
+            return Err(format!("BCryptDecrypt failed: {status:?}"));
+        }
+        out.truncate(written as usize);
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, iv, ciphertext);
+        Err("AES-128 CNG decryption is only available on Windows".into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarState {
+    NoProgress,
+    Indeterminate,
+    Normal,
+    Error,
+    Paused,
+}
+
+/// Thin wrapper over Windows `ITaskbarList3` for taskbar progress overlay.
+pub struct TaskbarProgress {
+    #[cfg(windows)]
+    raw: Option<windows::Win32::UI::Shell::ITaskbarList3>,
+    #[cfg(windows)]
+    hwnd: isize,
+}
+
+impl Default for TaskbarProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskbarProgress {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+            };
+            use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let obj: Option<ITaskbarList3> =
+                    CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok();
+                if let Some(ref tb) = obj {
+                    let _ = tb.HrInit();
+                }
+                Self { raw: obj, hwnd: 0 }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn set_hwnd(&mut self, hwnd: isize) {
+        #[cfg(windows)]
+        {
+            self.hwnd = hwnd;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hwnd;
+        }
+    }
+
+    pub fn update(&self, state: TaskbarState, completed: u64, total: u64) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::Shell::{
+                TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
+            };
+            if self.hwnd == 0 {
+                return;
+            }
+            let Some(ref tb) = self.raw else {
+                return;
+            };
+            let hwnd = HWND(self.hwnd as *mut core::ffi::c_void);
+            let flag = match state {
+                TaskbarState::NoProgress => TBPF_NOPROGRESS,
+                TaskbarState::Indeterminate => TBPF_INDETERMINATE,
+                TaskbarState::Normal => TBPF_NORMAL,
+                TaskbarState::Error => TBPF_ERROR,
+                TaskbarState::Paused => TBPF_PAUSED,
+            };
+            unsafe {
+                let _ = tb.SetProgressState(hwnd, flag);
+                if matches!(state, TaskbarState::Normal | TaskbarState::Paused | TaskbarState::Error)
+                    && total > 0
+                {
+                    let _ = tb.SetProgressValue(hwnd, completed.min(total), total);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (state, completed, total);
+        }
+    }
+}
 
 #[cfg(windows)]
 fn wide_null(s: &str) -> Vec<u16> {
@@ -123,18 +407,20 @@ struct KeepAwakeInner {
 
 #[derive(Default)]
 struct KeepAwakeState {
+    engaged: bool,
     count: usize,
     thread_running: bool,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub struct KeepAwakeGuard {
     controller: KeepAwakeController,
 }
 
+#[cfg(test)]
 impl Drop for KeepAwakeGuard {
     fn drop(&mut self) {
-        self.controller.set_active(false);
+        self.controller.release_guard();
     }
 }
 
@@ -146,38 +432,62 @@ impl KeepAwakeController {
     #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.count > 0
+        guard.engaged || guard.count > 0
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn acquire(&self) -> KeepAwakeGuard {
-        self.set_active(true);
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.count = guard.count.saturating_add(1);
+        self.ensure_thread_locked(guard);
         KeepAwakeGuard {
             controller: self.clone(),
         }
     }
 
+    #[cfg(test)]
+    fn release_guard(&self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.count = guard.count.saturating_sub(1);
+        self.inner.cv.notify_all();
+    }
+
+    /// Idempotent toggle for queue active state — repeated `true` calls never leak ref-counts.
     pub fn set_active(&self, active: bool) {
         let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.engaged == active {
+            return;
+        }
+        guard.engaged = active;
         if active {
-            guard.count = guard.count.saturating_add(1);
-            if !guard.thread_running {
-                guard.thread_running = true;
-                let inner = Arc::clone(&self.inner);
-                drop(guard);
-                let spawned = thread::Builder::new()
-                    .name("mdm-keep-awake".to_string())
-                    .spawn(move || keep_awake_thread(inner));
-                if spawned.is_err() {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.thread_running = false;
-                }
-                return;
+            self.ensure_thread_locked(guard);
+        } else {
+            self.inner.cv.notify_all();
+        }
+    }
+
+    pub fn force_clear(&self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.engaged = false;
+        guard.count = 0;
+        self.inner.cv.notify_all();
+    }
+
+    fn ensure_thread_locked(&self, mut guard: std::sync::MutexGuard<'_, KeepAwakeState>) {
+        if !guard.thread_running {
+            guard.thread_running = true;
+            let inner = Arc::clone(&self.inner);
+            drop(guard);
+            let spawned = thread::Builder::new()
+                .name("mdm-keep-awake".to_string())
+                .spawn(move || keep_awake_thread(inner));
+            if spawned.is_err() {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.thread_running = false;
             }
         } else {
-            guard.count = guard.count.saturating_sub(1);
+            self.inner.cv.notify_all();
         }
-        self.inner.cv.notify_all();
     }
 }
 
@@ -191,7 +501,7 @@ fn keep_awake_thread(inner: Arc<KeepAwakeInner>) {
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
         }
         let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.count > 0 {
+        while guard.engaged || guard.count > 0 {
             guard = inner.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         unsafe {
@@ -203,7 +513,7 @@ fn keep_awake_thread(inner: Arc<KeepAwakeInner>) {
     #[cfg(not(windows))]
     {
         let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.count > 0 {
+        while guard.engaged || guard.count > 0 {
             guard = inner.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         guard.thread_running = false;
@@ -450,14 +760,17 @@ pub fn apply_autostart(enabled: bool) {
             }
         }
         if let Ok((approved_key, _)) = hkcu.create_subkey(STARTUP_APPROVED_SUBKEY) {
-            let flag = if enabled { 0x02u8 } else { 0x03u8 };
-            let mut bytes = vec![0u8; 12];
-            bytes[0] = flag;
-            let raw = winreg::RegValue {
-                bytes,
-                vtype: winreg::enums::RegType::REG_BINARY,
-            };
-            let _ = approved_key.set_raw_value(AUTOSTART_VALUE_NAME, &raw);
+            if enabled {
+                let mut bytes = vec![0u8; 12];
+                bytes[0] = 0x02u8;
+                let raw = winreg::RegValue {
+                    bytes,
+                    vtype: winreg::enums::RegType::REG_BINARY,
+                };
+                let _ = approved_key.set_raw_value(AUTOSTART_VALUE_NAME, &raw);
+            } else {
+                let _ = approved_key.delete_value(AUTOSTART_VALUE_NAME);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -466,20 +779,39 @@ pub fn apply_autostart(enabled: bool) {
     }
 }
 
-pub fn notify_complete(filename: &str) {
-    notify_complete_with_action(filename, "");
-}
-
-pub fn notify_complete_with_action(filename: &str, path: &str) {
+pub fn notify_complete_with_action(filename: &str, path: &str, lang: crate::i18n::Lang) {
+    if is_fullscreen_or_busy() {
+        return;
+    }
     let body = if path.is_empty() {
         filename.to_string()
     } else {
         format!("{filename}\n{path}")
     };
-    let _ = notify_rust::Notification::new()
-        .summary("İndirme tamamlandı")
-        .body(&body)
-        .show();
+    let title = crate::i18n::t(lang, "İndirme tamamlandı", "Download completed");
+    let mut n = notify_rust::Notification::new();
+    n.summary(title).body(&body);
+    #[cfg(windows)]
+    {
+        n.app_id(APP_AUMID);
+    }
+    let _ = n.show();
+}
+
+pub fn notify_failed(filename: &str, err: &str, lang: crate::i18n::Lang) {
+    if is_fullscreen_or_busy() {
+        return;
+    }
+    let title = crate::i18n::t(lang, "İndirme başarısız", "Download failed");
+    let short_err: String = err.chars().take(120).collect();
+    let body = format!("{filename}\n{short_err}");
+    let mut n = notify_rust::Notification::new();
+    n.summary(title).body(&body);
+    #[cfg(windows)]
+    {
+        n.app_id(APP_AUMID);
+    }
+    let _ = n.show();
 }
 
 pub fn is_executable_extension(path: &str) -> bool {
@@ -566,7 +898,6 @@ pub fn reveal_path(path: &str) {
     }
 }
 
-#[allow(dead_code)]
 pub fn open_with_dialog(path: &str) {
     if path.is_empty() {
         return;
@@ -681,10 +1012,14 @@ pub fn extract_http_url(text: &str) -> Option<String> {
 pub fn extract_downloadable_url(text: &str) -> Option<String> {
     let url = extract_http_url(text)?;
     let no_frag = url.split_once('#').map(|(before, _)| before).unwrap_or(&url);
-    let path_part = no_frag
-        .split_once('?')
-        .map(|(before, _)| before)
-        .unwrap_or(no_frag);
+    let (path_part, query_part) = no_frag.split_once('?').unwrap_or((no_frag, ""));
+    let query_lower = query_part.to_ascii_lowercase();
+    if query_lower.contains("filename=")
+        || query_lower.contains("response-content-disposition=")
+        || query_lower.contains("download=1")
+    {
+        return Some(url);
+    }
     let after_scheme = path_part
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -914,7 +1249,6 @@ pub fn is_user_idle(threshold: Duration) -> bool {
     }
 }
 
-#[allow(dead_code)]
 pub fn is_fullscreen_or_busy() -> bool {
     #[cfg(windows)]
     {
@@ -977,9 +1311,12 @@ fn suspend_system(hibernate: bool, force: bool) -> io::Result<()> {
         if unsafe { SetSuspendState(hibernate, force, false) } {
             return Ok(());
         }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let hib_flag = if hibernate { "1" } else { "0" };
         let force_flag = if force { "1" } else { "0" };
         let status = std::process::Command::new("rundll32.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "powrprof.dll,SetSuspendState",
                 &format!("{hib_flag},{force_flag},0"),
@@ -1050,7 +1387,6 @@ fn schedule_shutdown(force: bool) -> io::Result<()> {
     }
 }
 
-#[allow(dead_code)]
 pub fn cancel_pending_shutdown() -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -1070,7 +1406,6 @@ pub fn cancel_pending_shutdown() -> io::Result<()> {
     }
 }
 
-#[allow(dead_code)]
 pub fn is_taskbar_light_theme() -> bool {
     #[cfg(windows)]
     {
@@ -1156,7 +1491,6 @@ pub fn spawn_app_theme_watcher(
     }
 }
 
-#[allow(dead_code)]
 pub fn spawn_taskbar_theme_watcher(
     on_change: Arc<dyn Fn(bool) + Send + Sync>,
 ) -> ThemeWatcherHandle {
@@ -1350,6 +1684,21 @@ mod tests {
         assert!(startup_approved_is_enabled(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!startup_approved_is_enabled(&[0x03, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
         assert!(startup_approved_is_enabled(&[]));
+    }
+
+    #[test]
+    fn keep_awake_is_idempotent_and_guard_releases() {
+        let k = KeepAwakeController::new();
+        k.set_active(true);
+        k.set_active(true);
+        k.set_active(false);
+        assert!(!k.is_active());
+        {
+            let _g = k.acquire();
+            assert!(k.is_active());
+        }
+        assert!(!k.is_active());
+        k.force_clear();
     }
 
     #[test]

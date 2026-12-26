@@ -1,5 +1,5 @@
 export const HOST = "com.mydownloadmanager.host";
-export const EXTENSION_VERSION = "0.2.0";
+export const EXTENSION_VERSION = "0.3.0";
 
 export const CAPTURE_TIMEOUT_MS = 20000;
 export const CAPTURE_DEADLINE_MARGIN_MS = 2000;
@@ -35,4 +35,5 @@ export const DEFAULT_SETTINGS = Object.freeze({
   excludedSites: [],
   allowIncognito: false,
   holdToCapture: false,
+  language: "system",
 });

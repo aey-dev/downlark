@@ -476,10 +476,14 @@ export function mediaKindFor(url, contentType = "") {
   return "video";
 }
 
-export function requestVerdict({ url, contentType = "", resourceType = "", method = "GET", statusCode = 200 }) {
+export function requestVerdict({ url, contentType = "", resourceType = "", method = "GET", statusCode = 200, contentRange = "" }) {
   if (!url || !/^https?:/i.test(url)) return false;
   if (String(method || "GET").toUpperCase() !== "GET") return false;
   if (typeof statusCode === "number" && (statusCode < 200 || statusCode >= 400)) return false;
+  // Progressive MP4 players emit many 206 byte-range requests; ignore mid-file seeks.
+  if (statusCode === 206 && contentRange && !/^\s*bytes\s+0-/i.test(String(contentRange))) {
+    return false;
+  }
 
   const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
   if (mime.includes("iso.segment") || /\.(m4s|cmfv|cmfa)(\?|#|$)/i.test(url)) {
@@ -494,6 +498,41 @@ export function requestVerdict({ url, contentType = "", resourceType = "", metho
   if (mime.startsWith("video/")) {
     return true;
   }
+  return false;
+}
+
+export function qualityLabelFromUrl(url) {
+  const s = String(url || "");
+  const p = s.match(/(?:^|[^0-9])(2160|1440|1080|720|576|480|360|240|144)p(?![0-9])/i);
+  if (p) return `${p[1]}p`;
+  const r = s.match(/(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?![0-9])/);
+  if (r) return `${r[2]}p`;
+  if (/\b4k\b/i.test(s)) return "2160p";
+  return "";
+}
+
+const VIDEO_EXTS = new Set([".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".wmv", ".m4v", ".ts", ".m3u8", ".mpd"]);
+const AUDIO_EXTS = new Set([".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma"]);
+const ARCHIVE_EXTS = new Set([".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".iso", ".exe", ".msi", ".dmg", ".apk", ".deb", ".rpm"]);
+const DOC_EXTS = new Set([".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub", ".txt", ".csv", ".rtf", ".srt", ".vtt"]);
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg", ".tiff", ".heic", ".jxl"]);
+
+export function classifyLinkCategory(url, filename = "") {
+  const ext = extractExtension(filename) || extractExtension(url);
+  if (VIDEO_EXTS.has(ext)) return "video";
+  if (AUDIO_EXTS.has(ext)) return "audio";
+  if (ARCHIVE_EXTS.has(ext)) return "archive";
+  if (DOC_EXTS.has(ext)) return "document";
+  if (IMAGE_EXTS.has(ext)) return "image";
+  return "other";
+}
+
+export function isLikelyDownloadUrl(url, source = "", filename = "") {
+  const cat = classifyLinkCategory(url, filename);
+  if (cat === "video" || cat === "audio" || cat === "archive" || cat === "document") return true;
+  const src = String(source || "").toLowerCase();
+  if (src === "video" || src === "audio" || src === "data-download") return true;
+  if (/[?&](download|attachment|file)=/i.test(String(url || ""))) return true;
   return false;
 }
 

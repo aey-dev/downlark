@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::engine::checksum::ExpectedChecksum;
-use crate::engine::errors::{describe_error_text, ErrorAction, ErrorGuidance};
+use crate::engine::errors::{ErrorAction, ErrorGuidance};
 use crate::engine::persist::{CategoryRecord, QueueRecord, ScheduleRecord, SegmentRecord};
 use crate::engine::queue::{QueueManager, QueueMoveOp};
 use crate::engine::{DownloadRequest, DownloadView, Settings};
@@ -38,20 +38,29 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../icons/256x256.png");
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     ShowWindow,
-    PauseAll,
-    ResumeAll,
-    SetSpeedLimit(i32),
     QuitApp,
     Toast(ToastKind, String),
-    ErrorBanner(String),
+    ErrorBanner(Option<String>, String),
     ClipboardSuggestion(String),
     PickedDownloadDir(String),
     PickedNewDestDir(String),
     PickedFfmpegPath(String),
     PickedYtdlpPath(String),
+    PickedDenoPath(String),
     DuplicateWarning(String),
     SystemThemeChanged(bool),
     RefreshNeeded,
+    HashesComputed {
+        id: String,
+        sha256: String,
+        sha1: String,
+        md5: String,
+    },
+    ToolsStatusReady(Vec<(String, Option<crate::engine::external::ToolInfo>)>),
+    HostLimitsReady(Vec<crate::engine::persist::HostLimitRecord>),
+    BrowsersReady(Vec<mdm_proto::registration::BrowserRegistrationStatus>),
+    UpdateCheckResult(Result<(String, String), String>),
+    MediaInspected(crate::engine::media::MediaInspection),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,14 +92,14 @@ impl SortCol {
         Self::Status,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label_lang(self, lang: crate::i18n::Lang) -> &'static str {
         match self {
-            Self::Created => "Eklenme",
-            Self::Filename => "Ad",
-            Self::Size => "Boyut",
-            Self::Progress => "İlerleme",
-            Self::Speed => "Hız",
-            Self::Status => "Durum",
+            Self::Created => crate::i18n::t(lang, "Eklenme", "Added"),
+            Self::Filename => crate::i18n::t(lang, "Ad", "Name"),
+            Self::Size => crate::i18n::t(lang, "Boyut", "Size"),
+            Self::Progress => crate::i18n::t(lang, "İlerleme", "Progress"),
+            Self::Speed => crate::i18n::t(lang, "Hız", "Speed"),
+            Self::Status => crate::i18n::t(lang, "Durum", "Status"),
         }
     }
 }
@@ -107,10 +116,13 @@ pub enum RowAction {
     MoveDown,
     MoveBottom,
     Open,
+    OpenWith,
     Reveal,
     CopyUrl,
+    CopyPath,
     Cancel,
     Remove,
+    DeleteFromDisk,
 }
 
 #[derive(Default)]
@@ -133,7 +145,15 @@ pub struct NewDownloadState {
     pub dest_dir: String,
     pub connections: u32,
     pub queue_index: usize,
+    pub category_index: usize,
+    pub priority_index: usize,
+    pub speed_limit_kbps: String,
     pub checksum: String,
+    pub referer: String,
+    pub cookie: String,
+    pub custom_headers: String,
+    pub authorization: String,
+    pub media_mode: bool,
     pub duplicate_warning: String,
     pub advanced_open: bool,
 }
@@ -150,7 +170,15 @@ impl Default for NewDownloadState {
             dest_dir: String::new(),
             connections: 8,
             queue_index: 0,
+            category_index: 0,
+            priority_index: 1,
+            speed_limit_kbps: "0".into(),
             checksum: String::new(),
+            referer: String::new(),
+            cookie: String::new(),
+            custom_headers: String::new(),
+            authorization: String::new(),
+            media_mode: false,
             duplicate_warning: String::new(),
             advanced_open: false,
         }
@@ -170,8 +198,11 @@ pub struct RefreshModalState {
 
 pub struct ScheduleFormState {
     pub open: bool,
+    pub editing_id: Option<String>,
     pub queue_index: usize,
     pub kind_index: usize,
+    pub days_mask: u8,
+    pub one_time_date: String,
     pub start_hm: String,
     pub stop_hm: String,
     pub power_index: usize,
@@ -181,8 +212,11 @@ impl Default for ScheduleFormState {
     fn default() -> Self {
         Self {
             open: false,
+            editing_id: None,
             queue_index: 0,
             kind_index: 0,
+            days_mask: 0x7F,
+            one_time_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
             start_hm: "02:00".into(),
             stop_hm: "07:00".into(),
             power_index: 0,
@@ -192,6 +226,7 @@ impl Default for ScheduleFormState {
 
 pub struct QueueModalState {
     pub open: bool,
+    pub editing_id: Option<String>,
     pub name: String,
     pub concurrent: String,
     pub speed_kbps: String,
@@ -201,6 +236,7 @@ impl Default for QueueModalState {
     fn default() -> Self {
         Self {
             open: false,
+            editing_id: None,
             name: String::new(),
             concurrent: "2".into(),
             speed_kbps: "0".into(),
@@ -211,6 +247,7 @@ impl Default for QueueModalState {
 #[derive(Default)]
 pub struct CategoryModalState {
     pub open: bool,
+    pub editing_id: Option<String>,
     pub name: String,
     pub folder: String,
     pub extensions: String,
@@ -242,7 +279,12 @@ pub struct SettingsDraft {
     pub excluded_sites: String,
     pub custom_ffmpeg_path: String,
     pub custom_ytdlp_path: String,
+    pub custom_deno_path: String,
     pub post_complete_command: String,
+    pub language_index: usize,
+    pub user_agent: String,
+    pub extra_chromium_ids: String,
+    pub check_updates_on_start: bool,
 }
 
 impl SettingsDraft {
@@ -255,6 +297,11 @@ impl SettingsDraft {
         let duplicate_index = match s.duplicate_strategy.as_str() {
             "overwrite" => 1,
             "skip" => 2,
+            _ => 0,
+        };
+        let language_index = match s.language.as_str() {
+            "tr" => 1,
+            "en" => 2,
             _ => 0,
         };
         Self {
@@ -282,7 +329,12 @@ impl SettingsDraft {
             excluded_sites: s.excluded_sites.join(", "),
             custom_ffmpeg_path: s.custom_ffmpeg_path.clone(),
             custom_ytdlp_path: s.custom_ytdlp_path.clone(),
+            custom_deno_path: s.custom_deno_path.clone(),
             post_complete_command: s.post_complete_command.clone(),
+            language_index,
+            user_agent: s.user_agent.clone(),
+            extra_chromium_ids: s.extra_chromium_ids.join(", "),
+            check_updates_on_start: s.check_updates_on_start,
         }
     }
 }
@@ -302,14 +354,14 @@ pub struct UiBridge {
 }
 
 impl UiBridge {
-    /// Coalesces engine refresh bursts, updates tray tooltip strictly from lock-free
-    /// `active_summary()` at <= 1 Hz, and skips all SQLite/UI repaints when hidden.
+    /// Coalesces engine refresh bursts properly (`dirty` cleared only when consumed),
+    /// updates tray tooltip strictly from lock-free `active_summary()` at <= 1 Hz,
+    /// and skips all SQLite/UI repaints when hidden.
     pub fn request_refresh(&self) {
         self.snapshot_dirty.store(true, Ordering::Release);
         if self.dirty.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.dirty.store(false, Ordering::Release);
 
         let now = Instant::now();
         let should_tray = {
@@ -352,17 +404,20 @@ impl UiBridge {
         }
 
         if self.show_requested.swap(false, Ordering::SeqCst) {
+            self.dirty.store(false, Ordering::Release);
             self.reveal_window();
             return;
         }
 
         if !self.is_visible_live() {
+            self.dirty.store(false, Ordering::Release);
             return;
         }
 
         if let Some(ctx) = self.egui_ctx.lock().as_ref() {
             ctx.request_repaint();
         }
+        self.dirty.store(false, Ordering::Release);
     }
 
     pub fn reveal_window(&self) {
@@ -419,10 +474,26 @@ pub struct MdmApp {
     pub system_light: bool,
     pub mica_requested: bool,
     pub mica_active: bool,
+    pub lang: crate::i18n::Lang,
     pub palette: ThemePalette,
     pub logo_texture: Option<egui::TextureHandle>,
+    pub taskbar: platform::TaskbarProgress,
     needs_chrome_apply: bool,
     quitting: bool,
+    pub confirm_quit_open: bool,
+    pub confirm_delete: Option<(Vec<String>, bool)>, // (ids, delete_from_disk)
+    pub auth_modal: Option<(String, String, String, bool)>, // (id, user, pass, is_proxy)
+    pub media_picker: Option<crate::engine::media::MediaInspection>,
+    pub computed_hashes: Option<(String, String, String, String)>, // (id, sha256, sha1, md5)
+    pub tools_status: Vec<(String, Option<crate::engine::external::ToolInfo>)>,
+    pub host_limits_list: Vec<crate::engine::persist::HostLimitRecord>,
+    pub browsers_status: Vec<mdm_proto::registration::BrowserRegistrationStatus>,
+    pub update_status: Option<String>,
+    pub error_banner_target_id: Option<String>,
+    pub inspector_edit_checksum: String,
+    pub inspector_edit_speed_kbps: String,
+    pub inspector_show_raw_error: bool,
+    last_selected_id_for_segs: Option<String>,
 
     pub nav: NavSection,
     pub status_filter: String,
@@ -463,6 +534,12 @@ pub struct MdmApp {
     pub settings_draft: SettingsDraft,
 
     dropped_urls_checked: bool,
+    last_dup_check_at: Option<Instant>,
+    dup_check_pending: bool,
+    startup_update_checked: bool,
+    last_window_state_json: String,
+    last_window_state_save: Instant,
+    window_state_restored: bool,
 }
 
 impl MdmApp {
@@ -514,11 +591,34 @@ impl MdmApp {
         }));
 
         let speed_limit_index = format::speed_limit_index_for_bps(settings.speed_limit_bps);
+        let lang = crate::i18n::resolve_lang(&settings.language);
         let draft = SettingsDraft::from_settings(&settings);
         let snapshot = manager.snapshot().unwrap_or_default();
         let queues = manager.list_queues().unwrap_or_default();
         let categories = manager.list_categories().unwrap_or_default();
         let schedules = manager.list_schedules().unwrap_or_default();
+        let mut taskbar = platform::TaskbarProgress::new();
+        taskbar.set_hwnd(hwnd_raw);
+        let browsers_status = mdm_proto::registration::detect_browsers_and_status(&crate::manifest_dir());
+        let host_limits_list = manager.list_host_limits().unwrap_or_default();
+        let ws = serde_json::from_str::<serde_json::Value>(&settings.window_state_json).ok();
+        let init_inspector_open = ws
+            .as_ref()
+            .and_then(|v| v.get("inspectorOpen"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let init_sort_asc = ws
+            .as_ref()
+            .and_then(|v| v.get("sortAsc"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let init_sort_col = ws
+            .as_ref()
+            .and_then(|v| v.get("sortCol"))
+            .and_then(|v| v.as_u64())
+            .and_then(|i| SortCol::ALL.get(i as usize).copied())
+            .unwrap_or(SortCol::Created);
+        let init_ws_json = settings.window_state_json.clone();
 
         Self {
             manager,
@@ -532,17 +632,33 @@ impl MdmApp {
             system_light,
             mica_requested,
             mica_active,
+            lang,
             palette,
             logo_texture,
+            taskbar,
             needs_chrome_apply: false,
             quitting: false,
+            confirm_quit_open: false,
+            confirm_delete: None,
+            auth_modal: None,
+            media_picker: None,
+            computed_hashes: None,
+            tools_status: Vec::new(),
+            host_limits_list,
+            browsers_status,
+            update_status: None,
+            error_banner_target_id: None,
+            inspector_edit_checksum: String::new(),
+            inspector_edit_speed_kbps: String::new(),
+            inspector_show_raw_error: false,
+            last_selected_id_for_segs: None,
             nav: NavSection::Downloads,
             status_filter: "all".into(),
             search: String::new(),
             search_input_id: None,
             request_search_focus: false,
-            sort_col: SortCol::Created,
-            sort_asc: false,
+            sort_col: init_sort_col,
+            sort_asc: init_sort_asc,
             queues_expanded: true,
             categories_expanded: true,
             snapshot,
@@ -552,7 +668,7 @@ impl MdmApp {
             selected_id: None,
             selected_ids: BTreeSet::new(),
             selected_segments: Vec::new(),
-            inspector_open: false,
+            inspector_open: init_inspector_open,
             speed_limit_index,
             global_speed_samples: VecDeque::with_capacity(MAX_SPEED_SAMPLES),
             per_item_speed_samples: HashMap::new(),
@@ -570,6 +686,12 @@ impl MdmApp {
             settings_tab: 0,
             settings_draft: draft,
             dropped_urls_checked: false,
+            last_dup_check_at: None,
+            dup_check_pending: false,
+            startup_update_checked: false,
+            last_window_state_json: init_ws_json,
+            last_window_state_save: Instant::now(),
+            window_state_restored: false,
         }
     }
 
@@ -592,6 +714,8 @@ impl MdmApp {
         }
         self.selected_ids
             .retain(|id| self.snapshot.iter().any(|d| &d.id == id));
+        self.per_item_speed_samples
+            .retain(|id, _| self.snapshot.iter().any(|d| &d.id == id && d.status != "cancelled"));
     }
 
     pub fn reload_management_lists(&mut self) {
@@ -630,21 +754,28 @@ impl MdmApp {
         }
     }
 
-    pub fn set_error_banner(&mut self, message: &str) {
-        self.error_banner = Some(describe_error_text(message));
+    pub fn set_error_banner_for(&mut self, target_id: Option<String>, message: &str) {
+        self.error_banner_target_id = target_id;
+        self.error_banner = Some(crate::engine::errors::describe_error_text_lang(message, self.lang));
     }
 
     pub fn execute_error_banner_action(&mut self, action: ErrorAction) {
+        let target = self.error_banner_target_id.take().or_else(|| self.selected_id.clone());
         self.error_banner = None;
         match action {
             ErrorAction::Retry => {
-                if let Some(id) = self.selected_id.clone() {
+                if let Some(id) = target {
                     self.perform_row_action(&id, RowAction::Retry);
                 }
             }
-            ErrorAction::RefreshLink | ErrorAction::EditAuth => {
-                if let Some(id) = self.selected_id.clone() {
+            ErrorAction::RefreshLink => {
+                if let Some(id) = target {
                     self.perform_row_action(&id, RowAction::Refresh);
+                }
+            }
+            ErrorAction::EditAuth => {
+                if let Some(id) = target {
+                    self.auth_modal = Some((id, String::new(), String::new(), false));
                 }
             }
             ErrorAction::OpenSettings | ErrorAction::CheckDisk => {
@@ -652,12 +783,159 @@ impl MdmApp {
                 self.sync_settings_draft();
             }
             ErrorAction::OpenInBrowser => {
-                if let Some(item) = self.selected_item() {
-                    platform::open_path(&item.url);
+                if let Some(url) = target
+                    .and_then(|id| self.snapshot.iter().find(|d| d.id == id))
+                    .map(|d| d.url.clone())
+                {
+                    platform::open_path(&url);
                 }
             }
             ErrorAction::None => {}
         }
+    }
+
+    pub fn refresh_diagnostics_async(&self) {
+        let mgr = self.manager.clone();
+        let tx = self.event_tx.clone();
+        mgr.clone().spawn(async move {
+            let tools = tokio::task::spawn_blocking(move || mgr.detect_tools_status())
+                .await
+                .unwrap_or_default();
+            let _ = tx.send(UiEvent::ToolsStatusReady(tools));
+        });
+        let m2 = self.manager.clone();
+        let tx2 = self.event_tx.clone();
+        m2.clone().spawn(async move {
+            let limits = m2.list_host_limits().unwrap_or_default();
+            let _ = tx2.send(UiEvent::HostLimitsReady(limits));
+        });
+        let tx3 = self.event_tx.clone();
+        self.manager.clone().spawn(async move {
+            let b = tokio::task::spawn_blocking(|| {
+                mdm_proto::registration::detect_browsers_and_status(&crate::manifest_dir())
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx3.send(UiEvent::BrowsersReady(b));
+        });
+    }
+
+    pub fn check_for_updates_async(&mut self) {
+        self.update_status = Some(crate::i18n::t(self.lang, "Kontrol ediliyor…", "Checking…").into());
+        let tx = self.event_tx.clone();
+        self.manager.clone().spawn(async move {
+            let client = reqwest::Client::builder()
+                .user_agent(format!("MyDownloadManager/{}", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(10))
+                .build();
+            let res = match client {
+                Ok(c) => match c.get("https://api.github.com/repos/aey-dev/mdm/releases/latest").send().await {
+                    Ok(r) if r.status().is_success() => match r.text().await {
+                        Ok(txt) => match serde_json::from_str::<serde_json::Value>(&txt) {
+                            Ok(v) => {
+                                let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                                let html = v.get("html_url").and_then(|u| u.as_str()).unwrap_or("https://github.com/aey-dev/mdm/releases").to_string();
+                                Ok((tag, html))
+                            }
+                            Err(e) => Err(e.to_string()),
+                        },
+                        Err(e) => Err(e.to_string()),
+                    },
+                    Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::UpdateCheckResult(res));
+        });
+    }
+
+    pub fn retry_all_failed(&mut self) {
+        let mgr = self.manager.clone();
+        let tx = self.event_tx.clone();
+        let lang = self.lang;
+        mgr.clone().spawn(async move {
+            match mgr.retry_all_failed().await {
+                Ok(n) => {
+                    let _ = tx.send(UiEvent::Toast(
+                        ToastKind::Info,
+                        if lang.is_en() {
+                            format!("Retrying {n} failed download(s).")
+                        } else {
+                            format!("{n} başarısız indirme yeniden başlatılıyor.")
+                        },
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
+                }
+            }
+            let _ = tx.send(UiEvent::RefreshNeeded);
+        });
+    }
+
+    pub fn compute_hashes_async(&self, id: String) {
+        let mgr = self.manager.clone();
+        let tx = self.event_tx.clone();
+        mgr.clone().spawn(async move {
+            match mgr.compute_file_hashes(&id).await {
+                Ok((sha256, sha1, md5)) => {
+                    let _ = tx.send(UiEvent::HashesComputed { id, sha256, sha1, md5 });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::ErrorBanner(Some(id), err.to_string()));
+                }
+            }
+        });
+    }
+
+    pub fn register_native_host_now(&mut self) {
+        let mdir = crate::manifest_dir();
+        if let Some(host_exe) = crate::find_sibling_native_host() {
+            let extra = self.manager.settings.lock().extra_chromium_ids.clone();
+            match mdm_proto::registration::ensure_registered_with_ids(&host_exe, &mdir, &extra) {
+                Ok(()) => {
+                    self.push_toast(
+                        ToastKind::Success,
+                        crate::i18n::t(
+                            self.lang,
+                            "Tarayıcı bağlantısı (Native Host) kaydedildi.",
+                            "Browser native host registered.",
+                        ),
+                    );
+                }
+                Err(e) => self.push_toast(ToastKind::Error, e.to_string()),
+            }
+        } else {
+            self.push_toast(
+                ToastKind::Error,
+                crate::i18n::t(
+                    self.lang,
+                    "mdm-native-host.exe aynı klasörde bulunamadı.",
+                    "mdm-native-host.exe not found next to app.",
+                ),
+            );
+        }
+        self.browsers_status = mdm_proto::registration::detect_browsers_and_status(&mdir);
+    }
+
+    pub fn unregister_native_host_now(&mut self) {
+        let mdir = crate::manifest_dir();
+        let legacy = crate::legacy_manifest_dir();
+        match mdm_proto::registration::unregister_with_legacy(&mdir, &[&legacy]) {
+            Ok(()) => {
+                self.push_toast(
+                    ToastKind::Info,
+                    crate::i18n::t(
+                        self.lang,
+                        "Tarayıcı kayıtları ve manifest izleri temizlendi.",
+                        "Browser host keys and manifests removed.",
+                    ),
+                );
+            }
+            Err(e) => self.push_toast(ToastKind::Error, e.to_string()),
+        }
+        self.browsers_status = mdm_proto::registration::detect_browsers_and_status(&mdir);
     }
 
     pub fn apply_palette(&mut self, ctx: &egui::Context) {
@@ -784,21 +1062,43 @@ impl MdmApp {
             duplicate_strategy,
             custom_ffmpeg_path: self.settings_draft.custom_ffmpeg_path.trim().to_string(),
             custom_ytdlp_path: self.settings_draft.custom_ytdlp_path.trim().to_string(),
+            custom_deno_path: self.settings_draft.custom_deno_path.trim().to_string(),
             post_complete_command: self.settings_draft.post_complete_command.trim().to_string(),
             theme_mode: self.theme_mode.as_str().to_string(),
             accent_color: self.accent_preset.as_str().to_string(),
             mica_enabled: self.mica_requested,
+            language: match self.settings_draft.language_index {
+                1 => "tr".into(),
+                2 => "en".into(),
+                _ => "system".into(),
+            },
+            user_agent: self.settings_draft.user_agent.trim().to_string(),
+            extra_chromium_ids: self
+                .settings_draft
+                .extra_chromium_ids
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| mdm_proto::is_valid_chromium_id(s))
+                .collect(),
+            check_updates_on_start: self.settings_draft.check_updates_on_start,
+            window_state_json: self.manager.settings.lock().window_state_json.clone(),
         };
 
-        platform::apply_autostart(next.start_with_windows);
+        if !mdm_proto::portable::is_portable() {
+            platform::apply_autostart(next.start_with_windows);
+        }
         self.clipboard_enabled
             .store(next.clipboard_watch, Ordering::SeqCst);
 
         match self.manager.update_settings(next) {
             Ok(saved) => {
+                self.lang = crate::i18n::resolve_lang(&saved.language);
                 self.speed_limit_index = format::speed_limit_index_for_bps(saved.speed_limit_bps);
                 self.settings_draft = SettingsDraft::from_settings(&saved);
-                self.push_toast(ToastKind::Success, "Ayarlar kaydedildi.");
+                self.push_toast(
+                    ToastKind::Success,
+                    crate::i18n::t(self.lang, "Ayarlar kaydedildi.", "Settings saved."),
+                );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -852,7 +1152,7 @@ impl MdmApp {
     }
 
     pub fn filtered_sorted_items(&self) -> Vec<DownloadView> {
-        let q = self.search.trim().to_ascii_lowercase();
+        let q = self.lang.lowercase(self.search.trim());
         let mut list: Vec<DownloadView> = self
             .snapshot
             .iter()
@@ -867,9 +1167,15 @@ impl MdmApp {
                     return false;
                 }
                 if !q.is_empty() {
-                    let hay_name = d.filename.to_ascii_lowercase();
-                    let hay_url = d.url.to_ascii_lowercase();
-                    if !hay_name.contains(&q) && !hay_url.contains(&q) {
+                    let hay_name = self.lang.lowercase(&d.filename);
+                    let hay_url = self.lang.lowercase(&d.url);
+                    let hay_path = self.lang.lowercase(&d.dest_path);
+                    let hay_err = d.error.as_deref().map(|e| self.lang.lowercase(e)).unwrap_or_default();
+                    if !hay_name.contains(&q)
+                        && !hay_url.contains(&q)
+                        && !hay_path.contains(&q)
+                        && !hay_err.contains(&q)
+                    {
                         return false;
                     }
                 }
@@ -881,10 +1187,7 @@ impl MdmApp {
         list.sort_by(|a, b| {
             let ord = match self.sort_col {
                 SortCol::Created => a.created_at.cmp(&b.created_at),
-                SortCol::Filename => a
-                    .filename
-                    .to_ascii_lowercase()
-                    .cmp(&b.filename.to_ascii_lowercase()),
+                SortCol::Filename => self.lang.lowercase(&a.filename).cmp(&self.lang.lowercase(&b.filename)),
                 SortCol::Size => a.total_size.unwrap_or(0).cmp(&b.total_size.unwrap_or(0)),
                 SortCol::Progress => format::progress_ratio(a)
                     .partial_cmp(&format::progress_ratio(b))
@@ -934,6 +1237,29 @@ impl MdmApp {
         }
     }
 
+    pub fn select_range_to(&mut self, id: &str) {
+        let visible = self.filtered_sorted_items();
+        let Some(target_idx) = visible.iter().position(|d| d.id == id) else {
+            self.select_single_row(id, false);
+            return;
+        };
+        let anchor_idx = self
+            .selected_id
+            .as_deref()
+            .and_then(|aid| visible.iter().position(|d| d.id == aid))
+            .unwrap_or(target_idx);
+        let (lo, hi) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        for item in &visible[lo..=hi] {
+            self.selected_ids.insert(item.id.clone());
+        }
+        self.selected_id = Some(id.to_string());
+        self.selected_segments = self.manager.segments_snapshot(id);
+    }
+
     pub fn open_new_dialog(&mut self) {
         let s = self.manager.settings.lock().clone();
         self.new_dialog = NewDownloadState {
@@ -970,13 +1296,27 @@ impl MdmApp {
                     let _ = tx.send(UiEvent::RefreshNeeded);
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                    let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
                 }
             }
         });
     }
 
-    pub fn trigger_duplicate_check(&self) {
+    pub fn trigger_duplicate_check(&mut self) {
+        self.dup_check_pending = true;
+        self.last_dup_check_at = Some(Instant::now());
+    }
+
+    fn run_due_duplicate_check(&mut self) {
+        if !self.dup_check_pending {
+            return;
+        }
+        if let Some(t) = self.last_dup_check_at {
+            if t.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+        }
+        self.dup_check_pending = false;
         let url = self.new_dialog.url_text.trim().to_string();
         let name = self.new_dialog.filename.trim().to_string();
         if url.is_empty() && name.is_empty() {
@@ -985,16 +1325,47 @@ impl MdmApp {
         }
         let manager = self.manager.clone();
         let tx = self.event_tx.clone();
+        let lang = self.lang;
         manager.clone().spawn(async move {
             match manager.check_duplicate(&url, &name, None).await {
                 Ok(dups) if !dups.is_empty() => {
-                    let _ = tx.send(UiEvent::DuplicateWarning(format!(
-                        "Benzer bir kayıt zaten var: {} ({})",
-                        dups[0].filename, dups[0].status
-                    )));
+                    let st = format::format_status_short_lang(&dups[0].status, lang);
+                    let msg = if lang.is_en() {
+                        format!("A similar entry already exists: {} ({st})", dups[0].filename)
+                    } else {
+                        format!("Benzer bir kayıt zaten var: {} ({st})", dups[0].filename)
+                    };
+                    let _ = tx.send(UiEvent::DuplicateWarning(msg));
                 }
                 _ => {
                     let _ = tx.send(UiEvent::DuplicateWarning(String::new()));
+                }
+            }
+        });
+    }
+
+    pub fn inspect_media_url_async(&mut self) {
+        let url = self.new_dialog.url_text.trim().to_string();
+        if url.is_empty() {
+            self.push_toast(
+                ToastKind::Error,
+                crate::i18n::t(self.lang, "Önce bir URL girin.", "Enter a URL first."),
+            );
+            return;
+        }
+        let manager = self.manager.clone();
+        let tx = self.event_tx.clone();
+        self.push_toast(
+            ToastKind::Info,
+            crate::i18n::t(self.lang, "Akış kaliteleri taranıyor…", "Inspecting stream qualities…"),
+        );
+        manager.clone().spawn(async move {
+            match manager.inspect_media_url(&url, None).await {
+                Ok(info) => {
+                    let _ = tx.send(UiEvent::MediaInspected(info));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Toast(ToastKind::Error, err.to_string()));
                 }
             }
         });
@@ -1008,6 +1379,43 @@ impl MdmApp {
         let dest_dir = opt_non_empty(&self.new_dialog.dest_dir);
         let connections = Some(self.new_dialog.connections.clamp(1, 16));
         let expected_checksum = opt_non_empty(&self.new_dialog.checksum);
+        let referrer = opt_non_empty(&self.new_dialog.referer);
+        let cookies = opt_non_empty(&self.new_dialog.cookie);
+        let authorization = opt_non_empty(&self.new_dialog.authorization);
+        let speed_limit_bps = self
+            .new_dialog
+            .speed_limit_kbps
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            .saturating_mul(1024);
+        let priority = match self.new_dialog.priority_index {
+            0 => -1,
+            2 => 1,
+            _ => 0,
+        };
+        let category_id = if self.new_dialog.category_index > 0 {
+            self.categories
+                .get(self.new_dialog.category_index - 1)
+                .map(|c| c.id.clone())
+        } else {
+            None
+        };
+        let custom_headers: Vec<(String, String)> = self
+            .new_dialog
+            .custom_headers
+            .lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                let kt = k.trim();
+                let vt = v.trim();
+                if kt.is_empty() {
+                    None
+                } else {
+                    Some((kt.to_string(), vt.to_string()))
+                }
+            })
+            .collect();
         let queue_id = self
             .queues
             .get(self.new_dialog.queue_index)
@@ -1019,7 +1427,10 @@ impl MdmApp {
         match mode {
             0 => {
                 if url_text.is_empty() {
-                    self.push_toast(ToastKind::Error, "Lütfen geçerli bir indirme bağlantısı girin.");
+                    self.push_toast(
+                        ToastKind::Error,
+                        crate::i18n::t(self.lang, "Lütfen geçerli bir indirme bağlantısı girin.", "Please enter a valid download URL."),
+                    );
                     return;
                 }
                 self.new_dialog.open = false;
@@ -1030,7 +1441,14 @@ impl MdmApp {
                         dest_dir,
                         connections,
                         queue_id,
+                        category_id,
+                        priority,
+                        speed_limit_bps,
                         expected_checksum,
+                        referrer,
+                        cookies,
+                        authorization,
+                        custom_headers,
                         ..DownloadRequest::default()
                     };
                     match manager.enqueue_fast(req).await {
@@ -1042,7 +1460,7 @@ impl MdmApp {
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
                         Err(err) => {
-                            let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                            let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
                         }
                     }
                 });
@@ -1063,7 +1481,7 @@ impl MdmApp {
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
                         Err(err) => {
-                            let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                            let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
                         }
                     }
                 });
@@ -1092,7 +1510,7 @@ impl MdmApp {
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
                         Err(err) => {
-                            let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                            let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
                         }
                     }
                 });
@@ -1113,7 +1531,7 @@ impl MdmApp {
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
                         Err(err) => {
-                            let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                            let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
                         }
                     }
                 });
@@ -1135,6 +1553,7 @@ impl MdmApp {
 
         let manager = self.manager.clone();
         let tx = self.event_tx.clone();
+        let id_err = id.clone();
         manager.clone().spawn(async move {
             match manager.refresh_link(&id, &new_url, cookies, referrer, auth).await {
                 Ok(_) => {
@@ -1145,7 +1564,7 @@ impl MdmApp {
                     let _ = tx.send(UiEvent::RefreshNeeded);
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                    let _ = tx.send(UiEvent::ErrorBanner(Some(id_err), err.to_string()));
                 }
             }
         });
@@ -1156,7 +1575,7 @@ impl MdmApp {
         let tx = self.event_tx.clone();
         manager.clone().spawn(async move {
             if let Err(err) = manager.pause_all().await {
-                let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
             } else {
                 let _ = tx.send(UiEvent::RefreshNeeded);
             }
@@ -1168,7 +1587,7 @@ impl MdmApp {
         let tx = self.event_tx.clone();
         manager.clone().spawn(async move {
             if let Err(err) = manager.resume_all().await {
-                let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                let _ = tx.send(UiEvent::ErrorBanner(None, err.to_string()));
             } else {
                 let _ = tx.send(UiEvent::RefreshNeeded);
             }
@@ -1216,16 +1635,38 @@ impl MdmApp {
                     platform::open_path(&item.dest_path);
                 }
             }
+            RowAction::OpenWith => platform::open_with_dialog(&item.dest_path),
             RowAction::Reveal => platform::reveal_path(&item.dest_path),
             RowAction::CopyUrl => {
                 platform::write_clipboard(&item.url);
-                self.push_toast(ToastKind::Info, "Bağlantı panoya kopyalandı.");
+                self.push_toast(
+                    ToastKind::Info,
+                    crate::i18n::t(self.lang, "Bağlantı panoya kopyalandı.", "URL copied to clipboard."),
+                );
+            }
+            RowAction::CopyPath => {
+                platform::write_clipboard(&item.dest_path);
+                self.push_toast(
+                    ToastKind::Info,
+                    crate::i18n::t(self.lang, "Dosya yolu panoya kopyalandı.", "Path copied to clipboard."),
+                );
+            }
+            RowAction::DeleteFromDisk => {
+                self.confirm_delete = Some((vec![item.id.clone()], true));
             }
         }
     }
 
     pub fn batch_action(&mut self, action: RowAction) {
         let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        if action == RowAction::DeleteFromDisk {
+            self.confirm_delete = Some((ids, true));
+            return;
+        }
+        if action == RowAction::Remove {
+            self.confirm_delete = Some((ids, false));
+            return;
+        }
         for id in ids {
             self.perform_row_action(&id, action);
         }
@@ -1242,10 +1683,11 @@ impl MdmApp {
                 "retry" => manager.retry(&id).await,
                 "cancel" => manager.cancel(&id).await,
                 "remove" => manager.remove(&id).await,
+                "delete_disk" => manager.delete_from_disk(&id).await,
                 _ => Ok(()),
             };
             if let Err(err) = res {
-                let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                let _ = tx.send(UiEvent::ErrorBanner(Some(id), err.to_string()));
             }
             let _ = tx.send(UiEvent::RefreshNeeded);
         });
@@ -1295,12 +1737,13 @@ impl MdmApp {
                     ));
                 }
                 Ok(false) => {
-                    let _ = tx.send(UiEvent::ErrorBanner(format!(
-                        "{name}: Checksum uyuşmazlığı!"
-                    )));
+                    let _ = tx.send(UiEvent::ErrorBanner(
+                        Some(id.clone()),
+                        format!("{name}: Checksum uyuşmazlığı!"),
+                    ));
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::ErrorBanner(err.to_string()));
+                    let _ = tx.send(UiEvent::ErrorBanner(Some(id.clone()), err.to_string()));
                 }
             }
         });
@@ -1336,12 +1779,16 @@ impl MdmApp {
         let kind = if is_one_time { "one_time" } else { "weekly" }.to_string();
         let one_time_ts = if is_one_time {
             let now = chrono::Local::now();
-            let mut target = now
-                .date_naive()
+            let date = chrono::NaiveDate::parse_from_str(
+                self.schedule_form.one_time_date.trim(),
+                "%Y-%m-%d",
+            )
+            .unwrap_or_else(|_| now.date_naive());
+            let mut target = date
                 .and_hms_opt(sh as u32, sm as u32, 0)
                 .and_then(|ndt| ndt.and_local_timezone(chrono::Local).single())
                 .unwrap_or(now);
-            if target <= now {
+            if target <= now && self.schedule_form.editing_id.is_none() {
                 target += chrono::Duration::days(1);
             }
             Some(target.timestamp())
@@ -1355,13 +1802,22 @@ impl MdmApp {
             4 => Some("shutdown".to_string()),
             _ => None,
         };
+        let is_edit = self.schedule_form.editing_id.is_some();
         let sched = ScheduleRecord {
-            id: format!("sched-{}", uuid::Uuid::new_v4()),
+            id: self
+                .schedule_form
+                .editing_id
+                .clone()
+                .unwrap_or_else(|| format!("sched-{}", uuid::Uuid::new_v4())),
             queue_id,
             kind,
             start_hm: Some(format!("{sh:02}:{sm:02}")),
             stop_hm,
-            days_mask: 0x7F,
+            days_mask: if is_one_time || self.schedule_form.days_mask == 0 {
+                0x7F
+            } else {
+                i32::from(self.schedule_form.days_mask)
+            },
             one_time_ts,
             power_action,
             enabled: true,
@@ -1369,9 +1825,16 @@ impl MdmApp {
         };
         match self.manager.save_schedule(&sched) {
             Ok(()) => {
-                self.schedule_form.open = false;
+                self.schedule_form = ScheduleFormState::default();
                 self.reload_management_lists();
-                self.push_toast(ToastKind::Success, "Zamanlayıcı kuralı eklendi.");
+                self.push_toast(
+                    ToastKind::Success,
+                    if is_edit {
+                        crate::i18n::t(self.lang, "Zamanlayıcı kuralı güncellendi.", "Schedule rule updated.")
+                    } else {
+                        crate::i18n::t(self.lang, "Zamanlayıcı kuralı eklendi.", "Schedule rule added.")
+                    },
+                );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -1426,20 +1889,42 @@ impl MdmApp {
             .trim()
             .parse::<u64>()
             .unwrap_or(0);
+        let is_edit = self.queue_modal.editing_id.is_some();
+        let existing = self
+            .queue_modal
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.queues.iter().find(|q| q.id == id));
         let queue = QueueRecord {
-            id: format!("q-{}", uuid::Uuid::new_v4()),
+            id: self
+                .queue_modal
+                .editing_id
+                .clone()
+                .unwrap_or_else(|| format!("q-{}", uuid::Uuid::new_v4())),
             name,
             max_concurrent,
             speed_limit_bps: speed_kbps.saturating_mul(1024),
-            enabled: true,
-            stop_on_complete: false,
-            created_at: chrono::Utc::now().timestamp(),
+            enabled: existing.map(|q| q.enabled).unwrap_or(true),
+            stop_on_complete: existing.map(|q| q.stop_on_complete).unwrap_or(false),
+            created_at: existing
+                .map(|q| q.created_at)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp()),
         };
         match self.manager.save_queue(&queue) {
             Ok(()) => {
+                self.queue_modal.editing_id = None;
                 self.queue_modal.name.clear();
+                self.queue_modal.concurrent = "2".into();
+                self.queue_modal.speed_kbps = "0".into();
                 self.reload_management_lists();
-                self.push_toast(ToastKind::Success, "Yeni kuyruk eklendi.");
+                self.push_toast(
+                    ToastKind::Success,
+                    if is_edit {
+                        crate::i18n::t(self.lang, "Kuyruk güncellendi.", "Queue updated.")
+                    } else {
+                        crate::i18n::t(self.lang, "Yeni kuyruk eklendi.", "Queue added.")
+                    },
+                );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -1462,8 +1947,13 @@ impl MdmApp {
             return;
         }
         let folder = self.category_modal.folder.trim().to_string();
+        let is_edit = self.category_modal.editing_id.is_some();
         let cat = CategoryRecord {
-            id: format!("cat-{}", uuid::Uuid::new_v4()),
+            id: self
+                .category_modal
+                .editing_id
+                .clone()
+                .unwrap_or_else(|| format!("cat-{}", uuid::Uuid::new_v4())),
             name: name.clone(),
             folder: if folder.is_empty() { name } else { folder },
             extensions: self.category_modal.extensions.trim().to_string(),
@@ -1472,12 +1962,20 @@ impl MdmApp {
         };
         match self.manager.save_category(&cat) {
             Ok(()) => {
+                self.category_modal.editing_id = None;
                 self.category_modal.name.clear();
                 self.category_modal.folder.clear();
                 self.category_modal.extensions.clear();
                 self.category_modal.url_patterns.clear();
                 self.reload_management_lists();
-                self.push_toast(ToastKind::Success, "Yeni kategori eklendi.");
+                self.push_toast(
+                    ToastKind::Success,
+                    if is_edit {
+                        crate::i18n::t(self.lang, "Kategori güncellendi.", "Category updated.")
+                    } else {
+                        crate::i18n::t(self.lang, "Yeni kategori eklendi.", "Category added.")
+                    },
+                );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -1530,6 +2028,20 @@ impl MdmApp {
                     UiEvent::PickedYtdlpPath(p)
                 };
                 let _ = tx.send(ev);
+                bridge.request_refresh();
+            }
+        });
+    }
+
+    pub fn pick_deno_exe(&self) {
+        let tx = self.event_tx.clone();
+        let bridge = self.bridge.clone();
+        std::thread::spawn(move || {
+            if let Some(file) = rfd::FileDialog::new()
+                .add_filter("Executable", &["exe"])
+                .pick_file()
+            {
+                let _ = tx.send(UiEvent::PickedDenoPath(file.to_string_lossy().into_owned()));
                 bridge.request_refresh();
             }
         });
@@ -1591,7 +2103,7 @@ impl MdmApp {
                             ));
                         }
                         Err(err) => {
-                            let _ = tx2.send(UiEvent::ErrorBanner(err.to_string()));
+                            let _ = tx2.send(UiEvent::ErrorBanner(None, err.to_string()));
                         }
                     }
                     let _ = tx2.send(UiEvent::RefreshNeeded);
@@ -1617,16 +2129,18 @@ impl MdmApp {
                 UiEvent::ShowWindow => {
                     self.bridge.reveal_window();
                 }
-                UiEvent::PauseAll => self.pause_all(),
-                UiEvent::ResumeAll => self.resume_all(),
-                UiEvent::SetSpeedLimit(idx) => self.apply_speed_limit_preset(idx),
                 UiEvent::QuitApp => {
-                    self.quitting = true;
-                    self.bridge.reveal_window();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    let (dl, _, _) = self.manager.active_summary();
+                    if dl > 0 {
+                        self.confirm_quit_open = true;
+                        self.bridge.reveal_window();
+                    } else {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
                 UiEvent::Toast(kind, text) => self.push_toast(kind, text),
-                UiEvent::ErrorBanner(msg) => self.set_error_banner(&msg),
+                UiEvent::ErrorBanner(target_id, msg) => self.set_error_banner_for(target_id, &msg),
                 UiEvent::ClipboardSuggestion(url) => {
                     self.clipboard_suggestion = Some(url);
                 }
@@ -1645,6 +2159,10 @@ impl MdmApp {
                     self.settings_draft.custom_ytdlp_path = path;
                     self.settings_draft.dirty = true;
                 }
+                UiEvent::PickedDenoPath(path) => {
+                    self.settings_draft.custom_deno_path = path;
+                    self.settings_draft.dirty = true;
+                }
                 UiEvent::DuplicateWarning(msg) => {
                     self.new_dialog.duplicate_warning = msg;
                 }
@@ -1656,6 +2174,44 @@ impl MdmApp {
                 }
                 UiEvent::RefreshNeeded => {
                     self.refresh_snapshot_now();
+                    self.reload_management_lists();
+                }
+                UiEvent::HashesComputed {
+                    id,
+                    sha256,
+                    sha1,
+                    md5,
+                } => {
+                    self.computed_hashes = Some((id, sha256, sha1, md5));
+                    self.push_toast(
+                        ToastKind::Success,
+                        crate::i18n::t(self.lang, "Hash değerleri hesaplandı.", "Hashes computed."),
+                    );
+                }
+                UiEvent::ToolsStatusReady(list) => self.tools_status = list,
+                UiEvent::HostLimitsReady(list) => self.host_limits_list = list,
+                UiEvent::BrowsersReady(list) => self.browsers_status = list,
+                UiEvent::UpdateCheckResult(res) => match res {
+                    Ok((tag, _url)) => {
+                        let cur = format!("v{}", env!("CARGO_PKG_VERSION"));
+                        self.update_status = Some(if tag.trim_start_matches('v') == cur.trim_start_matches('v') || tag.is_empty() {
+                            crate::i18n::t(self.lang, "Güncel sürümü kullanıyorsunuz.", "You are up to date.").into()
+                        } else if self.lang.is_en() {
+                            format!("New release available: {tag}")
+                        } else {
+                            format!("Yeni sürüm mevcut: {tag}")
+                        });
+                    }
+                    Err(err) => {
+                        self.update_status = Some(if self.lang.is_en() {
+                            format!("Check failed: {err}")
+                        } else {
+                            format!("Kontrol başarısız: {err}")
+                        });
+                    }
+                },
+                UiEvent::MediaInspected(info) => {
+                    self.media_picker = Some(info);
                 }
             }
         }
@@ -1668,19 +2224,55 @@ impl MdmApp {
             || self.category_modal.open;
         let typing = ctx.egui_wants_keyboard_input();
 
-        let (ctrl_f, ctrl_n, ctrl_a, ctrl_v, esc, del, space, enter) = ctx.input(|i| {
-            let cmd = i.modifiers.ctrl || i.modifiers.command;
-            (
-                cmd && i.key_pressed(Key::F),
-                cmd && i.key_pressed(Key::N),
-                cmd && i.key_pressed(Key::A),
-                cmd && i.key_pressed(Key::V),
-                i.key_pressed(Key::Escape),
-                i.key_pressed(Key::Delete),
-                i.key_pressed(Key::Space),
-                i.key_pressed(Key::Enter),
-            )
-        });
+        let (ctrl_f, ctrl_n, ctrl_a, ctrl_v, ctrl_c, ctrl_comma, esc, del, space, enter, up, down) =
+            ctx.input(|i| {
+                let cmd = i.modifiers.ctrl || i.modifiers.command;
+                (
+                    cmd && i.key_pressed(Key::F),
+                    cmd && i.key_pressed(Key::N),
+                    cmd && i.key_pressed(Key::A),
+                    cmd && i.key_pressed(Key::V),
+                    cmd && i.key_pressed(Key::C),
+                    cmd && i.key_pressed(Key::Comma),
+                    i.key_pressed(Key::Escape),
+                    i.key_pressed(Key::Delete),
+                    i.key_pressed(Key::Space),
+                    i.key_pressed(Key::Enter),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                )
+            });
+
+        if ctrl_comma && !modal_open {
+            self.nav = NavSection::Settings;
+            if !self.settings_draft.dirty {
+                self.sync_settings_draft();
+            }
+            self.refresh_diagnostics_async();
+        }
+        if ctrl_c && !modal_open && !typing {
+            if let Some(item) = self.selected_item() {
+                self.perform_row_action(&item.id, RowAction::CopyUrl);
+            }
+        }
+        if (up || down) && !modal_open && !typing {
+            let visible = self.filtered_sorted_items();
+            if !visible.is_empty() {
+                let cur_idx = self
+                    .selected_id
+                    .as_deref()
+                    .and_then(|id| visible.iter().position(|d| d.id == id));
+                let next_idx = match (cur_idx, up) {
+                    (Some(i), true) => i.saturating_sub(1),
+                    (Some(i), false) => (i + 1).min(visible.len() - 1),
+                    (None, _) => 0,
+                };
+                let next_id = visible[next_idx].id.clone();
+                self.selected_id = Some(next_id.clone());
+                self.selected_ids.clear();
+                self.selected_ids.insert(next_id);
+            }
+        }
 
         if ctrl_f && !modal_open {
             if matches!(self.nav, NavSection::Settings | NavSection::Scheduler) {
@@ -1747,8 +2339,10 @@ impl MdmApp {
             }
         }
         if enter {
-            if let Some(id) = self.selected_id.clone() {
-                self.perform_row_action(&id, RowAction::Open);
+            if let Some(item) = self.selected_item() {
+                if item.status == "completed" {
+                    self.perform_row_action(&item.id, RowAction::Open);
+                }
             }
         }
     }
@@ -1764,25 +2358,74 @@ impl MdmApp {
         }
         self.dropped_urls_checked = true;
 
-        for file in dropped {
-            if let Ok(content) = std::fs::read_to_string(file.path()) {
-                if let Some(url) = content.lines().find_map(|line| {
-                    let stripped = line.strip_prefix("URL=").unwrap_or(line);
-                    platform::extract_http_url(stripped)
-                }) {
-                    self.new_dialog = NewDownloadState {
-                        open: true,
-                        focus_url: true,
-                        mode: 0,
-                        url_text: url,
-                        dest_dir: self.manager.settings.lock().download_dir.clone(),
-                        connections: self.manager.settings.lock().connections,
-                        ..Default::default()
-                    };
-                    self.trigger_duplicate_check();
-                    break;
+        let paths: Vec<std::path::PathBuf> = dropped.into_iter().map(|f| f.path().to_path_buf()).collect();
+        let tx = self.event_tx.clone();
+        self.manager.clone().spawn(async move {
+            let found = tokio::task::spawn_blocking(move || {
+                for p in paths {
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        if let Some(url) = content.lines().find_map(|line| {
+                            let stripped = line.strip_prefix("URL=").unwrap_or(line);
+                            platform::extract_http_url(stripped)
+                        }) {
+                            return Some(url);
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(url) = found {
+                let _ = tx.send(UiEvent::ClipboardSuggestion(url));
+            }
+        });
+    }
+
+    fn restore_window_state_once(&mut self, ctx: &egui::Context) {
+        if self.window_state_restored {
+            return;
+        }
+        self.window_state_restored = true;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&self.last_window_state_json) {
+            let w = v.get("w").and_then(|x| x.as_f64()).map(|x| x as f32);
+            let h = v.get("h").and_then(|x| x.as_f64()).map(|x| x as f32);
+            if let (Some(w), Some(h)) = (w, h) {
+                if (640.0..=7680.0).contains(&w) && (420.0..=4320.0).contains(&h) {
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::Vec2::new(w, h)));
                 }
             }
+            if v.get("maximized").and_then(|x| x.as_bool()).unwrap_or(false) {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+        }
+    }
+
+    fn maybe_save_window_state(&mut self, ctx: &egui::Context, force: bool) {
+        if !force && self.last_window_state_save.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        let (size, maximized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.inner_rect.map(|r| r.size()), vp.maximized.unwrap_or(false))
+        });
+        let sort_idx = SortCol::ALL.iter().position(|c| *c == self.sort_col).unwrap_or(0);
+        let payload = serde_json::json!({
+            "w": size.map(|s| s.x.round()).unwrap_or(1200.0),
+            "h": size.map(|s| s.y.round()).unwrap_or(760.0),
+            "maximized": maximized,
+            "inspectorOpen": self.inspector_open,
+            "sortCol": sort_idx,
+            "sortAsc": self.sort_asc,
+        })
+        .to_string();
+        if payload != self.last_window_state_json {
+            self.last_window_state_json = payload.clone();
+            self.last_window_state_save = Instant::now();
+            let mut next = self.manager.settings.lock().clone();
+            next.window_state_json = payload;
+            let _ = self.manager.update_settings(next);
         }
     }
 
@@ -1824,10 +2467,15 @@ impl eframe::App for MdmApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.quitting {
+            self.maybe_save_window_state(ctx, true);
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.bridge.hide_window();
             return;
+        }
+        if close_requested && self.quitting {
+            self.maybe_save_window_state(ctx, true);
         }
 
         self.drain_events(ctx);
@@ -1844,13 +2492,24 @@ impl eframe::App for MdmApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mdm_lang_en"), self.lang.is_en()));
+
+        if !self.startup_update_checked {
+            self.startup_update_checked = true;
+            if self.manager.settings.lock().check_updates_on_start {
+                self.check_for_updates_async();
+            }
+        }
 
         if !self.bridge.is_visible_live() {
             return;
         }
 
+        self.restore_window_state_once(&ctx);
+        self.run_due_duplicate_check();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
+        self.maybe_save_window_state(&ctx, false);
 
         let (dl, queued, _) = self.manager.active_summary();
         let has_active = dl + queued > 0;
@@ -1860,8 +2519,45 @@ impl eframe::App for MdmApp {
             self.sample_speeds_if_due();
             if let Some(sel) = self.selected_id.clone() {
                 if self.inspector_open {
-                    self.selected_segments = self.manager.segments_snapshot(&sel);
+                    let is_active = self.snapshot.iter().any(|d| d.id == sel && d.status == "downloading");
+                    if is_active || self.last_selected_id_for_segs.as_deref() != Some(sel.as_str()) {
+                        self.selected_segments = self.manager.segments_snapshot(&sel);
+                        self.last_selected_id_for_segs = Some(sel);
+                    }
                 }
+            }
+        }
+
+        // Update Windows ITaskbarList3 taskbar progress overlay when visible.
+        if has_active {
+            let (done_sum, total_sum, has_err) = self.snapshot.iter().fold((0u64, 0u64, false), |acc, d| {
+                if d.status == "downloading" || d.status == "queued" {
+                    if let Some(ts) = d.total_size {
+                        return (acc.0.saturating_add(d.downloaded.min(ts)), acc.1.saturating_add(ts), acc.2);
+                    }
+                }
+                (acc.0, acc.1, acc.2 || d.status == "error")
+            });
+            if has_err && total_sum == 0 {
+                self.taskbar.update(platform::TaskbarState::Error, 1, 1);
+            } else if total_sum > 0 {
+                self.taskbar.update(platform::TaskbarState::Normal, done_sum, total_sum);
+            } else {
+                self.taskbar.update(platform::TaskbarState::Indeterminate, 0, 0);
+            }
+        } else {
+            let (p_done, p_total, has_paused) = self.snapshot.iter().fold((0u64, 0u64, false), |acc, d| {
+                if d.status == "paused" && d.downloaded > 0 {
+                    let ts = d.total_size.unwrap_or(d.downloaded);
+                    (acc.0.saturating_add(d.downloaded.min(ts)), acc.1.saturating_add(ts), true)
+                } else {
+                    acc
+                }
+            });
+            if has_paused && p_total > 0 {
+                self.taskbar.update(platform::TaskbarState::Paused, p_done, p_total);
+            } else {
+                self.taskbar.update(platform::TaskbarState::NoProgress, 0, 0);
             }
         }
 
@@ -1989,7 +2685,6 @@ fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 pub fn run_ui(
     manager: Arc<QueueManager>,
-    runtime: tokio::runtime::Runtime,
     bridge_slot: Arc<Mutex<Option<Arc<UiBridge>>>>,
     show_requested: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
@@ -2012,11 +2707,12 @@ pub fn run_ui(
     });
 
     let bridge_for_tray = bridge.clone();
-    let tray_handle = tray::TrayHandle::spawn(
+    let tray_handle = tray::TrayHandle::spawn_with_manager(
         event_tx.clone(),
         Arc::new(move || {
             bridge_for_tray.reveal_window();
         }),
+        manager.clone(),
     );
     *bridge.tray.lock() = Some(tray_handle);
     *bridge_slot.lock() = Some(bridge.clone());
@@ -2060,8 +2756,8 @@ pub fn run_ui(
         }),
     );
 
-    if let Some(tray) = bridge.tray.lock().take() {
+    let tray_opt = bridge.tray.lock().take();
+    if let Some(tray) = tray_opt {
         tray.stop();
     }
-    drop(runtime);
 }

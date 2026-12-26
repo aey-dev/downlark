@@ -6,11 +6,14 @@ import {
   MAX_PLAYLIST_BYTES,
   MAX_BATCH_CHUNK_BYTES,
 } from "../shared/constants.js";
+import { getStrings } from "../shared/i18n.js";
 import {
   filenameFromDisposition,
   filenameFromUrl,
   headerValue,
   isAccountLockUrl,
+  isDashRequest,
+  isPlaylistRequest,
   isSiteExcluded,
   isValidM3u8Body,
   normalizeHost,
@@ -31,15 +34,31 @@ import { RequestCache, attachRequestListeners } from "./requests.js";
 let settings = { ...DEFAULT_SETTINGS };
 const requestCache = new RequestCache();
 const bypassTracker = new BypassTracker();
-const mediaSniffer = new MediaSniffer();
 const pendingTracker = new PendingTracker();
 
-const nativeClient = createNativeClient({
-  runtime: api.runtime,
-  alarms: api.alarms,
-  action: api.action,
-  extensionVersion: EXTENSION_VERSION,
+function updateTabBadge(tabId, count) {
+  if (!api.action || typeof api.action.setBadgeText !== "function") return;
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (nativeClient && !nativeClient.getStatus().connected && nativeClient.getStatus().error) {
+    return;
+  }
+  try {
+    const text = count > 0 ? String(count > 99 ? "99+" : count) : "";
+    Promise.resolve(api.action.setBadgeText({ tabId, text })).catch(() => {});
+    if (count > 0 && typeof api.action.setBadgeBackgroundColor === "function") {
+      Promise.resolve(api.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" })).catch(() => {});
+    }
+  } catch {
+    // Ignore badge API errors.
+  }
+}
+
+const mediaSniffer = new MediaSniffer({
+  sessionStorage: api.storage && api.storage.session ? api.storage.session : null,
+  onChange: updateTabBadge,
 });
+
+let nativeClient;
 
 function sanitizeSettings(raw) {
   const input = raw && typeof raw === "object" ? raw : {};
@@ -47,13 +66,148 @@ function sanitizeSettings(raw) {
     ? Array.from(new Set(input.excludedSites.map((s) => normalizeHost(s)).filter(Boolean)))
     : [];
   const minSizeKb = Number(input.minSizeKb);
+  const langRaw = String(input.language || "system").toLowerCase();
+  const language = langRaw === "tr" || langRaw === "en" ? langRaw : "system";
   return {
     enabled: input.enabled !== false,
     minSizeKb: Number.isFinite(minSizeKb) && minSizeKb > 0 ? Math.floor(minSizeKb) : 0,
     excludedSites: excluded,
     allowIncognito: input.allowIncognito === true,
     holdToCapture: input.holdToCapture === true,
+    language,
   };
+}
+
+function rebuildContextMenus() {
+  if (!api.contextMenus || typeof api.contextMenus.removeAll !== "function") return;
+  const s = getStrings(settings.language);
+  try {
+    api.contextMenus.removeAll(() => {
+      try {
+        api.contextMenus.create({
+          id: "mdm-dl-link",
+          title: s.ctxDownloadLink,
+          contexts: ["link"],
+        });
+        api.contextMenus.create({
+          id: "mdm-dl-media",
+          title: s.ctxDownloadMedia,
+          contexts: ["image", "video", "audio"],
+        });
+        api.contextMenus.create({
+          id: "mdm-dl-selection",
+          title: s.ctxDownloadSelection,
+          contexts: ["selection"],
+        });
+        api.contextMenus.create({
+          id: "mdm-collect-page",
+          title: s.ctxCollectPage,
+          contexts: ["page"],
+        });
+      } catch {
+        // Ignore duplicate/unsupported context menu errors.
+      }
+    });
+  } catch {
+    // Ignore contextMenus errors.
+  }
+}
+
+async function applySyncedRules(rules) {
+  if (!rules || typeof rules !== "object") return;
+  const prevLang = settings.language;
+  const merged = sanitizeSettings({
+    ...settings,
+    enabled: typeof rules.enabled === "boolean" ? rules.enabled : settings.enabled,
+    minSizeKb: typeof rules.minSizeKb === "number" ? rules.minSizeKb : settings.minSizeKb,
+    holdToCapture: typeof rules.holdToCapture === "boolean" ? rules.holdToCapture : settings.holdToCapture,
+    allowIncognito: typeof rules.allowIncognito === "boolean" ? rules.allowIncognito : settings.allowIncognito,
+    excludedSites: Array.isArray(rules.excludedSites) ? rules.excludedSites : settings.excludedSites,
+    language: typeof rules.language === "string" && rules.language ? rules.language : settings.language,
+  });
+  settings = merged;
+  try {
+    if (api.storage && api.storage.local) {
+      await api.storage.local.set({ [SETTINGS_STORAGE_KEY]: settings });
+    }
+  } catch {
+    // Ignore storage write error.
+  }
+  if (settings.language !== prevLang) {
+    rebuildContextMenus();
+  }
+}
+
+nativeClient = createNativeClient({
+  runtime: api.runtime,
+  alarms: api.alarms,
+  action: api.action,
+  extensionVersion: EXTENSION_VERSION,
+  onRulesSync: (rules) => {
+    applySyncedRules(rules).catch(() => {});
+  },
+  onStatusChange: (st) => {
+    if (st && st.connected && api.tabs && typeof api.tabs.query === "function") {
+      api.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
+        const t = Array.isArray(tabs) && tabs[0] ? tabs[0] : null;
+        if (t && typeof t.id === "number") {
+          updateTabBadge(t.id, mediaSniffer.getTabMediaCount(t.id));
+        }
+      }).catch(() => {});
+    }
+  },
+});
+
+// Register alarm listener synchronously at top level for MV3 service worker wakeup.
+if (api.alarms && api.alarms.onAlarm && typeof api.alarms.onAlarm.addListener === "function") {
+  api.alarms.onAlarm.addListener((alarm) => nativeClient.handleAlarm(alarm));
+}
+
+if (api.contextMenus && api.contextMenus.onClicked && typeof api.contextMenus.onClicked.addListener === "function") {
+  api.contextMenus.onClicked.addListener(async (info, tab) => {
+    await startupGate;
+    const tabId = tab && typeof tab.id === "number" ? tab.id : -1;
+    const tabCtx = tabId >= 0 ? await resolveTabContext(tabId) : { incognito: false, cookieStoreId: null, url: "" };
+    if (tabCtx.incognito && !settings.allowIncognito) return;
+
+    if (info.menuItemId === "mdm-dl-link" && info.linkUrl) {
+      await sendCapture({
+        url: info.linkUrl,
+        referrer: info.pageUrl || tabCtx.url || "",
+        initiatorUrl: info.pageUrl || tabCtx.url || "",
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+      });
+    } else if (info.menuItemId === "mdm-dl-media" && info.srcUrl) {
+      await sendCapture({
+        url: info.srcUrl,
+        referrer: info.pageUrl || tabCtx.url || "",
+        initiatorUrl: info.pageUrl || tabCtx.url || "",
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+      });
+    } else if (info.menuItemId === "mdm-dl-selection" && info.selectionText) {
+      const m = String(info.selectionText).match(/https?:\/\/[^\s"'<>]+/i);
+      if (m) {
+        await sendCapture({
+          url: m[0],
+          referrer: info.pageUrl || tabCtx.url || "",
+          initiatorUrl: info.pageUrl || tabCtx.url || "",
+          tabId,
+          incognito: tabCtx.incognito,
+          cookieStoreId: tabCtx.cookieStoreId,
+        });
+      }
+    } else if (info.menuItemId === "mdm-collect-page" && api.action && typeof api.action.openPopup === "function") {
+      try {
+        await api.action.openPopup();
+      } catch {
+        // Ignore browsers that block programmatic openPopup outside strict gesture.
+      }
+    }
+  });
 }
 
 async function loadSettings() {
@@ -68,7 +222,8 @@ async function loadSettings() {
   }
 }
 
-async function saveSettings(next) {
+async function saveSettings(next, { pushNative = true } = {}) {
+  const prevLang = settings.language;
   settings = sanitizeSettings({ ...settings, ...next });
   try {
     if (api.storage && api.storage.local) {
@@ -77,11 +232,29 @@ async function saveSettings(next) {
   } catch {
     // Ignore storage write error.
   }
+  if (settings.language !== prevLang) {
+    rebuildContextMenus();
+  }
+  if (pushNative) {
+    nativeClient.send({
+      type: "updateRules",
+      enabled: settings.enabled,
+      minSizeKb: settings.minSizeKb,
+      holdToCapture: settings.holdToCapture,
+      allowIncognito: settings.allowIncognito,
+      excludedSites: settings.excludedSites,
+      language: settings.language,
+    }, { timeoutMs: 4000, noLaunch: true }).catch(() => {});
+  }
   return settings;
 }
 
-const startupGate = loadSettings().finally(() => {
-  nativeClient.startWatchdog();
+const startupGate = Promise.all([
+  loadSettings(),
+  mediaSniffer.hydrateFromSession(),
+]).finally(() => {
+  rebuildContextMenus();
+  nativeClient.startWatchdog({ registerListener: false });
 });
 
 setInterval(() => {
@@ -130,6 +303,15 @@ async function resolveTabContext(tabId) {
   }
 }
 
+function isCrossOrigin(urlA, urlB) {
+  if (!urlA || !urlB || urlA === urlB) return false;
+  try {
+    return new URL(urlA).origin !== new URL(urlB).origin;
+  } catch {
+    return true;
+  }
+}
+
 async function sendCapture({
   url,
   originalUrl = "",
@@ -153,15 +335,21 @@ async function sendCapture({
   const effectiveUrl = finalUrl || url;
   if (!effectiveUrl || !/^https?:/i.test(effectiveUrl)) return false;
 
+  const crossOrigin = Boolean(finalUrl && finalUrl !== url && isCrossOrigin(url, finalUrl));
+
   const { cookies, finalUrlCookies } = await gatherCookiesForDownload({
     cookiesApi: api.cookies,
     url: url || effectiveUrl,
     finalUrl: finalUrl && finalUrl !== url ? finalUrl : "",
     initiatorUrl: initiatorUrl || referrer || "",
-    sentHeader: isAccountLockUrl(url || effectiveUrl) ? "" : sentCookieHeader,
+    sentHeader: (isAccountLockUrl(url || effectiveUrl) || isAccountLockUrl(effectiveUrl)) ? "" : sentCookieHeader,
     incognito,
     cookieStoreId,
   });
+
+  // Never send Origin A's cookies on a cross-origin effectiveUrl.
+  const effectiveCookies = crossOrigin ? (finalUrlCookies || undefined) : (cookies || undefined);
+  const safeAuth = (isAccountLockUrl(effectiveUrl) || crossOrigin) ? undefined : (authorization || undefined);
 
   const payload = {
     type: "capture",
@@ -171,11 +359,11 @@ async function sendCapture({
     filename: filename || filenameFromUrl(effectiveUrl),
     fileSize: typeof fileSize === "number" && fileSize > 0 ? Math.floor(fileSize) : undefined,
     contentType: contentType || undefined,
-    cookies: cookies || undefined,
-    finalUrlCookies: finalUrlCookies || undefined,
+    cookies: effectiveCookies,
+    finalUrlCookies: crossOrigin ? undefined : (finalUrlCookies || undefined),
     referrer: referrer || undefined,
     origin: origin || undefined,
-    authorization: isAccountLockUrl(effectiveUrl) ? undefined : (authorization || undefined),
+    authorization: safeAuth,
     userAgent: typeof navigator !== "undefined" ? navigator.userAgent : undefined,
     tabId: typeof tabId === "number" && tabId >= 0 ? tabId : undefined,
     incognito: Boolean(incognito),
@@ -207,8 +395,11 @@ function shouldOfferDownload(url, { incognito = false, fileSize = null } = {}) {
 if (IS_FIREFOX && api.webRequest) {
   api.webRequest.onHeadersReceived.addListener(
     (details) => {
-      if (details && details.type !== "main_frame") {
-        mediaSniffer.observeResponse(details, { holdForBody: false });
+      if (details) {
+        const ct = headerValue(details.responseHeaders, "content-type");
+        if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
+          mediaSniffer.observeResponse(details, { holdForBody: false });
+        }
       }
       mediaSniffer.attachFirefoxFilter(api.webRequest, details);
     },
@@ -321,7 +512,11 @@ if (IS_CHROMIUM) {
   if (api.webRequest && api.webRequest.onResponseStarted) {
     api.webRequest.onResponseStarted.addListener(
       (details) => {
-        mediaSniffer.observeResponse(details, { holdForBody: true });
+        if (!details) return;
+        const ct = headerValue(details.responseHeaders, "content-type");
+        if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
+          mediaSniffer.observeResponse(details, { holdForBody: true });
+        }
       },
       { urls: ["http://*/*", "https://*/*"] },
       ["responseHeaders"]
@@ -496,6 +691,38 @@ async function handleMessage(msg, sender) {
     return { ok: true, ...listed };
   }
 
+  if (msg.type === "mdm:clearMedia") {
+    const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+    if (tabId >= 0) mediaSniffer.clearMedia(tabId);
+    return { ok: true };
+  }
+
+  if (msg.type === "mdm:listDownloads") {
+    const reply = await nativeClient.send({ type: "listDownloads", limit: 20 }, { timeoutMs: 4000, noLaunch: true });
+    return {
+      ok: Boolean(reply && reply.ok),
+      downloads: reply && Array.isArray(reply.downloads) ? reply.downloads : [],
+      error: reply && reply.error ? reply.error : null,
+    };
+  }
+
+  if (msg.type === "mdm:downloadAction") {
+    const id = typeof msg.id === "string" ? msg.id : "";
+    const action = typeof msg.action === "string" ? msg.action : "";
+    if (!id || !action) return { ok: false, error: "invalid_action" };
+    const reply = await nativeClient.send({ type: "downloadAction", id, action }, { timeoutMs: 4000, noLaunch: true });
+    return { ok: Boolean(reply && reply.ok), error: reply && reply.error ? reply.error : null };
+  }
+
+  if (msg.type === "mdm:getDiagnostics") {
+    return {
+      ok: true,
+      extensionVersion: EXTENSION_VERSION,
+      native: nativeClient.getStatus(),
+      rules: settings,
+    };
+  }
+
   if (msg.type === "mdm:captureMedia") {
     const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
     const url = typeof msg.url === "string" ? msg.url : "";
@@ -531,16 +758,30 @@ async function handleMessage(msg, sender) {
       return { ok: false, error: "incognito_blocked" };
     }
     const rawItems = Array.isArray(msg.items) ? msg.items : [];
-    const prepared = rawItems
-      .filter((item) => item && typeof item.url === "string" && /^https?:/i.test(item.url))
-      .map((item) => ({
+    const prepared = [];
+    for (const item of rawItems) {
+      if (!item || typeof item.url !== "string" || !/^https?:/i.test(item.url)) continue;
+      let cookies = "";
+      if (!isAccountLockUrl(item.url)) {
+        const gathered = await gatherCookiesForDownload({
+          cookiesApi: api.cookies,
+          url: item.url,
+          initiatorUrl: item.referrer || tabCtx.url || "",
+          incognito: tabCtx.incognito,
+          cookieStoreId: tabCtx.cookieStoreId,
+        });
+        cookies = gathered.cookies || "";
+      }
+      prepared.push({
         url: item.url,
         filename: item.filename || filenameFromUrl(item.url),
         referrer: item.referrer || tabCtx.url || "",
+        cookies: cookies || undefined,
         tabId: tabId >= 0 ? tabId : undefined,
         incognito: tabCtx.incognito,
         silentAdd: true,
-      }));
+      });
+    }
 
     const chunks = chunkBatchItems(prepared, MAX_BATCH_CHUNK_BYTES);
     let sent = 0;
@@ -551,8 +792,9 @@ async function handleMessage(msg, sender) {
         type: "captureBatch",
         items: chunk,
       });
-      if (reply && reply.ok) {
-        accepted += chunk.length;
+      if (reply && reply.ok && reply.accepted) {
+        const count = typeof reply.acceptedCount === "number" ? reply.acceptedCount : chunk.length;
+        accepted += count;
       }
     }
     return { ok: accepted > 0, sent, accepted, chunks: chunks.length };

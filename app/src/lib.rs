@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod i18n;
 mod ipc;
 mod platform;
 pub(crate) mod ui;
@@ -16,60 +17,150 @@ use engine::DownloadRequest;
 use mdm_proto::{read_frame_sync, write_frame_sync, MAX_IPC_FRAME};
 use single_instance::SingleInstance;
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Debug, Default)]
 struct CliArgs {
     background: bool,
     headless: bool,
+    show_help: bool,
+    show_version: bool,
     add_url: Option<String>,
+    output: Option<String>,
+    dir: Option<String>,
+    queue: Option<String>,
+    proxy: Option<String>,
+    headers: Vec<(String, String)>,
     import_path: Option<PathBuf>,
     export_path: Option<PathBuf>,
 }
 
 impl CliArgs {
-    fn from_env() -> Self {
+    fn from_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
         let mut parsed = Self::default();
-        let mut iter = std::env::args().skip(1);
+        let mut iter = args.into_iter().map(Into::into);
         while let Some(arg) = iter.next() {
-            if arg == "--background" {
-                parsed.background = true;
-            } else if arg == "--headless" {
-                parsed.headless = true;
-            } else if arg == "--add" {
-                parsed.add_url = iter.next();
-            } else if let Some(val) = arg.strip_prefix("--add=") {
-                if !val.is_empty() {
-                    parsed.add_url = Some(val.to_string());
+            match arg.as_str() {
+                "-h" | "--help" => parsed.show_help = true,
+                "-V" | "--version" => parsed.show_version = true,
+                "--background" => parsed.background = true,
+                "--headless" => parsed.headless = true,
+                "--add" => parsed.add_url = iter.next(),
+                "-o" | "--output" => parsed.output = iter.next(),
+                "-d" | "--dir" => parsed.dir = iter.next(),
+                "--queue" => parsed.queue = iter.next(),
+                "--proxy" => parsed.proxy = iter.next(),
+                "-H" | "--header" => {
+                    if let Some(raw) = iter.next() {
+                        if let Some((k, v)) = raw.split_once(':') {
+                            parsed.headers.push((k.trim().into(), v.trim().into()));
+                        }
+                    }
                 }
-            } else if arg == "--import" {
-                parsed.import_path = iter.next().map(PathBuf::from);
-            } else if let Some(val) = arg.strip_prefix("--import=") {
-                if !val.is_empty() {
-                    parsed.import_path = Some(PathBuf::from(val));
-                }
-            } else if arg == "--export" {
-                parsed.export_path = iter.next().map(PathBuf::from);
-            } else if let Some(val) = arg.strip_prefix("--export=") {
-                if !val.is_empty() {
-                    parsed.export_path = Some(PathBuf::from(val));
+                "--import" => parsed.import_path = iter.next().map(PathBuf::from),
+                "--export" => parsed.export_path = iter.next().map(PathBuf::from),
+                _ => {
+                    if let Some(val) = arg.strip_prefix("--add=") {
+                        if !val.is_empty() {
+                            parsed.add_url = Some(val.to_string());
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--output=") {
+                        if !val.is_empty() {
+                            parsed.output = Some(val.to_string());
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--dir=") {
+                        if !val.is_empty() {
+                            parsed.dir = Some(val.to_string());
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--queue=") {
+                        if !val.is_empty() {
+                            parsed.queue = Some(val.to_string());
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--proxy=") {
+                        if !val.is_empty() {
+                            parsed.proxy = Some(val.to_string());
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--header=") {
+                        if let Some((k, v)) = val.split_once(':') {
+                            parsed.headers.push((k.trim().into(), v.trim().into()));
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--import=") {
+                        if !val.is_empty() {
+                            parsed.import_path = Some(PathBuf::from(val));
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--export=") {
+                        if !val.is_empty() {
+                            parsed.export_path = Some(PathBuf::from(val));
+                        }
+                    }
                 }
             }
         }
         parsed
     }
+
+    fn from_env() -> Self {
+        Self::from_args(std::env::args().skip(1))
+    }
+
+    fn is_cli_only(&self) -> bool {
+        self.show_help
+            || self.show_version
+            || self.headless
+            || self.import_path.is_some()
+            || self.export_path.is_some()
+    }
 }
 
-fn data_dir() -> PathBuf {
+fn attach_parent_console_if_needed() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
     let default = dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("my-download-manager");
     mdm_proto::portable::resolve_data_dir(default)
 }
 
+/// Unified native messaging manifest directory:
+/// - Installed: `%LOCALAPPDATA%\my-download-manager` (matches `install-app.ps1` / `uninstall-app.ps1`)
+/// - Portable: `<portable_dir>\data`
+pub fn manifest_dir() -> PathBuf {
+    if mdm_proto::portable::is_portable() {
+        return data_dir();
+    }
+    dirs::data_local_dir()
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("my-download-manager")
+}
+
+pub fn legacy_manifest_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("my-download-manager")
+}
+
 pub fn launched_in_background() -> bool {
     std::env::args().any(|arg| arg == "--background")
 }
 
-fn find_sibling_native_host() -> Option<PathBuf> {
+pub fn find_sibling_native_host() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("mdm-native-host.exe");
     candidate.is_file().then_some(candidate)
@@ -89,10 +180,17 @@ fn request_show_existing() {
     let _ = send_pipe_request(br#"{"type":"show"}"#);
 }
 
-fn send_add_existing(url: &str) {
+fn send_add_existing(cli: &CliArgs) {
+    let Some(url) = cli.add_url.as_deref() else {
+        return;
+    };
     let payload = serde_json::json!({
-        "type": "capture",
+        "type": "cliAdd",
         "url": url,
+        "filename": cli.output,
+        "destDir": cli.dir,
+        "queueId": cli.queue,
+        "customHeaders": cli.headers,
     });
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         let _ = send_pipe_request(&bytes);
@@ -115,21 +213,61 @@ fn wire_platform_hooks(
     manager.set_clipboard_flag(Arc::clone(clipboard_enabled));
 }
 
+fn print_help() {
+    println!(
+        "My Download Manager {APP_VERSION}\n\
+         Usage: my-download-manager [OPTIONS]\n\n\
+         Options:\n\
+           -h, --help              Show this help message\n\
+           -V, --version           Show version\n\
+               --background        Start hidden in system tray\n\
+               --add <URL>         Add a download URL\n\
+               --headless          Download --add URL without UI and exit\n\
+           -o, --output <NAME>     Override output filename\n\
+           -d, --dir <DIR>         Override destination folder\n\
+               --queue <ID>        Target queue ID\n\
+           -H, --header <K:V>      Add custom HTTP header (repeatable)\n\
+               --proxy <URL>       Temporary proxy URL for --headless\n\
+               --import <FILE>     Import JSON snapshot (GHSA-p4jr sanitized)\n\
+               --export <FILE>     Export sanitized JSON snapshot"
+    );
+}
+
 pub fn run() {
     platform::leave_windows_folder();
     platform::keep_explorerframe_loaded();
+    platform::set_explicit_aumid();
 
     let cli = CliArgs::from_env();
-
-    if cli.import_path.is_some() || cli.export_path.is_some() {
-        run_import_export(&cli);
+    if cli.is_cli_only() {
+        attach_parent_console_if_needed();
+    }
+    if cli.show_help {
+        print_help();
+        return;
+    }
+    if cli.show_version {
+        println!("my-download-manager {APP_VERSION}");
         return;
     }
 
     let instance = SingleInstance::new("my-download-manager-lock").expect("single instance lock");
+
+    if cli.import_path.is_some() || cli.export_path.is_some() {
+        if !instance.is_single() {
+            eprintln!("Cannot run --import/--export while My Download Manager is already running.");
+            std::process::exit(1);
+        }
+        let exit_code = run_import_export(&cli);
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return;
+    }
+
     if !instance.is_single() {
-        if let Some(url) = cli.add_url.as_deref() {
-            send_add_existing(url);
+        if cli.add_url.is_some() {
+            send_add_existing(&cli);
         } else if !cli.background && !cli.headless {
             request_show_existing();
         }
@@ -145,25 +283,41 @@ pub fn run() {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).expect("data dir");
 
-    if !mdm_proto::portable::is_portable() {
-        if let Some(host_exe) = find_sibling_native_host() {
-            let _ = mdm_proto::registration::ensure_registered(&host_exe, &dir);
-        }
-    }
-
     let store = Store::open(&dir.join("mdm.sqlite")).expect("sqlite");
     store.mark_interrupted_as_paused().expect("pause interrupted");
     let mut settings = store.load_settings().expect("settings");
 
-    // Respect Task Manager StartupApproved\Run state instead of clobbering it on boot.
-    #[cfg(windows)]
-    {
-        settings.start_with_windows = platform::is_autostart_enabled();
+    // In installed mode, unify native host manifests under %LOCALAPPDATA%\my-download-manager.
+    // Portable mode stays zero-trace unless the user clicks Register in Settings -> Browser.
+    if !mdm_proto::portable::is_portable() {
+        if let Some(host_exe) = find_sibling_native_host() {
+            let mdir = manifest_dir();
+            let _ = std::fs::create_dir_all(&mdir);
+            if let Err(err) = mdm_proto::registration::ensure_registered(&host_exe, &mdir) {
+                platform::log_warn("native-host", format!("auto-register failed: {err}"));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let os_enabled = platform::is_autostart_enabled();
+            if settings.start_with_windows != os_enabled {
+                settings.start_with_windows = os_enabled;
+                let _ = store.save_settings(&settings);
+            } else if os_enabled {
+                // Refresh exe path in Run key if binary was moved.
+                platform::apply_autostart(true);
+            }
+        }
     }
-    #[cfg(not(windows))]
-    {
-        platform::apply_autostart(settings.start_with_windows);
+
+    let initial_lang = i18n::resolve_lang(&settings.language);
+    if let Some(proxy_override) = cli.proxy.clone() {
+        if cli.headless {
+            settings.proxy_url = proxy_override;
+        }
     }
+
+    platform::log_info("boot", format!("MDM v{APP_VERSION} starting (portable={})", mdm_proto::portable::is_portable()));
 
     let bridge_slot: Arc<parking_lot::Mutex<Option<Arc<ui::UiBridge>>>> =
         Arc::new(parking_lot::Mutex::new(None));
@@ -179,8 +333,18 @@ pub fn run() {
     });
 
     let complete_slot = bridge_slot.clone();
+    let lang_for_toast = Arc::new(parking_lot::Mutex::new(initial_lang));
+    let lang_hook = lang_for_toast.clone();
     let on_complete = Arc::new(move |view: engine::DownloadView| {
-        platform::notify_complete(&view.filename);
+        let active_lang = *lang_hook.lock();
+        if view.status == "error" {
+            let err_msg = view.error.as_deref().unwrap_or("");
+            platform::notify_failed(&view.filename, err_msg, active_lang);
+            platform::log_warn("download", format!("Failed: {} ({err_msg})", view.filename));
+        } else {
+            platform::notify_complete_with_action(&view.filename, &view.dest_path, active_lang);
+            platform::log_info("download", format!("Completed: {}", view.filename));
+        }
         if let Some(bridge) = complete_slot.lock().as_ref() {
             bridge.request_refresh();
         }
@@ -197,28 +361,60 @@ pub fn run() {
 
     wire_platform_hooks(&manager, &keep_awake, &clipboard_enabled);
     manager.start_scheduler();
+    manager.start_busy_monitor();
 
     if cli.headless {
+        let mut exit_code = 0;
         if let Some(url) = cli.add_url {
             let req = DownloadRequest {
                 url,
+                filename: cli.output,
+                dest_dir: cli.dir,
+                queue_id: cli.queue,
+                custom_headers: cli.headers,
                 ..DownloadRequest::default()
             };
-            if let Err(err) = runtime.block_on(manager.enqueue_fast(req)) {
-                eprintln!("headless add failed: {err}");
-            } else {
-                // Allow background probe/start task to register active count.
-                std::thread::sleep(Duration::from_millis(150));
-                loop {
-                    let (downloading, queued, _) = manager.active_summary();
-                    if downloading == 0 && queued == 0 {
-                        break;
+            match runtime.block_on(manager.enqueue_fast(req)) {
+                Err(err) => {
+                    eprintln!("headless add failed: {err}");
+                    exit_code = 1;
+                }
+                Ok(added) => {
+                    let target_id = added.id;
+                    loop {
+                        let status = manager
+                            .store
+                            .lock()
+                            .get_download(&target_id)
+                            .ok()
+                            .flatten()
+                            .map(|r| (r.status, r.error));
+                        match status {
+                            Some((s, _)) if s == "completed" => break,
+                            Some((s, err)) if s == "error" || s == "failed" || s == "cancelled" => {
+                                eprintln!(
+                                    "headless download ended with status '{s}': {}",
+                                    err.unwrap_or_default()
+                                );
+                                exit_code = 1;
+                                break;
+                            }
+                            None => {
+                                exit_code = 1;
+                                break;
+                            }
+                            _ => std::thread::sleep(Duration::from_millis(120)),
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(200));
                 }
             }
         }
         runtime.block_on(manager.shutdown_graceful(Duration::from_secs(4)));
+        keep_awake.force_clear();
+        drop(runtime);
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
         return;
     }
 
@@ -234,11 +430,15 @@ pub fn run() {
 
     if let Some(url) = cli.add_url {
         let mgr = manager.clone();
+        let req = DownloadRequest {
+            url,
+            filename: cli.output,
+            dest_dir: cli.dir,
+            queue_id: cli.queue,
+            custom_headers: cli.headers,
+            ..DownloadRequest::default()
+        };
         handle.spawn(async move {
-            let req = DownloadRequest {
-                url,
-                ..DownloadRequest::default()
-            };
             let _ = mgr.enqueue_fast(req).await;
         });
     }
@@ -257,7 +457,6 @@ pub fn run() {
     let manager_for_shutdown = manager.clone();
     ui::run_ui(
         manager,
-        runtime,
         bridge_slot,
         show_requested,
         clipboard_enabled,
@@ -265,43 +464,59 @@ pub fn run() {
     );
 
     clipboard_watcher.stop();
-    if let Ok(shutdown_rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        shutdown_rt.block_on(manager_for_shutdown.shutdown_graceful(Duration::from_secs(4)));
-    }
-    keep_awake.set_active(false);
+    // Critical fix: shutdown gracefully on the LIVE Tokio runtime BEFORE dropping it!
+    runtime.block_on(manager_for_shutdown.shutdown_graceful(Duration::from_secs(4)));
+    keep_awake.force_clear();
+    drop(runtime);
 }
 
-fn run_import_export(cli: &CliArgs) {
+fn run_import_export(cli: &CliArgs) -> i32 {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
     let handle = runtime.handle().clone();
     let dir = data_dir();
-    std::fs::create_dir_all(&dir).expect("data dir");
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("failed to create data dir: {err}");
+        return 1;
+    }
 
-    let store = Store::open(&dir.join("mdm.sqlite")).expect("sqlite");
-    let settings = store.load_settings().expect("settings");
-    let manager = QueueManager::with_complete_hook(
+    let store = match Store::open(&dir.join("mdm.sqlite")) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("sqlite open failed: {err}");
+            return 1;
+        }
+    };
+    let settings = store.load_settings().unwrap_or_default();
+    let manager = match QueueManager::with_complete_hook(
         store,
         settings,
         handle,
         Arc::new(|| {}),
         Arc::new(|_| {}),
-    )
-    .expect("queue manager");
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("queue manager init failed: {err}");
+            return 1;
+        }
+    };
 
+    let mut code = 0;
     if let Some(path) = cli.import_path.as_deref() {
         match std::fs::read_to_string(path) {
             Ok(json) => {
                 if let Err(err) = runtime.block_on(manager.import_list_json(&json)) {
                     eprintln!("import failed: {err}");
+                    code = 1;
                 }
             }
-            Err(err) => eprintln!("failed to read {}: {err}", path.display()),
+            Err(err) => {
+                eprintln!("failed to read {}: {err}", path.display());
+                code = 1;
+            }
         }
     }
 
@@ -310,11 +525,16 @@ fn run_import_export(cli: &CliArgs) {
             Ok(json) => {
                 if let Err(err) = std::fs::write(path, json) {
                     eprintln!("failed to write {}: {err}", path.display());
+                    code = 1;
                 }
             }
-            Err(err) => eprintln!("export failed: {err}"),
+            Err(err) => {
+                eprintln!("export failed: {err}");
+                code = 1;
+            }
         }
     }
 
     runtime.block_on(manager.shutdown_graceful(Duration::from_secs(2)));
+    code
 }

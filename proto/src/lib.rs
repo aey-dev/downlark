@@ -11,12 +11,34 @@ pub const HOST_NAME: &str = "com.mydownloadmanager.host";
 pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_NATIVE_OUT_FRAME: usize = 1024 * 1024 - 1;
 
-pub const FIREFOX_EXTENSION_IDS: &[&str] = &["my-download-manager@local"];
+pub const FIREFOX_EXTENSION_IDS: &[&str] = &[
+    "my-download-manager@aey-dev.github.io",
+    "my-download-manager@local",
+];
 // matched with @extension (#7)
 pub const CHROMIUM_EXTENSION_ID: &str = "clfbglfpfmgfdfkpkdbakicjbbhjpeen";
 
+pub fn is_valid_chromium_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.len() == 32 && trimmed.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
 pub fn chromium_origin() -> String {
     format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")
+}
+
+pub fn chromium_origins(extra_ids: &[String]) -> Vec<String> {
+    let mut out = vec![chromium_origin()];
+    for id in extra_ids {
+        let trimmed = id.trim().to_ascii_lowercase();
+        if is_valid_chromium_id(&trimmed) {
+            let origin = format!("chrome-extension://{trimmed}/");
+            if !out.contains(&origin) {
+                out.push(origin);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +58,24 @@ pub struct CaptureRulesDto {
     pub hold_to_capture: bool,
     pub excluded_sites: Vec<String>,
     pub allow_incognito: bool,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadSummaryDto {
+    pub id: String,
+    pub filename: String,
+    pub status: String,
+    pub downloaded: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_size: Option<u64>,
+    pub speed_bps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +89,7 @@ pub enum RejectReason {
     HoldRequired,
     Duplicate,
     InvalidMessage,
+    PayloadTooLarge,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +118,14 @@ pub struct CapturePayload {
     #[serde(default)]
     pub subtitles: Vec<SubtitleTrackDto>,
     pub authorization: Option<String>,
+    #[serde(default)]
+    pub queue_id: Option<String>,
+    #[serde(default)]
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub dest_dir: Option<String>,
+    #[serde(default)]
+    pub custom_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +137,7 @@ pub enum IpcRequest {
     },
     Show,
     Capture(Box<CapturePayload>),
+    CliAdd(Box<CapturePayload>),
     CaptureBatch {
         request_id: Option<String>,
         items: Vec<CapturePayload>,
@@ -97,6 +147,14 @@ pub enum IpcRequest {
         url: String,
         body: String,
     },
+    ListDownloads {
+        limit: Option<usize>,
+    },
+    DownloadAction {
+        id: String,
+        action: String,
+    },
+    UpdateRules(CaptureRulesDto),
 }
 
 impl Serialize for IpcRequest {
@@ -131,6 +189,35 @@ impl Serialize for IpcRequest {
                 let mut val = serde_json::to_value(payload).map_err(serde::ser::Error::custom)?;
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("type".to_string(), Value::String("capture".to_string()));
+                }
+                val
+            }
+            IpcRequest::CliAdd(payload) => {
+                let mut val = serde_json::to_value(payload).map_err(serde::ser::Error::custom)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("type".to_string(), Value::String("cliAdd".to_string()));
+                }
+                val
+            }
+            IpcRequest::ListDownloads { limit } => {
+                let mut m = Map::new();
+                m.insert("type".to_string(), Value::String("listDownloads".to_string()));
+                if let Some(lim) = limit {
+                    m.insert("limit".to_string(), Value::from(*lim as u64));
+                }
+                Value::Object(m)
+            }
+            IpcRequest::DownloadAction { id, action } => {
+                let mut m = Map::new();
+                m.insert("type".to_string(), Value::String("downloadAction".to_string()));
+                m.insert("id".to_string(), Value::String(id.clone()));
+                m.insert("action".to_string(), Value::String(action.clone()));
+                Value::Object(m)
+            }
+            IpcRequest::UpdateRules(rules) => {
+                let mut val = serde_json::to_value(rules).map_err(serde::ser::Error::custom)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("type".to_string(), Value::String("updateRules".to_string()));
                 }
                 val
             }
@@ -211,6 +298,34 @@ fn parse_request_value(value: Value) -> Result<IpcRequest, serde_json::Error> {
             let payload: CapturePayload = serde_json::from_value(value)?;
             Ok(IpcRequest::Capture(Box::new(payload)))
         }
+        Some("cliAdd") => {
+            let payload: CapturePayload = serde_json::from_value(value)?;
+            Ok(IpcRequest::CliAdd(Box::new(payload)))
+        }
+        Some("listDownloads") => {
+            #[derive(Deserialize)]
+            struct ListFields {
+                limit: Option<usize>,
+            }
+            let fields: ListFields = serde_json::from_value(value)?;
+            Ok(IpcRequest::ListDownloads { limit: fields.limit })
+        }
+        Some("downloadAction") => {
+            #[derive(Deserialize)]
+            struct ActionFields {
+                id: String,
+                action: String,
+            }
+            let fields: ActionFields = serde_json::from_value(value)?;
+            Ok(IpcRequest::DownloadAction {
+                id: fields.id,
+                action: fields.action,
+            })
+        }
+        Some("updateRules") => {
+            let rules: CaptureRulesDto = serde_json::from_value(value)?;
+            Ok(IpcRequest::UpdateRules(rules))
+        }
         Some("captureBatch") => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -250,7 +365,7 @@ fn parse_request_value(value: Value) -> Result<IpcRequest, serde_json::Error> {
 
 /// Wire reply returned over the named pipe and native messaging channel.
 /// Never include `data_dir` or user filesystem paths in this struct (GHSA-v59w).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcReply {
     pub ok: bool,
@@ -265,6 +380,16 @@ pub struct IpcReply {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<CaptureRulesDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<Vec<DownloadSummaryDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_speed_bps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_count: Option<usize>,
 }
 
 impl IpcReply {
@@ -272,11 +397,9 @@ impl IpcReply {
         Self {
             ok: true,
             accepted: true,
-            download_id: None,
-            reason: None,
-            error: None,
             version,
             rules,
+            ..Self::default()
         }
     }
 
@@ -285,10 +408,32 @@ impl IpcReply {
             ok: true,
             accepted: true,
             download_id,
-            reason: None,
-            error: None,
-            version: None,
-            rules: None,
+            ..Self::default()
+        }
+    }
+
+    pub fn ok_batch(accepted_count: usize, rejected_count: usize) -> Self {
+        Self {
+            ok: true,
+            accepted: accepted_count > 0,
+            accepted_count: Some(accepted_count),
+            rejected_count: Some(rejected_count),
+            ..Self::default()
+        }
+    }
+
+    pub fn ok_downloads(
+        downloads: Vec<DownloadSummaryDto>,
+        active_count: usize,
+        total_speed_bps: u64,
+    ) -> Self {
+        Self {
+            ok: true,
+            accepted: true,
+            downloads: Some(downloads),
+            active_count: Some(active_count),
+            total_speed_bps: Some(total_speed_bps),
+            ..Self::default()
         }
     }
 
@@ -296,11 +441,9 @@ impl IpcReply {
         Self {
             ok: true,
             accepted: false,
-            download_id: None,
             reason: Some(reason),
             error: Some(error.into()),
-            version: None,
-            rules: None,
+            ..Self::default()
         }
     }
 
@@ -308,11 +451,8 @@ impl IpcReply {
         Self {
             ok: false,
             accepted: false,
-            download_id: None,
-            reason: None,
             error: Some(error.into()),
-            version: None,
-            rules: None,
+            ..Self::default()
         }
     }
 
@@ -320,11 +460,9 @@ impl IpcReply {
         Self {
             ok: false,
             accepted: false,
-            download_id: None,
             reason: Some(reason),
             error: Some(error.into()),
-            version: None,
-            rules: None,
+            ..Self::default()
         }
     }
 }
@@ -362,8 +500,12 @@ pub fn write_frame_sync<W: Write>(
 }
 
 pub fn is_allowed_caller_arg(arg: &str) -> bool {
-    let expected_chromium = chromium_origin();
-    if arg == expected_chromium {
+    is_allowed_caller_arg_with_ids(arg, &[])
+}
+
+pub fn is_allowed_caller_arg_with_ids(arg: &str, extra_chromium_ids: &[String]) -> bool {
+    let allowed = chromium_origins(extra_chromium_ids);
+    if allowed.iter().any(|o| o == arg) {
         return true;
     }
     FIREFOX_EXTENSION_IDS.contains(&arg)
@@ -372,30 +514,35 @@ pub fn is_allowed_caller_arg(arg: &str) -> bool {
 /// Validates browser-supplied native messaging CLI arguments (excluding `argv[0]`).
 /// Empty args are allowed so direct manual CLI probes work.
 pub fn caller_allowed(args: &[String]) -> bool {
+    caller_allowed_with_ids(args, &[])
+}
+
+pub fn caller_allowed_with_ids(args: &[String], extra_chromium_ids: &[String]) -> bool {
     if args.is_empty() {
         return true;
     }
 
-    // Firefox passes: [manifest_path.json, extension_id]
+    // Firefox / Gecko passes: [manifest_path.json, extension_id]
     if args.len() == 2 && args[0].to_ascii_lowercase().ends_with(".json") {
         return FIREFOX_EXTENSION_IDS.contains(&args[1].as_str());
     }
 
-    let expected_chromium = chromium_origin();
+    let allowed_origins = chromium_origins(extra_chromium_ids);
     let mut saw_allowed = false;
 
     for arg in args {
-        if arg.starts_with("--parent-window=") {
+        if arg.starts_with("--") {
+            // Allow benign browser flags such as `--parent-window=...`.
             continue;
         }
         if arg.starts_with("chrome-extension://") {
-            if arg == &expected_chromium {
+            if allowed_origins.iter().any(|o| o == arg) {
                 saw_allowed = true;
                 continue;
             }
             return false;
         }
-        if is_allowed_caller_arg(arg) {
+        if is_allowed_caller_arg_with_ids(arg, extra_chromium_ids) {
             saw_allowed = true;
             continue;
         }
@@ -575,11 +722,12 @@ mod tests {
             hold_to_capture: false,
             excluded_sites: vec!["example.org".to_string()],
             allow_incognito: false,
+            language: Some("en".to_string()),
         };
-        let ping = IpcReply::ok_ping(Some("0.1.0".to_string()), Some(rules));
+        let ping = IpcReply::ok_ping(Some(env!("CARGO_PKG_VERSION").to_string()), Some(rules));
         let json = serde_json::to_string(&ping).unwrap();
         assert!(!json.contains("dataDir"));
-        assert!(json.contains("\"version\":\"0.1.0\""));
+        assert!(json.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
 
         let rej = IpcReply::rejected(RejectReason::MinSize, "too small");
         assert!(rej.ok);

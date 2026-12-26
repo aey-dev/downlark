@@ -83,7 +83,7 @@ fn expand_bracket_spec(spec: &str, cap: usize) -> Result<Vec<String>, String> {
             return Err(format!("Başlangıç ({start}) bitişten ({end}) büyük olamaz"));
         }
         let width = if start_s.starts_with('0') && start_s.len() > 1 {
-            start_s.len()
+            start_s.len().min(16)
         } else {
             0
         };
@@ -106,11 +106,14 @@ fn expand_bracket_spec(spec: &str, cap: usize) -> Result<Vec<String>, String> {
         return Ok(out);
     }
 
-    // Single ASCII character range ([a-z], [A-Z])
+    // Single ASCII character range within the same class ([0-9], [a-z], [A-Z])
     if start_s.len() == 1 && end_s.len() == 1 {
         let sb = start_s.as_bytes()[0];
         let eb = end_s.as_bytes()[0];
-        if sb.is_ascii_alphanumeric() && eb.is_ascii_alphanumeric() && sb <= eb {
+        let same_class = (sb.is_ascii_lowercase() && eb.is_ascii_lowercase())
+            || (sb.is_ascii_uppercase() && eb.is_ascii_uppercase())
+            || (sb.is_ascii_digit() && eb.is_ascii_digit());
+        if same_class && sb <= eb {
             let mut out = Vec::new();
             let mut cur = sb as usize;
             let end = eb as usize;

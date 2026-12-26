@@ -1,4 +1,4 @@
-import { parseSrcset, rawFilenameFromUrl } from "../shared/rules.js";
+import { classifyLinkCategory, isLikelyDownloadUrl, parseSrcset, rawFilenameFromUrl } from "../shared/rules.js";
 
 const YIELD_MS = 8;
 const LAZY_ATTRS = ["data-src", "data-full", "data-original", "data-url", "data-href", "data-download", "data-lazy-src"];
@@ -60,10 +60,15 @@ export async function collectPageLinks() {
     const url = resolveHttpUrl(rawUrl);
     if (!url || seen.has(url)) return;
     seen.add(url);
+    const filename = label ? String(label).trim() : (rawFilenameFromUrl(url) || "download.bin");
+    const category = classifyLinkCategory(url, filename);
+    const preselect = isLikelyDownloadUrl(url, source, filename);
     items.push({
       url,
-      filename: label ? String(label).trim() : (rawFilenameFromUrl(url) || "download.bin"),
+      filename,
       source,
+      category,
+      preselect,
       referrer: location.href,
     });
     try {

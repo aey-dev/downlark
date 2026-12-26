@@ -5,6 +5,7 @@ import {
 } from "../shared/constants.js";
 import { isAccountLockUrl } from "../shared/rules.js";
 import {
+  getRegistrableSite,
   mergeCookieHeaders,
   pickCookieStoreId,
   storeCookiesToAdd,
@@ -127,7 +128,8 @@ function buildPartitionKey(initiatorUrl) {
   try {
     const parsed = new URL(initiatorUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return { topLevelSite: parsed.origin };
+    const site = getRegistrableSite(parsed.href);
+    return { topLevelSite: site ? `${parsed.protocol}//${site}` : parsed.origin };
   } catch {
     return null;
   }

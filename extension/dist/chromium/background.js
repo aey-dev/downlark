@@ -3,7 +3,7 @@
 
 // --- src/shared/constants.js ---
 const HOST = "com.mydownloadmanager.host";
-const EXTENSION_VERSION = "0.2.0";
+const EXTENSION_VERSION = "0.3.0";
 const CAPTURE_TIMEOUT_MS = 20000;
 const CAPTURE_DEADLINE_MARGIN_MS = 2000;
 const MISSING_HOST_BACKOFF_MS = 5000;
@@ -30,7 +30,178 @@ const DEFAULT_SETTINGS = Object.freeze({
   excludedSites: [],
   allowIncognito: false,
   holdToCapture: false,
+  language: "system",
 });
+
+// --- src/shared/i18n.js ---
+const STRINGS = Object.freeze({
+  tr: {
+    connected: "Bağlı",
+    disconnected: "Uygulamaya bağlı değil",
+    openApp: "Aç",
+    tabDownloads: "İndirmeler",
+    tabMedia: "Medya",
+    tabBatch: "Toplu",
+    tabSettings: "Ayarlar",
+    captureEnabled: "İndirmeleri yakala",
+    captureEnabledSub: "Uygun indirmeleri uygulamaya aktar",
+    holdAlt: "Yakalamak için Alt basılı tut",
+    holdAltSub: "Kapalıyken Alt basılı tutmak tarayıcıya bırakır",
+    incognito: "Gizli pencerede yakala",
+    incognitoSub: "Varsayılan kapalı; izole çerez deposu kullanır",
+    activeSite: "Aktif site",
+    exclude: "Hariç tut",
+    unexclude: "Hariç tutmayı kaldır",
+    excludedSitesTitle: "Hariç tutulan siteler",
+    addSitePlaceholder: "ornek.com",
+    add: "Ekle",
+    remove: "Sil",
+    minSizeKb: "Minimum boyut (KB)",
+    save: "Kaydet",
+    language: "Dil",
+    langSystem: "Sistem",
+    mediaEmpty: "Bu sekmede henüz HLS, DASH, video veya ses akışı algılanmadı.",
+    downloadsEmpty: "Aktif veya yakın indirme yok.",
+    clear: "Temizle",
+    copy: "Kopyala",
+    copied: "URL kopyalandı.",
+    download: "İndir",
+    cached: "Önbellekli",
+    subtitleCount: (n) => `${n} altyazı`,
+    collectLinks: "Sayfadaki bağlantıları topla",
+    sendSelected: (n) => `Gönder (${n})`,
+    batchFilter: "Uzantı veya URL filtrele…",
+    selectAll: "Tümü",
+    catAll: "Tümü",
+    catVideo: "Video",
+    catAudio: "Ses",
+    catArchive: "Arşiv",
+    catDocument: "Belge",
+    catImage: "Görsel",
+    catOther: "Diğer",
+    ctxDownloadLink: "MDM ile İndir",
+    ctxDownloadMedia: "Medyayı MDM ile İndir",
+    ctxDownloadSelection: "Seçili Bağlantıyı MDM ile İndir",
+    ctxCollectPage: "Sayfadaki Bağlantıları MDM ile Topla",
+    settingsSaved: "Ayarlar kaydedildi.",
+    settingsSaveError: "Ayarlar kaydedilemedi.",
+    mediaSent: "Medya uygulamaya gönderildi.",
+    mediaSendError: "Medya gönderilemedi.",
+    incognitoBlocked: "Gizli sekme yakalaması kapalı.",
+    appOpening: "Uygulama açılıyor.",
+    appNoReply: "Uygulama yanıt vermedi.",
+    scanningPage: "Sayfa taranıyor…",
+    linksFound: (n) => `${n} bağlantı bulundu.`,
+    noLinksFound: "Bağlantı bulunamadı.",
+    collectError: "Bu sayfada bağlantı toplanamadı.",
+    sendingBatch: (n) => `${n} bağlantı gönderiliyor…`,
+    batchSent: (a, s, c) => `${a}/${s} bağlantı gönderildi (${c} parça).`,
+    batchError: "Toplu gönderim başarısız.",
+    diagTitle: "Bağlantı Tanılama",
+    diagHost: "Native Host",
+    diagLastPing: "Son ping",
+    diagVersion: "Sürüm",
+    diagError: "Son hata",
+    diagRefresh: "Bağlantıyı test et",
+    pause: "Duraklat",
+    resume: "Sürdür",
+    cancel: "İptal",
+    open: "Aç",
+    reveal: "Klasörde göster",
+    never: "Henüz yok",
+  },
+  en: {
+    connected: "Connected",
+    disconnected: "Desktop app not connected",
+    openApp: "Open",
+    tabDownloads: "Downloads",
+    tabMedia: "Media",
+    tabBatch: "Batch",
+    tabSettings: "Settings",
+    captureEnabled: "Capture downloads",
+    captureEnabledSub: "Send matching downloads to the desktop app",
+    holdAlt: "Hold Alt to capture",
+    holdAltSub: "When off, holding Alt lets the browser handle it",
+    incognito: "Capture in incognito",
+    incognitoSub: "Off by default; uses an isolated cookie store",
+    activeSite: "Active site",
+    exclude: "Exclude",
+    unexclude: "Re-enable",
+    excludedSitesTitle: "Excluded sites",
+    addSitePlaceholder: "example.com",
+    add: "Add",
+    remove: "Remove",
+    minSizeKb: "Minimum size (KB)",
+    save: "Save",
+    language: "Language",
+    langSystem: "System",
+    mediaEmpty: "No HLS, DASH, video, or audio stream detected on this tab yet.",
+    downloadsEmpty: "No active or recent downloads.",
+    clear: "Clear",
+    copy: "Copy",
+    copied: "URL copied.",
+    download: "Download",
+    cached: "Cached",
+    subtitleCount: (n) => `${n} subtitle${n === 1 ? "" : "s"}`,
+    collectLinks: "Collect page links",
+    sendSelected: (n) => `Send (${n})`,
+    batchFilter: "Filter extension or URL…",
+    selectAll: "All",
+    catAll: "All",
+    catVideo: "Video",
+    catAudio: "Audio",
+    catArchive: "Archive",
+    catDocument: "Docs",
+    catImage: "Images",
+    catOther: "Other",
+    ctxDownloadLink: "Download with MDM",
+    ctxDownloadMedia: "Download Media with MDM",
+    ctxDownloadSelection: "Download Selection with MDM",
+    ctxCollectPage: "Collect Page Links with MDM",
+    settingsSaved: "Settings saved.",
+    settingsSaveError: "Could not save settings.",
+    mediaSent: "Media sent to desktop app.",
+    mediaSendError: "Could not send media.",
+    incognitoBlocked: "Incognito capture is disabled.",
+    appOpening: "Opening desktop app.",
+    appNoReply: "Desktop app did not respond.",
+    scanningPage: "Scanning page…",
+    linksFound: (n) => `${n} link${n === 1 ? "" : "s"} found.`,
+    noLinksFound: "No links found.",
+    collectError: "Could not collect links on this page.",
+    sendingBatch: (n) => `Sending ${n} link${n === 1 ? "" : "s"}…`,
+    batchSent: (a, s, c) => `Sent ${a}/${s} link(s) (${c} chunk(s)).`,
+    batchError: "Batch capture failed.",
+    diagTitle: "Connection Diagnostics",
+    diagHost: "Native Host",
+    diagLastPing: "Last ping",
+    diagVersion: "Version",
+    diagError: "Last error",
+    diagRefresh: "Test connection",
+    pause: "Pause",
+    resume: "Resume",
+    cancel: "Cancel",
+    open: "Open",
+    reveal: "Show in folder",
+    never: "Never",
+  },
+});
+function resolveLang(pref = "system") {
+  const p = String(pref || "system").toLowerCase();
+  if (p === "tr" || p === "en") return p;
+  const navLang = typeof navigator !== "undefined" ? String(navigator.language || "") : "";
+  if (navLang.toLowerCase().startsWith("tr")) return "tr";
+  try {
+    const uiLang = (globalThis.browser || globalThis.chrome)?.i18n?.getUILanguage?.() || "";
+    if (String(uiLang).toLowerCase().startsWith("tr")) return "tr";
+  } catch {
+    // Ignore outside extension context.
+  }
+  return "en";
+}
+function getStrings(pref = "system") {
+  return STRINGS[resolveLang(pref)] || STRINGS.en;
+}
 
 // --- src/shared/rules.js ---
 const ACCOUNT_LOCK_SITES = new Set([
@@ -487,10 +658,14 @@ function mediaKindFor(url, contentType = "") {
   if (isSubtitleUrl(url, contentType)) return "subtitle";
   return "video";
 }
-function requestVerdict({ url, contentType = "", resourceType = "", method = "GET", statusCode = 200 }) {
+function requestVerdict({ url, contentType = "", resourceType = "", method = "GET", statusCode = 200, contentRange = "" }) {
   if (!url || !/^https?:/i.test(url)) return false;
   if (String(method || "GET").toUpperCase() !== "GET") return false;
   if (typeof statusCode === "number" && (statusCode < 200 || statusCode >= 400)) return false;
+  // Progressive MP4 players emit many 206 byte-range requests; ignore mid-file seeks.
+  if (statusCode === 206 && contentRange && !/^\s*bytes\s+0-/i.test(String(contentRange))) {
+    return false;
+  }
 
   const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
   if (mime.includes("iso.segment") || /\.(m4s|cmfv|cmfa)(\?|#|$)/i.test(url)) {
@@ -505,6 +680,38 @@ function requestVerdict({ url, contentType = "", resourceType = "", method = "GE
   if (mime.startsWith("video/")) {
     return true;
   }
+  return false;
+}
+function qualityLabelFromUrl(url) {
+  const s = String(url || "");
+  const p = s.match(/(?:^|[^0-9])(2160|1440|1080|720|576|480|360|240|144)p(?![0-9])/i);
+  if (p) return `${p[1]}p`;
+  const r = s.match(/(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?![0-9])/);
+  if (r) return `${r[2]}p`;
+  if (/\b4k\b/i.test(s)) return "2160p";
+  return "";
+}
+
+const VIDEO_EXTS = new Set([".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".wmv", ".m4v", ".ts", ".m3u8", ".mpd"]);
+const AUDIO_EXTS = new Set([".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma"]);
+const ARCHIVE_EXTS = new Set([".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".iso", ".exe", ".msi", ".dmg", ".apk", ".deb", ".rpm"]);
+const DOC_EXTS = new Set([".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub", ".txt", ".csv", ".rtf", ".srt", ".vtt"]);
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg", ".tiff", ".heic", ".jxl"]);
+function classifyLinkCategory(url, filename = "") {
+  const ext = extractExtension(filename) || extractExtension(url);
+  if (VIDEO_EXTS.has(ext)) return "video";
+  if (AUDIO_EXTS.has(ext)) return "audio";
+  if (ARCHIVE_EXTS.has(ext)) return "archive";
+  if (DOC_EXTS.has(ext)) return "document";
+  if (IMAGE_EXTS.has(ext)) return "image";
+  return "other";
+}
+function isLikelyDownloadUrl(url, source = "", filename = "") {
+  const cat = classifyLinkCategory(url, filename);
+  if (cat === "video" || cat === "audio" || cat === "archive" || cat === "document") return true;
+  const src = String(source || "").toLowerCase();
+  if (src === "video" || src === "audio" || src === "data-download") return true;
+  if (/[?&](download|attachment|file)=/i.test(String(url || ""))) return true;
   return false;
 }
 function isValidM3u8Body(body, maxBytes = 256 * 1024) {
@@ -1020,7 +1227,8 @@ function buildPartitionKey(initiatorUrl) {
   try {
     const parsed = new URL(initiatorUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return { topLevelSite: parsed.origin };
+    const site = getRegistrableSite(parsed.href);
+    return { topLevelSite: site ? `${parsed.protocol}//${site}` : parsed.origin };
   } catch {
     return null;
   }
@@ -1156,8 +1364,25 @@ function chunkBatchItems(items, maxBytes = MAX_BATCH_CHUNK_BYTES) {
 }
 
 // --- src/background/media-sniffer.js ---
+const SESSION_MEDIA_KEY = "mdmSessionTabMedia";
+
 function utf8ByteLen(text) {
   return new TextEncoder().encode(String(text || "")).byteLength;
+}
+
+function parseHlsBestQuality(body) {
+  if (!body || typeof body !== "string") return "";
+  let bestHeight = 0;
+  const lines = body.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
+    const m = line.match(/RESOLUTION=\d+x(\d+)/i);
+    if (m) {
+      const h = Number(m[1]);
+      if (Number.isFinite(h) && h > bestHeight) bestHeight = h;
+    }
+  }
+  return bestHeight > 0 ? `${bestHeight}p` : "";
 }
 class PlaylistCache {
   constructor({
@@ -1220,12 +1445,97 @@ class PlaylistCache {
   }
 }
 class MediaSniffer {
-  constructor({ holdMs = PLAYLIST_HOLD_MS } = {}) {
+  constructor({ holdMs = PLAYLIST_HOLD_MS, sessionStorage = null, onChange = null } = {}) {
     this.holdMs = holdMs;
+    this.sessionStorage = sessionStorage;
+    this.onChange = typeof onChange === "function" ? onChange : null;
     this.clearTabFilter = new ClearTabFilter();
     this.playlists = new PlaylistCache();
     this.tabs = new Map();
     this.heldTimers = new Map();
+    this.persistTimer = null;
+  }
+
+  notifyChange(tabId) {
+    if (this.onChange) {
+      try {
+        this.onChange(tabId, this.getTabMediaCount(tabId));
+      } catch {
+        // Ignore badge listener error.
+      }
+    }
+    this.schedulePersist();
+  }
+
+  getTabMediaCount(tabId) {
+    const bucket = this.tabs.get(tabId);
+    return bucket ? bucket.media.size : 0;
+  }
+
+  schedulePersist() {
+    if (!this.sessionStorage || typeof this.sessionStorage.set !== "function") return;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.persistToSession().catch(() => {});
+    }, 300);
+  }
+
+  async persistToSession() {
+    if (!this.sessionStorage || typeof this.sessionStorage.set !== "function") return;
+    const serialized = {};
+    for (const [tabId, bucket] of this.tabs) {
+      if (bucket.media.size === 0) continue;
+      serialized[String(tabId)] = Array.from(bucket.media.values()).slice(-50).map((m) => ({
+        url: m.url,
+        filename: m.filename,
+        mediaKind: m.mediaKind,
+        contentType: m.contentType,
+        fileSize: m.fileSize || null,
+        qualityLabel: m.qualityLabel || "",
+        hasManifest: Boolean(m.hasManifest),
+        referrer: m.referrer || "",
+        detectedAt: m.detectedAt,
+        updatedAt: m.updatedAt,
+      }));
+    }
+    try {
+      await this.sessionStorage.set({ [SESSION_MEDIA_KEY]: serialized });
+    } catch {
+      // Session storage may be unavailable on older browsers.
+    }
+  }
+
+  async hydrateFromSession() {
+    if (!this.sessionStorage || typeof this.sessionStorage.get !== "function") return;
+    try {
+      const stored = await this.sessionStorage.get(SESSION_MEDIA_KEY);
+      const data = stored && stored[SESSION_MEDIA_KEY];
+      if (!data || typeof data !== "object") return;
+      for (const [tabKey, list] of Object.entries(data)) {
+        const tabId = Number(tabKey);
+        if (!Number.isInteger(tabId) || tabId < 0 || !Array.isArray(list)) continue;
+        const bucket = this.ensureTab(tabId);
+        for (const item of list) {
+          if (!item || typeof item.url !== "string" || bucket.media.has(item.url)) continue;
+          bucket.media.set(item.url, {
+            url: item.url,
+            filename: item.filename || rawFilenameFromUrl(item.url) || "video.mp4",
+            mediaKind: item.mediaKind || "video",
+            contentType: item.contentType || "",
+            fileSize: item.fileSize || null,
+            qualityLabel: item.qualityLabel || qualityLabelFromUrl(item.url),
+            hasManifest: Boolean(item.hasManifest),
+            manifestBody: null,
+            referrer: item.referrer || "",
+            detectedAt: item.detectedAt || Date.now(),
+            updatedAt: item.updatedAt || Date.now(),
+          });
+        }
+      }
+    } catch {
+      // Ignore hydration errors.
+    }
   }
 
   ensureTab(tabId) {
@@ -1247,15 +1557,31 @@ class MediaSniffer {
     return true;
   }
 
-  clearTab(tabId) {
-    this.tabs.delete(tabId);
+  clearMedia(tabId) {
+    const bucket = this.tabs.get(tabId);
+    if (bucket) {
+      bucket.media.clear();
+    }
     this.playlists.clearTab(tabId);
-    for (const [key, timer] of this.heldTimers) {
+    for (const [key, held] of this.heldTimers) {
       if (key.startsWith(`${tabId}\0`)) {
-        clearTimeout(timer);
+        clearTimeout(held.timer);
         this.heldTimers.delete(key);
       }
     }
+    this.notifyChange(tabId);
+  }
+
+  clearTab(tabId) {
+    this.tabs.delete(tabId);
+    this.playlists.clearTab(tabId);
+    for (const [key, held] of this.heldTimers) {
+      if (key.startsWith(`${tabId}\0`)) {
+        clearTimeout(held.timer);
+        this.heldTimers.delete(key);
+      }
+    }
+    this.notifyChange(tabId);
   }
 
   forgetTab(tabId) {
@@ -1266,30 +1592,39 @@ class MediaSniffer {
   recordPlaylistBody(tabId, url, body) {
     if (!this.playlists.set(tabId, url, body)) return false;
     const key = PlaylistCache.makeKey(tabId, url);
+    let heldMeta = null;
     const held = this.heldTimers.get(key);
     if (held) {
-      clearTimeout(held);
+      clearTimeout(held.timer);
+      heldMeta = held.entry || null;
       this.heldTimers.delete(key);
     }
+    const quality = parseHlsBestQuality(body) || (heldMeta && heldMeta.qualityLabel) || qualityLabelFromUrl(url);
     const bucket = this.ensureTab(tabId);
     const existing = bucket.media.get(url);
     if (existing) {
       existing.hasManifest = true;
       existing.manifestBody = body;
+      if (quality) existing.qualityLabel = quality;
+      if (!existing.referrer && heldMeta && heldMeta.referrer) existing.referrer = heldMeta.referrer;
+      if (!existing.fileSize && heldMeta && heldMeta.fileSize) existing.fileSize = heldMeta.fileSize;
       existing.updatedAt = Date.now();
     } else {
       bucket.media.set(url, {
         url,
-        filename: rawFilenameFromUrl(url) || "playlist.m3u8",
+        filename: (heldMeta && heldMeta.filename) || rawFilenameFromUrl(url) || "playlist.m3u8",
         mediaKind: "hls",
-        contentType: "application/vnd.apple.mpegurl",
+        contentType: (heldMeta && heldMeta.contentType) || "application/vnd.apple.mpegurl",
+        fileSize: (heldMeta && heldMeta.fileSize) || null,
+        qualityLabel: quality,
         hasManifest: true,
         manifestBody: body,
-        referrer: "",
-        detectedAt: Date.now(),
+        referrer: (heldMeta && heldMeta.referrer) || "",
+        detectedAt: (heldMeta && heldMeta.detectedAt) || Date.now(),
         updatedAt: Date.now(),
       });
     }
+    this.notifyChange(tabId);
     return true;
   }
 
@@ -1310,7 +1645,7 @@ class MediaSniffer {
 
     bucket.subtitleBytes += delta;
     bucket.subtitles.set(key, {
-      label: String(track.label || track.lang || "Altyazı"),
+      label: String(track.label || track.lang || "Subtitle"),
       lang: String(track.lang || ""),
       url,
       vtt,
@@ -1323,11 +1658,12 @@ class MediaSniffer {
     if (!details || typeof details.tabId !== "number" || details.tabId < 0) return false;
     const contentType = headerValue(details.responseHeaders, "content-type");
     const sizeHeader = headerValue(details.responseHeaders, "content-length");
+    const contentRange = headerValue(details.responseHeaders, "content-range");
     const fileSize = sizeHeader ? Number(sizeHeader) : null;
 
     if (isSubtitleUrl(details.url, contentType)) {
       this.recordSubtitle(details.tabId, {
-        label: rawFilenameFromUrl(details.url) || "Altyazı",
+        label: rawFilenameFromUrl(details.url) || "Subtitle",
         lang: "",
         url: details.url,
         vtt: null,
@@ -1341,6 +1677,7 @@ class MediaSniffer {
       resourceType: details.type,
       method: details.method,
       statusCode: details.statusCode,
+      contentRange,
     })) {
       return false;
     }
@@ -1353,6 +1690,7 @@ class MediaSniffer {
       mediaKind: kind,
       contentType: contentType.split(";")[0].trim().toLowerCase(),
       fileSize: Number.isFinite(fileSize) && fileSize > 0 ? fileSize : null,
+      qualityLabel: parseHlsBestQuality(cachedBody) || qualityLabelFromUrl(details.url),
       hasManifest: Boolean(cachedBody),
       manifestBody: cachedBody || null,
       referrer: details.originUrl || details.documentUrl || details.initiator || "",
@@ -1363,15 +1701,21 @@ class MediaSniffer {
     const commit = () => {
       const bucket = this.ensureTab(details.tabId);
       const prev = bucket.media.get(details.url);
-      if (prev && prev.manifestBody && !entry.manifestBody) {
-        entry.manifestBody = prev.manifestBody;
-        entry.hasManifest = true;
+      if (prev) {
+        if (prev.manifestBody && !entry.manifestBody) {
+          entry.manifestBody = prev.manifestBody;
+          entry.hasManifest = true;
+        }
+        if (!entry.referrer && prev.referrer) entry.referrer = prev.referrer;
+        if (!entry.fileSize && prev.fileSize) entry.fileSize = prev.fileSize;
+        if (!entry.qualityLabel && prev.qualityLabel) entry.qualityLabel = prev.qualityLabel;
       }
       bucket.media.set(details.url, entry);
       if (bucket.media.size > 100) {
         const oldest = bucket.media.keys().next().value;
         bucket.media.delete(oldest);
       }
+      this.notifyChange(details.tabId);
     };
 
     if (holdForBody && kind === "hls" && !cachedBody) {
@@ -1381,7 +1725,7 @@ class MediaSniffer {
           this.heldTimers.delete(key);
           commit();
         }, this.holdMs);
-        this.heldTimers.set(key, timer);
+        this.heldTimers.set(key, { timer, entry });
       }
       return true;
     }
@@ -1467,6 +1811,7 @@ class MediaSniffer {
         mediaKind: m.mediaKind,
         contentType: m.contentType,
         fileSize: m.fileSize || null,
+        qualityLabel: m.qualityLabel || "",
         hasManifest: Boolean(m.manifestBody || this.playlists.get(tabId, m.url)),
         referrer: m.referrer || "",
         subtitleCount: subtitles.length,
@@ -1499,6 +1844,7 @@ class MediaSniffer {
 
 // --- src/background/native.js ---
 const WATCHDOG_ALARM = "mdm-watchdog";
+const IDLE_PORT_CLOSE_MS = 60000;
 function createNativeClient({
   runtime,
   alarms,
@@ -1506,8 +1852,10 @@ function createNativeClient({
   extensionVersion = EXTENSION_VERSION,
   prefix = Math.random().toString(36).slice(2, 8),
   onStatusChange = null,
+  onRulesSync = null,
 }) {
   let port = null;
+  let idleTimer = null;
   let seq = 0;
   let backoffUntil = 0;
   let connected = false;
@@ -1517,7 +1865,7 @@ function createNativeClient({
   let lastSeenAt = 0;
   const pending = new Map();
 
-  function setBadge(isError) {
+  function setErrorBadge(isError) {
     if (!action) return;
     try {
       if (isError) {
@@ -1532,6 +1880,30 @@ function createNativeClient({
     } catch {
       // Badge API unavailable in some contexts.
     }
+  }
+
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleIdleClose() {
+    clearIdleTimer();
+    if (!port || pending.size > 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (port && pending.size === 0) {
+        const closing = port;
+        port = null;
+        try {
+          closing.disconnect();
+        } catch {
+          // Ignore disconnect error.
+        }
+      }
+    }, IDLE_PORT_CLOSE_MS);
   }
 
   function emitStatus() {
@@ -1570,8 +1942,15 @@ function createNativeClient({
     }
     if (reply && reply.rules && typeof reply.rules === "object") {
       lastRules = reply.rules;
+      if (typeof onRulesSync === "function") {
+        try {
+          onRulesSync(reply.rules);
+        } catch {
+          // Ignore sync callback errors.
+        }
+      }
     }
-    setBadge(false);
+    setErrorBadge(false);
     emitStatus();
   }
 
@@ -1581,11 +1960,21 @@ function createNativeClient({
     if (triggerBackoff) {
       backoffUntil = Date.now() + MISSING_HOST_BACKOFF_MS;
     }
-    setBadge(true);
+    setErrorBadge(true);
     emitStatus();
   }
 
+  function handleReplyOutcome(reply) {
+    if (reply && reply.ok === true) {
+      markSuccess(reply);
+    } else {
+      const reason = reply && reply.error ? reply.error : "native_error";
+      markFailure(reason, false);
+    }
+  }
+
   function failAllPending(reason) {
+    clearIdleTimer();
     for (const [, entry] of pending) {
       clearTimeout(entry.timer);
       entry.resolve(null);
@@ -1606,16 +1995,18 @@ function createNativeClient({
     } else if (pending.size > 0) {
       key = pending.keys().next().value;
     }
-    markSuccess(reply);
+    handleReplyOutcome(reply);
     if (key !== null) {
       const entry = pending.get(key);
       pending.delete(key);
       clearTimeout(entry.timer);
       entry.resolve(reply);
     }
+    scheduleIdleClose();
   }
 
   function ensurePort() {
+    clearIdleTimer();
     if (port) return port;
     if (!runtime || typeof runtime.connectNative !== "function") return null;
     try {
@@ -1623,6 +2014,7 @@ function createNativeClient({
       port = created;
       created.onMessage.addListener(handlePortMessage);
       created.onDisconnect.addListener(() => {
+        clearIdleTimer();
         const errMsg = (runtime.lastError && runtime.lastError.message) || "disconnected";
         if (port === created) port = null;
         failAllPending(errMsg);
@@ -1656,7 +2048,7 @@ function createNativeClient({
         Promise.resolve(runtime.sendNativeMessage(HOST, message))
           .then((reply) => {
             if (reply && typeof reply === "object") {
-              markSuccess(reply);
+              handleReplyOutcome(reply);
               finish(reply);
             } else {
               markFailure("empty_reply", false);
@@ -1707,6 +2099,7 @@ function createNativeClient({
         settled = true;
         pending.delete(requestId);
         clearTimeout(timer);
+        scheduleIdleClose();
         resolve(value);
       };
       const timer = setTimeout(() => {
@@ -1738,21 +2131,26 @@ function createNativeClient({
     );
   }
 
-  function startWatchdog() {
-    if (!alarms || typeof alarms.create !== "function" || !alarms.onAlarm) return;
+  function handleAlarm(alarm) {
+    if (alarm && alarm.name === WATCHDOG_ALARM) {
+      probeHello({ forceProbe: true }).catch(() => {});
+    }
+  }
+
+  function startWatchdog({ registerListener = true } = {}) {
+    if (!alarms || typeof alarms.create !== "function") return;
     try {
       alarms.create(WATCHDOG_ALARM, { periodInMinutes: WATCHDOG_PERIOD_MINUTES });
-      alarms.onAlarm.addListener((alarm) => {
-        if (alarm && alarm.name === WATCHDOG_ALARM) {
-          probeHello({ forceProbe: true }).catch(() => {});
-        }
-      });
+      if (registerListener && alarms.onAlarm && typeof alarms.onAlarm.addListener === "function") {
+        alarms.onAlarm.addListener(handleAlarm);
+      }
     } catch {
       // Ignore alarms failure in restricted environments.
     }
   }
 
   function close() {
+    clearIdleTimer();
     if (port) {
       try {
         port.disconnect();
@@ -1767,6 +2165,7 @@ function createNativeClient({
   return {
     send,
     probeHello,
+    handleAlarm,
     startWatchdog,
     getStatus,
     nextRequestId,
@@ -1854,8 +2253,18 @@ class RequestCache {
       existing.expiresAt = now + this.ttlMs;
       if (details.redirectUrl) {
         existing.lastRedirectUrl = details.redirectUrl;
+        let crossOrigin = true;
+        try {
+          crossOrigin = new URL(details.url).origin !== new URL(details.redirectUrl).origin;
+        } catch {
+          crossOrigin = true;
+        }
+        // Never carry Cookie/Authorization captured for origin A over to a cross-origin redirect target.
+        const carried = crossOrigin
+          ? { ...existing, cookie: "", authorization: "" }
+          : { ...existing };
         this.byUrl.set(details.redirectUrl, {
-          ...existing,
+          ...carried,
           url: details.redirectUrl,
           originalUrl,
           expiresAt: now + this.ttlMs,
@@ -1964,15 +2373,31 @@ function attachRequestListeners(webRequest, cache, isChromium) {
 let settings = { ...DEFAULT_SETTINGS };
 const requestCache = new RequestCache();
 const bypassTracker = new BypassTracker();
-const mediaSniffer = new MediaSniffer();
 const pendingTracker = new PendingTracker();
 
-const nativeClient = createNativeClient({
-  runtime: api.runtime,
-  alarms: api.alarms,
-  action: api.action,
-  extensionVersion: EXTENSION_VERSION,
+function updateTabBadge(tabId, count) {
+  if (!api.action || typeof api.action.setBadgeText !== "function") return;
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (nativeClient && !nativeClient.getStatus().connected && nativeClient.getStatus().error) {
+    return;
+  }
+  try {
+    const text = count > 0 ? String(count > 99 ? "99+" : count) : "";
+    Promise.resolve(api.action.setBadgeText({ tabId, text })).catch(() => {});
+    if (count > 0 && typeof api.action.setBadgeBackgroundColor === "function") {
+      Promise.resolve(api.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" })).catch(() => {});
+    }
+  } catch {
+    // Ignore badge API errors.
+  }
+}
+
+const mediaSniffer = new MediaSniffer({
+  sessionStorage: api.storage && api.storage.session ? api.storage.session : null,
+  onChange: updateTabBadge,
 });
+
+let nativeClient;
 
 function sanitizeSettings(raw) {
   const input = raw && typeof raw === "object" ? raw : {};
@@ -1980,13 +2405,148 @@ function sanitizeSettings(raw) {
     ? Array.from(new Set(input.excludedSites.map((s) => normalizeHost(s)).filter(Boolean)))
     : [];
   const minSizeKb = Number(input.minSizeKb);
+  const langRaw = String(input.language || "system").toLowerCase();
+  const language = langRaw === "tr" || langRaw === "en" ? langRaw : "system";
   return {
     enabled: input.enabled !== false,
     minSizeKb: Number.isFinite(minSizeKb) && minSizeKb > 0 ? Math.floor(minSizeKb) : 0,
     excludedSites: excluded,
     allowIncognito: input.allowIncognito === true,
     holdToCapture: input.holdToCapture === true,
+    language,
   };
+}
+
+function rebuildContextMenus() {
+  if (!api.contextMenus || typeof api.contextMenus.removeAll !== "function") return;
+  const s = getStrings(settings.language);
+  try {
+    api.contextMenus.removeAll(() => {
+      try {
+        api.contextMenus.create({
+          id: "mdm-dl-link",
+          title: s.ctxDownloadLink,
+          contexts: ["link"],
+        });
+        api.contextMenus.create({
+          id: "mdm-dl-media",
+          title: s.ctxDownloadMedia,
+          contexts: ["image", "video", "audio"],
+        });
+        api.contextMenus.create({
+          id: "mdm-dl-selection",
+          title: s.ctxDownloadSelection,
+          contexts: ["selection"],
+        });
+        api.contextMenus.create({
+          id: "mdm-collect-page",
+          title: s.ctxCollectPage,
+          contexts: ["page"],
+        });
+      } catch {
+        // Ignore duplicate/unsupported context menu errors.
+      }
+    });
+  } catch {
+    // Ignore contextMenus errors.
+  }
+}
+
+async function applySyncedRules(rules) {
+  if (!rules || typeof rules !== "object") return;
+  const prevLang = settings.language;
+  const merged = sanitizeSettings({
+    ...settings,
+    enabled: typeof rules.enabled === "boolean" ? rules.enabled : settings.enabled,
+    minSizeKb: typeof rules.minSizeKb === "number" ? rules.minSizeKb : settings.minSizeKb,
+    holdToCapture: typeof rules.holdToCapture === "boolean" ? rules.holdToCapture : settings.holdToCapture,
+    allowIncognito: typeof rules.allowIncognito === "boolean" ? rules.allowIncognito : settings.allowIncognito,
+    excludedSites: Array.isArray(rules.excludedSites) ? rules.excludedSites : settings.excludedSites,
+    language: typeof rules.language === "string" && rules.language ? rules.language : settings.language,
+  });
+  settings = merged;
+  try {
+    if (api.storage && api.storage.local) {
+      await api.storage.local.set({ [SETTINGS_STORAGE_KEY]: settings });
+    }
+  } catch {
+    // Ignore storage write error.
+  }
+  if (settings.language !== prevLang) {
+    rebuildContextMenus();
+  }
+}
+
+nativeClient = createNativeClient({
+  runtime: api.runtime,
+  alarms: api.alarms,
+  action: api.action,
+  extensionVersion: EXTENSION_VERSION,
+  onRulesSync: (rules) => {
+    applySyncedRules(rules).catch(() => {});
+  },
+  onStatusChange: (st) => {
+    if (st && st.connected && api.tabs && typeof api.tabs.query === "function") {
+      api.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
+        const t = Array.isArray(tabs) && tabs[0] ? tabs[0] : null;
+        if (t && typeof t.id === "number") {
+          updateTabBadge(t.id, mediaSniffer.getTabMediaCount(t.id));
+        }
+      }).catch(() => {});
+    }
+  },
+});
+
+// Register alarm listener synchronously at top level for MV3 service worker wakeup.
+if (api.alarms && api.alarms.onAlarm && typeof api.alarms.onAlarm.addListener === "function") {
+  api.alarms.onAlarm.addListener((alarm) => nativeClient.handleAlarm(alarm));
+}
+
+if (api.contextMenus && api.contextMenus.onClicked && typeof api.contextMenus.onClicked.addListener === "function") {
+  api.contextMenus.onClicked.addListener(async (info, tab) => {
+    await startupGate;
+    const tabId = tab && typeof tab.id === "number" ? tab.id : -1;
+    const tabCtx = tabId >= 0 ? await resolveTabContext(tabId) : { incognito: false, cookieStoreId: null, url: "" };
+    if (tabCtx.incognito && !settings.allowIncognito) return;
+
+    if (info.menuItemId === "mdm-dl-link" && info.linkUrl) {
+      await sendCapture({
+        url: info.linkUrl,
+        referrer: info.pageUrl || tabCtx.url || "",
+        initiatorUrl: info.pageUrl || tabCtx.url || "",
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+      });
+    } else if (info.menuItemId === "mdm-dl-media" && info.srcUrl) {
+      await sendCapture({
+        url: info.srcUrl,
+        referrer: info.pageUrl || tabCtx.url || "",
+        initiatorUrl: info.pageUrl || tabCtx.url || "",
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+      });
+    } else if (info.menuItemId === "mdm-dl-selection" && info.selectionText) {
+      const m = String(info.selectionText).match(/https?:\/\/[^\s"'<>]+/i);
+      if (m) {
+        await sendCapture({
+          url: m[0],
+          referrer: info.pageUrl || tabCtx.url || "",
+          initiatorUrl: info.pageUrl || tabCtx.url || "",
+          tabId,
+          incognito: tabCtx.incognito,
+          cookieStoreId: tabCtx.cookieStoreId,
+        });
+      }
+    } else if (info.menuItemId === "mdm-collect-page" && api.action && typeof api.action.openPopup === "function") {
+      try {
+        await api.action.openPopup();
+      } catch {
+        // Ignore browsers that block programmatic openPopup outside strict gesture.
+      }
+    }
+  });
 }
 
 async function loadSettings() {
@@ -2001,7 +2561,8 @@ async function loadSettings() {
   }
 }
 
-async function saveSettings(next) {
+async function saveSettings(next, { pushNative = true } = {}) {
+  const prevLang = settings.language;
   settings = sanitizeSettings({ ...settings, ...next });
   try {
     if (api.storage && api.storage.local) {
@@ -2010,11 +2571,29 @@ async function saveSettings(next) {
   } catch {
     // Ignore storage write error.
   }
+  if (settings.language !== prevLang) {
+    rebuildContextMenus();
+  }
+  if (pushNative) {
+    nativeClient.send({
+      type: "updateRules",
+      enabled: settings.enabled,
+      minSizeKb: settings.minSizeKb,
+      holdToCapture: settings.holdToCapture,
+      allowIncognito: settings.allowIncognito,
+      excludedSites: settings.excludedSites,
+      language: settings.language,
+    }, { timeoutMs: 4000, noLaunch: true }).catch(() => {});
+  }
   return settings;
 }
 
-const startupGate = loadSettings().finally(() => {
-  nativeClient.startWatchdog();
+const startupGate = Promise.all([
+  loadSettings(),
+  mediaSniffer.hydrateFromSession(),
+]).finally(() => {
+  rebuildContextMenus();
+  nativeClient.startWatchdog({ registerListener: false });
 });
 
 setInterval(() => {
@@ -2063,6 +2642,15 @@ async function resolveTabContext(tabId) {
   }
 }
 
+function isCrossOrigin(urlA, urlB) {
+  if (!urlA || !urlB || urlA === urlB) return false;
+  try {
+    return new URL(urlA).origin !== new URL(urlB).origin;
+  } catch {
+    return true;
+  }
+}
+
 async function sendCapture({
   url,
   originalUrl = "",
@@ -2086,15 +2674,21 @@ async function sendCapture({
   const effectiveUrl = finalUrl || url;
   if (!effectiveUrl || !/^https?:/i.test(effectiveUrl)) return false;
 
+  const crossOrigin = Boolean(finalUrl && finalUrl !== url && isCrossOrigin(url, finalUrl));
+
   const { cookies, finalUrlCookies } = await gatherCookiesForDownload({
     cookiesApi: api.cookies,
     url: url || effectiveUrl,
     finalUrl: finalUrl && finalUrl !== url ? finalUrl : "",
     initiatorUrl: initiatorUrl || referrer || "",
-    sentHeader: isAccountLockUrl(url || effectiveUrl) ? "" : sentCookieHeader,
+    sentHeader: (isAccountLockUrl(url || effectiveUrl) || isAccountLockUrl(effectiveUrl)) ? "" : sentCookieHeader,
     incognito,
     cookieStoreId,
   });
+
+  // Never send Origin A's cookies on a cross-origin effectiveUrl.
+  const effectiveCookies = crossOrigin ? (finalUrlCookies || undefined) : (cookies || undefined);
+  const safeAuth = (isAccountLockUrl(effectiveUrl) || crossOrigin) ? undefined : (authorization || undefined);
 
   const payload = {
     type: "capture",
@@ -2104,11 +2698,11 @@ async function sendCapture({
     filename: filename || filenameFromUrl(effectiveUrl),
     fileSize: typeof fileSize === "number" && fileSize > 0 ? Math.floor(fileSize) : undefined,
     contentType: contentType || undefined,
-    cookies: cookies || undefined,
-    finalUrlCookies: finalUrlCookies || undefined,
+    cookies: effectiveCookies,
+    finalUrlCookies: crossOrigin ? undefined : (finalUrlCookies || undefined),
     referrer: referrer || undefined,
     origin: origin || undefined,
-    authorization: isAccountLockUrl(effectiveUrl) ? undefined : (authorization || undefined),
+    authorization: safeAuth,
     userAgent: typeof navigator !== "undefined" ? navigator.userAgent : undefined,
     tabId: typeof tabId === "number" && tabId >= 0 ? tabId : undefined,
     incognito: Boolean(incognito),
@@ -2140,8 +2734,11 @@ function shouldOfferDownload(url, { incognito = false, fileSize = null } = {}) {
 if (IS_FIREFOX && api.webRequest) {
   api.webRequest.onHeadersReceived.addListener(
     (details) => {
-      if (details && details.type !== "main_frame") {
-        mediaSniffer.observeResponse(details, { holdForBody: false });
+      if (details) {
+        const ct = headerValue(details.responseHeaders, "content-type");
+        if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
+          mediaSniffer.observeResponse(details, { holdForBody: false });
+        }
       }
       mediaSniffer.attachFirefoxFilter(api.webRequest, details);
     },
@@ -2254,7 +2851,11 @@ if (IS_CHROMIUM) {
   if (api.webRequest && api.webRequest.onResponseStarted) {
     api.webRequest.onResponseStarted.addListener(
       (details) => {
-        mediaSniffer.observeResponse(details, { holdForBody: true });
+        if (!details) return;
+        const ct = headerValue(details.responseHeaders, "content-type");
+        if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
+          mediaSniffer.observeResponse(details, { holdForBody: true });
+        }
       },
       { urls: ["http://*/*", "https://*/*"] },
       ["responseHeaders"]
@@ -2429,6 +3030,38 @@ async function handleMessage(msg, sender) {
     return { ok: true, ...listed };
   }
 
+  if (msg.type === "mdm:clearMedia") {
+    const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+    if (tabId >= 0) mediaSniffer.clearMedia(tabId);
+    return { ok: true };
+  }
+
+  if (msg.type === "mdm:listDownloads") {
+    const reply = await nativeClient.send({ type: "listDownloads", limit: 20 }, { timeoutMs: 4000, noLaunch: true });
+    return {
+      ok: Boolean(reply && reply.ok),
+      downloads: reply && Array.isArray(reply.downloads) ? reply.downloads : [],
+      error: reply && reply.error ? reply.error : null,
+    };
+  }
+
+  if (msg.type === "mdm:downloadAction") {
+    const id = typeof msg.id === "string" ? msg.id : "";
+    const action = typeof msg.action === "string" ? msg.action : "";
+    if (!id || !action) return { ok: false, error: "invalid_action" };
+    const reply = await nativeClient.send({ type: "downloadAction", id, action }, { timeoutMs: 4000, noLaunch: true });
+    return { ok: Boolean(reply && reply.ok), error: reply && reply.error ? reply.error : null };
+  }
+
+  if (msg.type === "mdm:getDiagnostics") {
+    return {
+      ok: true,
+      extensionVersion: EXTENSION_VERSION,
+      native: nativeClient.getStatus(),
+      rules: settings,
+    };
+  }
+
   if (msg.type === "mdm:captureMedia") {
     const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
     const url = typeof msg.url === "string" ? msg.url : "";
@@ -2464,16 +3097,30 @@ async function handleMessage(msg, sender) {
       return { ok: false, error: "incognito_blocked" };
     }
     const rawItems = Array.isArray(msg.items) ? msg.items : [];
-    const prepared = rawItems
-      .filter((item) => item && typeof item.url === "string" && /^https?:/i.test(item.url))
-      .map((item) => ({
+    const prepared = [];
+    for (const item of rawItems) {
+      if (!item || typeof item.url !== "string" || !/^https?:/i.test(item.url)) continue;
+      let cookies = "";
+      if (!isAccountLockUrl(item.url)) {
+        const gathered = await gatherCookiesForDownload({
+          cookiesApi: api.cookies,
+          url: item.url,
+          initiatorUrl: item.referrer || tabCtx.url || "",
+          incognito: tabCtx.incognito,
+          cookieStoreId: tabCtx.cookieStoreId,
+        });
+        cookies = gathered.cookies || "";
+      }
+      prepared.push({
         url: item.url,
         filename: item.filename || filenameFromUrl(item.url),
         referrer: item.referrer || tabCtx.url || "",
+        cookies: cookies || undefined,
         tabId: tabId >= 0 ? tabId : undefined,
         incognito: tabCtx.incognito,
         silentAdd: true,
-      }));
+      });
+    }
 
     const chunks = chunkBatchItems(prepared, MAX_BATCH_CHUNK_BYTES);
     let sent = 0;
@@ -2484,8 +3131,9 @@ async function handleMessage(msg, sender) {
         type: "captureBatch",
         items: chunk,
       });
-      if (reply && reply.ok) {
-        accepted += chunk.length;
+      if (reply && reply.ok && reply.accepted) {
+        const count = typeof reply.acceptedCount === "number" ? reply.acceptedCount : chunk.length;
+        accepted += count;
       }
     }
     return { ok: accepted > 0, sent, accepted, chunks: chunks.length };

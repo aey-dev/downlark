@@ -13,12 +13,30 @@ import {
   isSubtitleUrl,
   isValidM3u8Body,
   mediaKindFor,
+  qualityLabelFromUrl,
   rawFilenameFromUrl,
   requestVerdict,
 } from "../shared/rules.js";
 
+const SESSION_MEDIA_KEY = "mdmSessionTabMedia";
+
 function utf8ByteLen(text) {
   return new TextEncoder().encode(String(text || "")).byteLength;
+}
+
+function parseHlsBestQuality(body) {
+  if (!body || typeof body !== "string") return "";
+  let bestHeight = 0;
+  const lines = body.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
+    const m = line.match(/RESOLUTION=\d+x(\d+)/i);
+    if (m) {
+      const h = Number(m[1]);
+      if (Number.isFinite(h) && h > bestHeight) bestHeight = h;
+    }
+  }
+  return bestHeight > 0 ? `${bestHeight}p` : "";
 }
 
 export class PlaylistCache {
@@ -83,12 +101,97 @@ export class PlaylistCache {
 }
 
 export class MediaSniffer {
-  constructor({ holdMs = PLAYLIST_HOLD_MS } = {}) {
+  constructor({ holdMs = PLAYLIST_HOLD_MS, sessionStorage = null, onChange = null } = {}) {
     this.holdMs = holdMs;
+    this.sessionStorage = sessionStorage;
+    this.onChange = typeof onChange === "function" ? onChange : null;
     this.clearTabFilter = new ClearTabFilter();
     this.playlists = new PlaylistCache();
     this.tabs = new Map();
     this.heldTimers = new Map();
+    this.persistTimer = null;
+  }
+
+  notifyChange(tabId) {
+    if (this.onChange) {
+      try {
+        this.onChange(tabId, this.getTabMediaCount(tabId));
+      } catch {
+        // Ignore badge listener error.
+      }
+    }
+    this.schedulePersist();
+  }
+
+  getTabMediaCount(tabId) {
+    const bucket = this.tabs.get(tabId);
+    return bucket ? bucket.media.size : 0;
+  }
+
+  schedulePersist() {
+    if (!this.sessionStorage || typeof this.sessionStorage.set !== "function") return;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.persistToSession().catch(() => {});
+    }, 300);
+  }
+
+  async persistToSession() {
+    if (!this.sessionStorage || typeof this.sessionStorage.set !== "function") return;
+    const serialized = {};
+    for (const [tabId, bucket] of this.tabs) {
+      if (bucket.media.size === 0) continue;
+      serialized[String(tabId)] = Array.from(bucket.media.values()).slice(-50).map((m) => ({
+        url: m.url,
+        filename: m.filename,
+        mediaKind: m.mediaKind,
+        contentType: m.contentType,
+        fileSize: m.fileSize || null,
+        qualityLabel: m.qualityLabel || "",
+        hasManifest: Boolean(m.hasManifest),
+        referrer: m.referrer || "",
+        detectedAt: m.detectedAt,
+        updatedAt: m.updatedAt,
+      }));
+    }
+    try {
+      await this.sessionStorage.set({ [SESSION_MEDIA_KEY]: serialized });
+    } catch {
+      // Session storage may be unavailable on older browsers.
+    }
+  }
+
+  async hydrateFromSession() {
+    if (!this.sessionStorage || typeof this.sessionStorage.get !== "function") return;
+    try {
+      const stored = await this.sessionStorage.get(SESSION_MEDIA_KEY);
+      const data = stored && stored[SESSION_MEDIA_KEY];
+      if (!data || typeof data !== "object") return;
+      for (const [tabKey, list] of Object.entries(data)) {
+        const tabId = Number(tabKey);
+        if (!Number.isInteger(tabId) || tabId < 0 || !Array.isArray(list)) continue;
+        const bucket = this.ensureTab(tabId);
+        for (const item of list) {
+          if (!item || typeof item.url !== "string" || bucket.media.has(item.url)) continue;
+          bucket.media.set(item.url, {
+            url: item.url,
+            filename: item.filename || rawFilenameFromUrl(item.url) || "video.mp4",
+            mediaKind: item.mediaKind || "video",
+            contentType: item.contentType || "",
+            fileSize: item.fileSize || null,
+            qualityLabel: item.qualityLabel || qualityLabelFromUrl(item.url),
+            hasManifest: Boolean(item.hasManifest),
+            manifestBody: null,
+            referrer: item.referrer || "",
+            detectedAt: item.detectedAt || Date.now(),
+            updatedAt: item.updatedAt || Date.now(),
+          });
+        }
+      }
+    } catch {
+      // Ignore hydration errors.
+    }
   }
 
   ensureTab(tabId) {
@@ -110,15 +213,31 @@ export class MediaSniffer {
     return true;
   }
 
-  clearTab(tabId) {
-    this.tabs.delete(tabId);
+  clearMedia(tabId) {
+    const bucket = this.tabs.get(tabId);
+    if (bucket) {
+      bucket.media.clear();
+    }
     this.playlists.clearTab(tabId);
-    for (const [key, timer] of this.heldTimers) {
+    for (const [key, held] of this.heldTimers) {
       if (key.startsWith(`${tabId}\0`)) {
-        clearTimeout(timer);
+        clearTimeout(held.timer);
         this.heldTimers.delete(key);
       }
     }
+    this.notifyChange(tabId);
+  }
+
+  clearTab(tabId) {
+    this.tabs.delete(tabId);
+    this.playlists.clearTab(tabId);
+    for (const [key, held] of this.heldTimers) {
+      if (key.startsWith(`${tabId}\0`)) {
+        clearTimeout(held.timer);
+        this.heldTimers.delete(key);
+      }
+    }
+    this.notifyChange(tabId);
   }
 
   forgetTab(tabId) {
@@ -129,30 +248,39 @@ export class MediaSniffer {
   recordPlaylistBody(tabId, url, body) {
     if (!this.playlists.set(tabId, url, body)) return false;
     const key = PlaylistCache.makeKey(tabId, url);
+    let heldMeta = null;
     const held = this.heldTimers.get(key);
     if (held) {
-      clearTimeout(held);
+      clearTimeout(held.timer);
+      heldMeta = held.entry || null;
       this.heldTimers.delete(key);
     }
+    const quality = parseHlsBestQuality(body) || (heldMeta && heldMeta.qualityLabel) || qualityLabelFromUrl(url);
     const bucket = this.ensureTab(tabId);
     const existing = bucket.media.get(url);
     if (existing) {
       existing.hasManifest = true;
       existing.manifestBody = body;
+      if (quality) existing.qualityLabel = quality;
+      if (!existing.referrer && heldMeta && heldMeta.referrer) existing.referrer = heldMeta.referrer;
+      if (!existing.fileSize && heldMeta && heldMeta.fileSize) existing.fileSize = heldMeta.fileSize;
       existing.updatedAt = Date.now();
     } else {
       bucket.media.set(url, {
         url,
-        filename: rawFilenameFromUrl(url) || "playlist.m3u8",
+        filename: (heldMeta && heldMeta.filename) || rawFilenameFromUrl(url) || "playlist.m3u8",
         mediaKind: "hls",
-        contentType: "application/vnd.apple.mpegurl",
+        contentType: (heldMeta && heldMeta.contentType) || "application/vnd.apple.mpegurl",
+        fileSize: (heldMeta && heldMeta.fileSize) || null,
+        qualityLabel: quality,
         hasManifest: true,
         manifestBody: body,
-        referrer: "",
-        detectedAt: Date.now(),
+        referrer: (heldMeta && heldMeta.referrer) || "",
+        detectedAt: (heldMeta && heldMeta.detectedAt) || Date.now(),
         updatedAt: Date.now(),
       });
     }
+    this.notifyChange(tabId);
     return true;
   }
 
@@ -173,7 +301,7 @@ export class MediaSniffer {
 
     bucket.subtitleBytes += delta;
     bucket.subtitles.set(key, {
-      label: String(track.label || track.lang || "Altyazı"),
+      label: String(track.label || track.lang || "Subtitle"),
       lang: String(track.lang || ""),
       url,
       vtt,
@@ -186,11 +314,12 @@ export class MediaSniffer {
     if (!details || typeof details.tabId !== "number" || details.tabId < 0) return false;
     const contentType = headerValue(details.responseHeaders, "content-type");
     const sizeHeader = headerValue(details.responseHeaders, "content-length");
+    const contentRange = headerValue(details.responseHeaders, "content-range");
     const fileSize = sizeHeader ? Number(sizeHeader) : null;
 
     if (isSubtitleUrl(details.url, contentType)) {
       this.recordSubtitle(details.tabId, {
-        label: rawFilenameFromUrl(details.url) || "Altyazı",
+        label: rawFilenameFromUrl(details.url) || "Subtitle",
         lang: "",
         url: details.url,
         vtt: null,
@@ -204,6 +333,7 @@ export class MediaSniffer {
       resourceType: details.type,
       method: details.method,
       statusCode: details.statusCode,
+      contentRange,
     })) {
       return false;
     }
@@ -216,6 +346,7 @@ export class MediaSniffer {
       mediaKind: kind,
       contentType: contentType.split(";")[0].trim().toLowerCase(),
       fileSize: Number.isFinite(fileSize) && fileSize > 0 ? fileSize : null,
+      qualityLabel: parseHlsBestQuality(cachedBody) || qualityLabelFromUrl(details.url),
       hasManifest: Boolean(cachedBody),
       manifestBody: cachedBody || null,
       referrer: details.originUrl || details.documentUrl || details.initiator || "",
@@ -226,15 +357,21 @@ export class MediaSniffer {
     const commit = () => {
       const bucket = this.ensureTab(details.tabId);
       const prev = bucket.media.get(details.url);
-      if (prev && prev.manifestBody && !entry.manifestBody) {
-        entry.manifestBody = prev.manifestBody;
-        entry.hasManifest = true;
+      if (prev) {
+        if (prev.manifestBody && !entry.manifestBody) {
+          entry.manifestBody = prev.manifestBody;
+          entry.hasManifest = true;
+        }
+        if (!entry.referrer && prev.referrer) entry.referrer = prev.referrer;
+        if (!entry.fileSize && prev.fileSize) entry.fileSize = prev.fileSize;
+        if (!entry.qualityLabel && prev.qualityLabel) entry.qualityLabel = prev.qualityLabel;
       }
       bucket.media.set(details.url, entry);
       if (bucket.media.size > 100) {
         const oldest = bucket.media.keys().next().value;
         bucket.media.delete(oldest);
       }
+      this.notifyChange(details.tabId);
     };
 
     if (holdForBody && kind === "hls" && !cachedBody) {
@@ -244,7 +381,7 @@ export class MediaSniffer {
           this.heldTimers.delete(key);
           commit();
         }, this.holdMs);
-        this.heldTimers.set(key, timer);
+        this.heldTimers.set(key, { timer, entry });
       }
       return true;
     }
@@ -330,6 +467,7 @@ export class MediaSniffer {
         mediaKind: m.mediaKind,
         contentType: m.contentType,
         fileSize: m.fileSize || null,
+        qualityLabel: m.qualityLabel || "",
         hasManifest: Boolean(m.manifestBody || this.playlists.get(tabId, m.url)),
         referrer: m.referrer || "",
         subtitleCount: subtitles.length,

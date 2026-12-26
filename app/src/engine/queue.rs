@@ -60,6 +60,7 @@ pub struct QueueManager {
     client: Mutex<Client>,
     global_limiter: Arc<GcraLimiter>,
     queue_limiters: Mutex<HashMap<String, Arc<GcraLimiter>>>,
+    job_limiters: Mutex<HashMap<String, Arc<GcraLimiter>>>,
     memory_budget: Arc<MemoryBudget>,
     host_limits: Arc<Mutex<HostLimits>>,
     sensitive_headers: Arc<SensitiveHeaders>,
@@ -76,6 +77,8 @@ pub struct QueueManager {
     clipboard_flag: Mutex<Option<Arc<AtomicBool>>>,
     scheduler_notify: Arc<Notify>,
     scheduler_started: AtomicBool,
+    busy_monitor_started: AtomicBool,
+    busy_monitor_notify: Arc<Notify>,
     pending_power: Arc<Mutex<Option<(String, u64)>>>,
     shake_pending: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
@@ -136,6 +139,14 @@ impl QueueManager {
                 }
             }
         }
+        let mut job_limiters = HashMap::new();
+        if let Ok(saved_dls) = store.list_downloads() {
+            for d in saved_dls {
+                if d.speed_limit_bps > 0 {
+                    job_limiters.insert(d.id, GcraLimiter::new(d.speed_limit_bps));
+                }
+            }
+        }
 
         let mgr = Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
@@ -145,6 +156,7 @@ impl QueueManager {
             client: Mutex::new(client),
             global_limiter: GcraLimiter::new(init_rate),
             queue_limiters: Mutex::new(queue_limiters),
+            job_limiters: Mutex::new(job_limiters),
             memory_budget: MemoryBudget::new(budget_bytes.max(DEFAULT_MEMORY_BUDGET.min(budget_bytes))),
             host_limits: Arc::new(Mutex::new(host_limits)),
             sensitive_headers: Arc::new(SensitiveHeaders::new()),
@@ -161,6 +173,8 @@ impl QueueManager {
             clipboard_flag: Mutex::new(None),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_started: AtomicBool::new(false),
+            busy_monitor_started: AtomicBool::new(false),
+            busy_monitor_notify: Arc::new(Notify::new()),
             pending_power: Arc::new(Mutex::new(None)),
             shake_pending: Arc::new(AtomicBool::new(false)),
             runtime,
@@ -213,6 +227,7 @@ impl QueueManager {
             hold_to_capture: s.hold_to_capture,
             excluded_sites: s.excluded_sites.clone(),
             allow_incognito: s.allow_incognito_capture,
+            language: Some(s.language.clone()),
         }
     }
 
@@ -292,16 +307,52 @@ impl QueueManager {
         let settings = self.settings.lock().clone();
         let store_c = self.store.clone();
         let ram_auth = request.authorization.clone();
-        let dest_dir = self.resolve_category_dir(&request, &settings, probed.filename.as_deref()).await;
+        let (matched_cat, dest_dir) = self
+            .resolve_category_dir(&request, &settings, probed.filename.as_deref())
+            .await;
+        let mut req = request;
+        if req.category_id.is_none() {
+            req.category_id = matched_cat;
+        }
+        let qid_for_item = req.queue_id.clone().unwrap_or_else(|| "default".into());
+        let is_incognito = req.incognito;
+        let ram_cookies = if is_incognito { req.cookies.clone() } else { None };
+        let ram_final_cookies = req.final_url_cookies.clone();
+        let ram_custom_hdrs = req.custom_headers.clone();
         let record = tokio::task::spawn_blocking(move || {
             let db = store_c.lock();
-            prepare_record_with_dir(&db, &settings, request, &probed, Path::new(&dest_dir))
+            let r = prepare_record_with_dir(&db, &settings, req, &probed, Path::new(&dest_dir))?;
+            let pos = db
+                .list_queue_items(&qid_for_item)
+                .map(|v| v.len() as i64)
+                .unwrap_or(0);
+            let _ = db.upsert_queue_item(&QueueItemRecord {
+                queue_id: qid_for_item,
+                download_id: r.id.clone(),
+                position: pos,
+                state: "pending".into(),
+            });
+            Ok::<DownloadRecord, EngineError>(r)
         })
         .await
         .map_err(|e| EngineError::Message(e.to_string()))??;
 
         if let Some(auth) = ram_auth {
             self.sensitive_headers.set(record.id.clone(), auth);
+        }
+        if let Some(ck) = ram_cookies {
+            self.sensitive_headers.set_cookies(record.id.clone(), ck);
+        }
+        if let Some(fck) = ram_final_cookies {
+            self.sensitive_headers.set_final_cookies(record.id.clone(), fck);
+        }
+        if !ram_custom_hdrs.is_empty() {
+            self.sensitive_headers.set_custom_headers(record.id.clone(), ram_custom_hdrs);
+        }
+        if record.speed_limit_bps > 0 {
+            self.job_limiters
+                .lock()
+                .insert(record.id.clone(), GcraLimiter::new(record.speed_limit_bps));
         }
         self.refresh_summary_counters();
         self.emit_snapshot();
@@ -341,13 +392,40 @@ impl QueueManager {
             .filter(|s| !s.trim().is_empty())
             .map(filename::sanitize_filename)
             .unwrap_or_else(|| filename::filename_from_url(&url));
-        let dest_dir = self
+
+        // Enforce duplicate_strategy = "skip" early before creating a new DB entry.
+        if settings.duplicate_strategy.eq_ignore_ascii_case("skip") {
+            let store_c = self.store.clone();
+            let u_c = url.clone();
+            let f_c = guessed_name.clone();
+            let existing = tokio::task::spawn_blocking(move || {
+                store_c
+                    .lock()
+                    .find_duplicates(&u_c, &f_c, request.file_size_hint, None)
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(dup) = existing {
+                return Ok(dup.to_view(0, None));
+            }
+        }
+
+        let (matched_cat, dest_dir) = self
             .resolve_category_dir(&request, &settings, Some(&guessed_name))
             .await;
 
         let now = chrono::Utc::now().timestamp();
         let id = uuid::Uuid::new_v4().to_string();
         let ram_auth = request.authorization.clone();
+        let ram_cookies = if request.incognito {
+            request.cookies.clone()
+        } else {
+            None
+        };
+        let ram_final_cookies = request.final_url_cookies.clone();
         let final_url = request
             .final_url
             .clone()
@@ -363,6 +441,36 @@ impl QueueManager {
             .connections
             .unwrap_or(settings.connections)
             .clamp(1, 16);
+        let safe_headers: Vec<(String, String)> = request
+            .custom_headers
+            .iter()
+            .filter(|(k, _)| {
+                let l = k.trim().to_ascii_lowercase();
+                !l.is_empty() && l != "authorization" && l != "cookie" && l != "proxy-authorization"
+            })
+            .cloned()
+            .collect();
+        let custom_headers_json = if safe_headers.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&safe_headers).ok()
+        };
+        let subtitles_json = if request.subtitles.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&request.subtitles).ok()
+        };
+        let media_meta_json = request.media_meta_json.clone().or_else(|| {
+            if request.media_kind.is_some() || request.manifest_body.is_some() {
+                serde_json::to_string(&serde_json::json!({
+                    "mediaKind": request.media_kind,
+                }))
+                .ok()
+            } else {
+                None
+            }
+        });
+        let category_id = request.category_id.clone().or(matched_cat);
 
         let record = DownloadRecord {
             id: id.clone(),
@@ -386,7 +494,7 @@ impl QueueManager {
             user_agent: request.user_agent.clone(),
             created_at: now,
             updated_at: now,
-            category_id: request.category_id.clone(),
+            category_id,
             queue_id: Some(queue_id.clone()),
             expected_checksum: request.expected_checksum.clone(),
             source_url: request.source_url.clone(),
@@ -395,10 +503,31 @@ impl QueueManager {
             server_mtime: None,
             content_encoding: None,
             content_type: request.content_type.clone(),
+            speed_limit_bps: request.speed_limit_bps,
+            custom_headers_json,
+            whole_file_md5: None,
+            completed_at: None,
+            media_meta_json,
+            subtitles_json,
         };
 
         if let Some(auth) = ram_auth {
             self.sensitive_headers.set(id.clone(), auth);
+        }
+        if let Some(ck) = ram_cookies {
+            self.sensitive_headers.set_cookies(id.clone(), ck);
+        }
+        if let Some(fck) = ram_final_cookies {
+            self.sensitive_headers.set_final_cookies(id.clone(), fck);
+        }
+        if !safe_headers.is_empty() {
+            self.sensitive_headers
+                .set_custom_headers(id.clone(), safe_headers);
+        }
+        if request.speed_limit_bps > 0 {
+            self.job_limiters
+                .lock()
+                .insert(id.clone(), GcraLimiter::new(request.speed_limit_bps));
         }
         if request.media_kind.is_some() || request.manifest_body.is_some() {
             self.media_hints.lock().insert(
@@ -407,6 +536,7 @@ impl QueueManager {
             );
         }
 
+        let dup_overwrite = settings.duplicate_strategy.eq_ignore_ascii_case("overwrite");
         let store_c = self.store.clone();
         let rec_c = record.clone();
         let qid_c = queue_id.clone();
@@ -414,7 +544,11 @@ impl QueueManager {
         let saved_record = tokio::task::spawn_blocking(move || -> Result<DownloadRecord, EngineError> {
             std::fs::create_dir_all(filename::long_path(Path::new(&dest_dir)))?;
             let db = store_c.lock();
-            let unique = filename::unique_path(Path::new(&dest_dir), &rec_c.filename);
+            let unique = if dup_overwrite {
+                Path::new(&dest_dir).join(&rec_c.filename)
+            } else {
+                filename::unique_path(Path::new(&dest_dir), &rec_c.filename)
+            };
             let mut r = rec_c;
             if let Some(name) = unique.file_name().and_then(|s| s.to_str()) {
                 r.filename = name.to_string();
@@ -514,6 +648,7 @@ impl QueueManager {
             referrer: parsed.referrer,
             user_agent: parsed.user_agent,
             authorization: auth,
+            custom_headers: parsed.headers,
             queue_id,
             dest_dir,
             ..DownloadRequest::default()
@@ -526,9 +661,9 @@ impl QueueManager {
         request: &DownloadRequest,
         settings: &Settings,
         filename_opt: Option<&str>,
-    ) -> String {
+    ) -> (Option<String>, String) {
         if let Some(explicit) = request.dest_dir.as_deref().filter(|d| !d.trim().is_empty()) {
-            return explicit.to_string();
+            return (request.category_id.clone(), explicit.to_string());
         }
         let store_c = self.store.clone();
         let cats = tokio::task::spawn_blocking(move || store_c.lock().list_categories())
@@ -564,13 +699,16 @@ impl QueueManager {
             if !rule.folder.trim().is_empty() {
                 let base = Path::new(&settings.download_dir);
                 let p = Path::new(&rule.folder);
-                if p.is_absolute() {
-                    return rule.folder.clone();
-                }
-                return base.join(p).to_string_lossy().into_owned();
+                let dir = if p.is_absolute() {
+                    rule.folder.clone()
+                } else {
+                    base.join(p).to_string_lossy().into_owned()
+                };
+                return (Some(rule.id.clone()), dir);
             }
+            return (Some(rule.id.clone()), settings.download_dir.clone());
         }
-        settings.download_dir.clone()
+        (request.category_id.clone(), settings.download_dir.clone())
     }
 
     pub async fn pause(&self, id: &str) -> Result<(), EngineError> {
@@ -682,6 +820,91 @@ impl QueueManager {
         self.pump().await
     }
 
+    pub async fn retry_all_failed(self: &Arc<Self>) -> Result<u32, EngineError> {
+        let store_c = self.store.clone();
+        let count = tokio::task::spawn_blocking(move || -> Result<u32, EngineError> {
+            let db = store_c.lock();
+            let ids = db.ids_with_status("error")?;
+            let mut n = 0u32;
+            for id in ids {
+                let _ = db.set_status(&id, "queued", None);
+                n += 1;
+            }
+            Ok(n)
+        })
+        .await
+        .map_err(|e| EngineError::Message(e.to_string()))??;
+        if count > 0 {
+            self.refresh_summary_counters();
+            self.emit_snapshot();
+            self.pump().await?;
+        }
+        Ok(count)
+    }
+
+    pub async fn pause_queue(self: &Arc<Self>, queue_id: &str) -> Result<(), EngineError> {
+        let target = queue_id.to_string();
+        let active_ids: Vec<(String, Arc<JobControl>)> = {
+            let db = self.store.lock();
+            let jobs = self.jobs.lock();
+            jobs.iter()
+                .filter_map(|(id, j)| {
+                    let qid = db
+                        .get_download(id)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.queue_id)
+                        .unwrap_or_else(|| "default".into());
+                    if qid == target {
+                        Some((id.clone(), j.control.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for (_, ctrl) in active_ids {
+            ctrl.request_pause();
+        }
+        let store_c = self.store.clone();
+        let qid_c = target;
+        tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+            let db = store_c.lock();
+            for id in db.queued_records_for_queue(&qid_c)? {
+                let _ = db.set_status(&id, "paused", None);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| EngineError::Message(e.to_string()))??;
+        self.refresh_summary_counters();
+        self.emit_snapshot();
+        Ok(())
+    }
+
+    pub async fn resume_queue(self: &Arc<Self>, queue_id: &str) -> Result<(), EngineError> {
+        let qid_c = queue_id.to_string();
+        let store_c = self.store.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+            let db = store_c.lock();
+            let ids = db.ids_with_statuses(&["paused", "error"])?;
+            for id in ids {
+                if let Some(rec) = db.get_download(&id)? {
+                    let qid = rec.queue_id.as_deref().unwrap_or("default");
+                    if qid == qid_c {
+                        let _ = db.set_status(&id, "queued", None);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| EngineError::Message(e.to_string()))??;
+        self.refresh_summary_counters();
+        self.emit_snapshot();
+        self.pump().await
+    }
+
     pub fn clear_completed(&self) -> Result<u32, EngineError> {
         let removed = {
             let store = self.store.lock();
@@ -697,6 +920,7 @@ impl QueueManager {
         if let Some(control) = maybe_ctrl {
             control.request_cancel();
             self.await_job_exit(id).await;
+            self.job_limiters.lock().remove(id);
             self.refresh_summary_counters();
             self.emit_snapshot();
             self.pump_sync();
@@ -704,19 +928,28 @@ impl QueueManager {
         }
         let store_c = self.store.clone();
         let id_c = id.to_string();
-        let dest = tokio::task::spawn_blocking(move || -> Result<Option<String>, EngineError> {
-            let db = store_c.lock();
-            let dest = db.get_download(&id_c)?.map(|r| r.dest_path);
-            db.clear_cookies_for_download(&id_c)?;
-            db.set_status(&id_c, "cancelled", None)?;
-            Ok(dest)
-        })
-        .await
-        .map_err(|e| EngineError::Message(e.to_string()))??;
+        let (status, dest) =
+            tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>), EngineError> {
+                let db = store_c.lock();
+                let rec = db.get_download(&id_c)?;
+                let status = rec.as_ref().map(|r| r.status.clone());
+                let dest = rec.map(|r| r.dest_path);
+                db.clear_cookies_for_download(&id_c)?;
+                if status.as_deref() != Some("completed") {
+                    db.set_status(&id_c, "cancelled", None)?;
+                }
+                Ok((status, dest))
+            })
+            .await
+            .map_err(|e| EngineError::Message(e.to_string()))??;
         self.sensitive_headers.remove(id);
         self.media_hints.lock().remove(id);
-        if let Some(path) = dest {
-            let _ = std::fs::remove_file(filename::long_path(Path::new(&path)));
+        self.job_limiters.lock().remove(id);
+        // Never delete a completed file during cancel/remove!
+        if status.as_deref() != Some("completed") {
+            if let Some(path) = dest {
+                let _ = std::fs::remove_file(filename::long_path(Path::new(&path)));
+            }
         }
         self.refresh_summary_counters();
         self.emit_snapshot();
@@ -724,6 +957,7 @@ impl QueueManager {
         Ok(())
     }
 
+    /// Removes a download entry from the list; preserves COMPLETED files on disk.
     pub async fn remove(self: &Arc<Self>, id: &str) -> Result<(), EngineError> {
         self.cancel(id).await?;
         let store_c = self.store.clone();
@@ -736,16 +970,290 @@ impl QueueManager {
         Ok(())
     }
 
-    pub fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
+    /// Removes a download entry from the list AND explicitly deletes its file from disk (including completed files).
+    pub async fn delete_from_disk(self: &Arc<Self>, id: &str) -> Result<(), EngineError> {
+        let maybe_ctrl = self.jobs.lock().get(id).map(|j| j.control.clone());
+        if let Some(control) = maybe_ctrl {
+            control.request_cancel();
+            self.await_job_exit(id).await;
+        }
+        let store_c = self.store.clone();
+        let id_c = id.to_string();
+        let dest = tokio::task::spawn_blocking(move || -> Result<Option<String>, EngineError> {
+            let db = store_c.lock();
+            let dest = db.get_download(&id_c)?.map(|r| r.dest_path);
+            db.delete_download(&id_c)?;
+            Ok(dest)
+        })
+        .await
+        .map_err(|e| EngineError::Message(e.to_string()))??;
+        self.sensitive_headers.remove(id);
+        self.media_hints.lock().remove(id);
+        self.job_limiters.lock().remove(id);
+        if let Some(path) = dest {
+            let _ = std::fs::remove_file(filename::long_path(Path::new(&path)));
+        }
+        self.refresh_summary_counters();
+        self.emit_snapshot();
+        self.pump_sync();
+        Ok(())
+    }
+
+    pub fn set_download_speed_limit(&self, id: &str, bps: u64) -> Result<(), EngineError> {
+        let db = self.store.lock();
+        if let Some(rec) = db.get_download(id)? {
+            db.update_download_metadata(
+                id,
+                rec.queue_id.as_deref(),
+                rec.category_id.as_deref(),
+                rec.priority,
+                rec.connections,
+                bps,
+                rec.expected_checksum.as_deref(),
+            )?;
+        }
+        drop(db);
+        let mut lims = self.job_limiters.lock();
+        if bps > 0 {
+            lims.entry(id.to_string())
+                .and_modify(|l| l.set_rate(bps))
+                .or_insert_with(|| GcraLimiter::new(bps));
+        } else if let Some(l) = lims.get(id) {
+            l.set_rate(0);
+        }
+        drop(lims);
+        self.emit_snapshot();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_download_settings(
+        &self,
+        id: &str,
+        queue_id: Option<&str>,
+        category_id: Option<&str>,
+        priority: i32,
+        connections: u32,
+        speed_limit_bps: u64,
+        expected_checksum: Option<&str>,
+    ) -> Result<(), EngineError> {
+        self.store.lock().update_download_metadata(
+            id,
+            queue_id,
+            category_id,
+            priority,
+            connections,
+            speed_limit_bps,
+            expected_checksum,
+        )?;
+        let mut lims = self.job_limiters.lock();
+        if speed_limit_bps > 0 {
+            lims.entry(id.to_string())
+                .and_modify(|l| l.set_rate(speed_limit_bps))
+                .or_insert_with(|| GcraLimiter::new(speed_limit_bps));
+        } else if let Some(l) = lims.get(id) {
+            l.set_rate(0);
+        }
+        drop(lims);
+        self.emit_snapshot();
+        Ok(())
+    }
+
+    pub fn provide_credentials(
+        &self,
+        id: &str,
+        username: &str,
+        password: &str,
+        is_proxy: bool,
+    ) {
+        let header = super::auth::basic_auth_header(username, password);
+        self.sensitive_headers.set_credentials(
+            id.to_string(),
+            username.to_string(),
+            password.to_string(),
+            is_proxy,
+        );
+        if is_proxy {
+            self.sensitive_headers.set_proxy_auth(id.to_string(), header);
+        } else {
+            self.sensitive_headers.set(id.to_string(), header);
+        }
+    }
+
+    pub fn list_host_limits(&self) -> Result<Vec<super::persist::HostLimitRecord>, EngineError> {
+        self.store.lock().list_host_limits()
+    }
+
+    pub fn reset_host_limit(&self, host: &str) -> Result<(), EngineError> {
+        self.store.lock().delete_host_limit(host)?;
+        self.host_limits.lock().import_records(
+            self.store
+                .lock()
+                .list_host_limits()?
+                .into_iter()
+                .map(|r| super::retry::HostLimitRecord {
+                    host: r.host,
+                    max_connections: r.max_connections,
+                    few_requests: r.few_requests,
+                    updated_at: r.updated_at,
+                })
+                .collect(),
+        );
+        Ok(())
+    }
+
+    pub fn reset_all_host_limits(&self) -> Result<(), EngineError> {
+        self.store.lock().clear_host_limits()?;
+        self.host_limits.lock().import_records(Vec::new());
+        Ok(())
+    }
+
+    pub fn maintain_db(&self) -> Result<String, EngineError> {
+        self.store.lock().maintain_db()
+    }
+
+    pub fn detect_tools_status(&self) -> Vec<(String, Option<super::external::ToolInfo>)> {
+        let s = self.settings.lock().clone();
+        let managed = super::managed_tools_dir();
+        let custom_opt = |p: &str| {
+            let t = p.trim();
+            (!t.is_empty()).then(|| Path::new(t).to_path_buf())
+        };
+        let specs = [
+            ("ffmpeg", super::external::ToolKind::Ffmpeg, custom_opt(&s.custom_ffmpeg_path)),
+            ("yt-dlp", super::external::ToolKind::YtDlp, custom_opt(&s.custom_ytdlp_path)),
+            ("deno", super::external::ToolKind::Deno, custom_opt(&s.custom_deno_path)),
+        ];
+        let mut results = Vec::new();
+        let db = self.store.lock();
+        for (name, kind, custom) in specs {
+            let cached: Vec<super::external::ToolInfo> = db
+                .get_tool_cache(name)
+                .ok()
+                .flatten()
+                .map(|c| {
+                    vec![super::external::ToolInfo {
+                        path: std::path::PathBuf::from(c.path),
+                        origin: match c.origin.as_str() {
+                            "custom" => super::external::ToolOrigin::Custom,
+                            "managed" => super::external::ToolOrigin::Managed,
+                            _ => super::external::ToolOrigin::System,
+                        },
+                        size: c.size,
+                        mtime: c.mtime,
+                        version: (!c.version.is_empty()).then_some(c.version),
+                    }]
+                })
+                .unwrap_or_default();
+            let found = super::external::find_tool(
+                kind,
+                custom.as_deref(),
+                managed.as_deref(),
+                &cached,
+            )
+            .map(|mut info| {
+                if info.version.is_none() {
+                    info.version = super::external::probe_tool_version(kind, &info.path);
+                    let origin_str = match info.origin {
+                        super::external::ToolOrigin::Custom => "custom",
+                        super::external::ToolOrigin::Managed => "managed",
+                        super::external::ToolOrigin::System => "system",
+                    };
+                    let _ = db.upsert_tool_cache(&super::persist::ToolCacheRecord {
+                        name: name.to_string(),
+                        path: info.path.to_string_lossy().into_owned(),
+                        origin: origin_str.to_string(),
+                        size: info.size,
+                        mtime: info.mtime,
+                        version: info.version.clone().unwrap_or_default(),
+                        is_custom: info.origin == super::external::ToolOrigin::Custom,
+                    });
+                }
+                info
+            });
+            results.push((name.to_string(), found));
+        }
+        results
+    }
+
+    pub async fn inspect_media_url(
+        &self,
+        url: &str,
+        media_kind: Option<&str>,
+    ) -> Result<super::media::MediaInspection, EngineError> {
+        let client = self.client.lock().clone();
+        let resp = client.get(url).send().await?;
+        let text = resp.text().await?;
+        let lower = url.to_ascii_lowercase();
+        let is_dash = media_kind.is_some_and(|k| k.eq_ignore_ascii_case("dash"))
+            || lower.contains(".mpd")
+            || text.trim_start().starts_with("<MPD");
+        if is_dash {
+            super::media::inspect_dash_manifest(&text, url)
+                .map_err(|e| EngineError::Message(e.to_string()))
+        } else {
+            super::media::inspect_hls_manifest(&text, url)
+                .map_err(|e| EngineError::Message(e.to_string()))
+        }
+    }
+
+    pub async fn compute_file_hashes(
+        &self,
+        id: &str,
+    ) -> Result<(String, String, String), EngineError> {
+        let store_c = self.store.clone();
+        let id_c = id.to_string();
+        let path_str = tokio::task::spawn_blocking(move || {
+            store_c
+                .lock()
+                .get_download(&id_c)
+                .ok()
+                .flatten()
+                .map(|r| r.dest_path)
+        })
+        .await
+        .map_err(|e| EngineError::Message(e.to_string()))?
+        .ok_or_else(|| EngineError::Message("İndirme bulunamadı".into()))?;
+
+        tokio::task::spawn_blocking(move || -> Result<(String, String, String), EngineError> {
+            use std::io::Read;
+            use sha2::Digest;
+            let mut file = std::fs::File::open(filename::long_path(Path::new(&path_str)))?;
+            let mut sha256 = sha2::Sha256::new();
+            let mut md5_ctx = super::checksum::Md5::new();
+            let mut sha1_ctx = super::checksum::Sha1::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                sha256.update(&buf[..n]);
+                md5_ctx.update(&buf[..n]);
+                sha1_ctx.update(&buf[..n]);
+            }
+            Ok((
+                hex::encode(sha256.finalize()),
+                hex::encode(sha1_ctx.finalize()),
+                hex::encode(md5_ctx.finalize()),
+            ))
+        })
+        .await
+        .map_err(|e| EngineError::Message(e.to_string()))?
+    }
+
+    pub fn update_settings(self: &Arc<Self>, settings: Settings) -> Result<Settings, EngineError> {
         let next = settings.clamped();
         let proxy_changed;
         let http1_changed;
         let timeout_changed;
+        let conc_increased;
         {
             let prev = self.settings.lock();
             proxy_changed = prev.proxy_url != next.proxy_url;
             http1_changed = prev.http1_only != next.http1_only;
             timeout_changed = prev.read_timeout_secs != next.read_timeout_secs;
+            conc_increased = next.max_concurrent > prev.max_concurrent;
         }
         if proxy_changed || http1_changed || timeout_changed {
             let proxy = if next.proxy_url.trim().is_empty() {
@@ -771,7 +1279,12 @@ impl QueueManager {
             flag.store(next.clipboard_watch, Ordering::SeqCst);
         }
         *self.settings.lock() = next.clone();
-        self.refresh_summary_counters();
+        self.busy_monitor_notify.notify_waiters();
+        if conc_increased {
+            self.pump_sync();
+        } else {
+            self.refresh_summary_counters();
+        }
         Ok(next)
     }
 
@@ -783,6 +1296,7 @@ impl QueueManager {
         self.store.lock().save_settings(&next)?;
         self.apply_speed_limit_internal(&next.speed_limit_bps, &next.speed_limit_mode);
         *self.settings.lock() = next;
+        self.busy_monitor_notify.notify_waiters();
         self.emit_snapshot();
         Ok(())
     }
@@ -960,6 +1474,11 @@ impl QueueManager {
         .await
         .map_err(EngineError::Message)?;
 
+        let maybe_ctrl = self.jobs.lock().get(id).map(|j| j.control.clone());
+        if let Some(ctrl) = maybe_ctrl {
+            ctrl.request_pause();
+            self.await_job_exit(id).await;
+        }
         if let Some(auth) = authorization {
             self.sensitive_headers.set(id.to_string(), auth);
         }
@@ -969,15 +1488,17 @@ impl QueueManager {
             let final_url = target.final_url.clone();
             let etag = target.etag.clone();
             let lm = target.last_modified.clone();
+            let cookies_c = cookies.clone();
+            let ref_c = referrer.clone();
             tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
                 let db = store_c.lock();
                 let probed = probe::ProbeResult {
-                    final_url,
+                    final_url: final_url.clone(),
                     size: target.total_size.or(rec.total_size),
                     accept_ranges: rec.accept_ranges,
                     filename: None,
-                    etag,
-                    last_modified: lm,
+                    etag: etag.clone(),
+                    last_modified: lm.clone(),
                     content_type: rec.content_type,
                     content_encoding: rec.content_encoding,
                     whole_file_md5: target.whole_file_md5,
@@ -986,6 +1507,14 @@ impl QueueManager {
                     is_browser_check: false,
                 };
                 db.update_probe(&id_c, &probed)?;
+                db.update_refresh_credentials(
+                    &id_c,
+                    &final_url,
+                    cookies_c.as_deref(),
+                    ref_c.as_deref(),
+                    etag.as_deref(),
+                    lm.as_deref(),
+                )?;
                 db.set_status(&id_c, "queued", None)?;
                 Ok(())
             })
@@ -1073,6 +1602,28 @@ impl QueueManager {
         let count = tokio::task::spawn_blocking(move || store_c.lock().import_snapshot_json(&safe_text))
             .await
             .map_err(|e| EngineError::Message(e.to_string()))??;
+        // Reload settings, queue limiters, and scheduler state into RAM after import.
+        let (reloaded_settings, reloaded_queues) = {
+            let db = self.store.lock();
+            (db.load_settings().ok(), db.list_queues().ok())
+        };
+        if let Some(s) = reloaded_settings {
+            let clamped = s.clamped();
+            self.apply_speed_limit_internal(&clamped.speed_limit_bps, &clamped.speed_limit_mode);
+            *self.settings.lock() = clamped;
+        }
+        if let Some(qs) = reloaded_queues {
+            let mut lims = self.queue_limiters.lock();
+            lims.clear();
+            for q in qs {
+                if q.speed_limit_bps > 0 {
+                    lims.insert(q.id, GcraLimiter::new(q.speed_limit_bps));
+                }
+            }
+        }
+        self.scheduler_notify.notify_waiters();
+        self.busy_monitor_notify.notify_waiters();
+        self.refresh_summary_counters();
         self.emit_snapshot();
         Ok(count)
     }
@@ -1086,7 +1637,35 @@ impl QueueManager {
 
     pub fn cancel_power_action(&self) {
         *self.pending_power.lock() = None;
+        let _ = crate::platform::cancel_pending_shutdown();
         self.emit_snapshot();
+    }
+
+    /// Starts a lightweight idle-aware monitor for `speed_limit_mode = "when_busy"`.
+    /// Sleeps indefinitely (`0 Hz`) when no downloads are active or mode != `"when_busy"`.
+    pub fn start_busy_monitor(self: &Arc<Self>) {
+        if self.busy_monitor_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mgr = self.clone();
+        self.runtime.spawn(async move {
+            loop {
+                let active = !mgr.jobs.lock().is_empty();
+                let (mode, bps) = {
+                    let s = mgr.settings.lock();
+                    (s.speed_limit_mode.clone(), s.speed_limit_bps)
+                };
+                if !active || mode != "when_busy" || bps == 0 {
+                    mgr.busy_monitor_notify.notified().await;
+                    continue;
+                }
+                mgr.apply_speed_limit_internal(&bps, &mode);
+                tokio::select! {
+                    _ = mgr.busy_monitor_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+        });
     }
 
     /// Starts the zero-polling (`sleep_until`) scheduler loop for queues & power actions.
@@ -1127,10 +1706,58 @@ impl QueueManager {
                 }
                 match ev.kind {
                     ScheduledEventKind::Start => {
-                        let _ = mgr.resume_all().await;
+                        // Persist stop_pending = true and disable OneTime start-only rules to prevent 30-min spin!
+                        let store_c = mgr.store.clone();
+                        let sched_id = ev.entry_id.clone();
+                        let has_stop = records
+                            .iter()
+                            .find(|r| r.id == sched_id)
+                            .is_some_and(|r| r.stop_hm.as_deref().is_some_and(|s| !s.trim().is_empty()));
+                        let is_one_time = records
+                            .iter()
+                            .find(|r| r.id == sched_id)
+                            .is_some_and(|r| {
+                                r.kind.eq_ignore_ascii_case("onetime")
+                                    || r.kind.eq_ignore_ascii_case("one_time")
+                            });
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let db = store_c.lock();
+                            if has_stop {
+                                let _ = db.set_schedule_stop_pending(&sched_id, true);
+                            } else if is_one_time {
+                                let _ = db.set_schedule_enabled(&sched_id, false);
+                            }
+                        })
+                        .await;
+                        if ev.queue_id.is_empty() || ev.queue_id == "__all__" {
+                            let _ = mgr.resume_all().await;
+                        } else {
+                            let _ = mgr.resume_queue(&ev.queue_id).await;
+                        }
                     }
                     ScheduledEventKind::Stop => {
-                        let _ = mgr.pause_all().await;
+                        let store_c = mgr.store.clone();
+                        let sched_id = ev.entry_id.clone();
+                        let is_one_time = records
+                            .iter()
+                            .find(|r| r.id == sched_id)
+                            .is_some_and(|r| {
+                                r.kind.eq_ignore_ascii_case("onetime")
+                                    || r.kind.eq_ignore_ascii_case("one_time")
+                            });
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let db = store_c.lock();
+                            let _ = db.set_schedule_stop_pending(&sched_id, false);
+                            if is_one_time {
+                                let _ = db.set_schedule_enabled(&sched_id, false);
+                            }
+                        })
+                        .await;
+                        if ev.queue_id.is_empty() || ev.queue_id == "__all__" {
+                            let _ = mgr.pause_all().await;
+                        } else {
+                            let _ = mgr.pause_queue(&ev.queue_id).await;
+                        }
                         if ev.power_action != PowerAction::None {
                             let label = power_action_label(ev.power_action).to_string();
                             let deadline = chrono::Utc::now().timestamp().max(0) as u64
@@ -1212,22 +1839,61 @@ impl QueueManager {
     }
 
     pub fn pump_sync(self: &Arc<Self>) {
-        let max = self.settings.lock().max_concurrent.clamp(1, 8);
+        let global_max = self.settings.lock().max_concurrent.clamp(1, 8);
         loop {
-            let active = self.jobs.lock().len() as u32;
-            if active >= max {
+            let active_total = self.jobs.lock().len() as u32;
+            if active_total >= global_max {
                 break;
             }
             let next_id = {
-                let store = self.store.lock();
-                store.queued_ids().ok().and_then(|ids| ids.into_iter().next())
+                let db = self.store.lock();
+                let queues = db.list_queues().unwrap_or_default();
+                let enabled_queues: HashMap<String, u32> = queues
+                    .into_iter()
+                    .filter(|q| q.enabled)
+                    .map(|q| (q.id, q.max_concurrent.max(1)))
+                    .collect();
+                let active_ids: Vec<String> = self.jobs.lock().keys().cloned().collect();
+                let mut per_queue_active: HashMap<String, u32> = HashMap::new();
+                for aid in &active_ids {
+                    let qid = db
+                        .get_download(aid)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.queue_id)
+                        .unwrap_or_else(|| "default".into());
+                    *per_queue_active.entry(qid).or_insert(0) += 1;
+                }
+                let candidates = db.queued_ids().unwrap_or_default();
+                let mut picked = None;
+                for cid in candidates {
+                    if self.jobs.lock().contains_key(&cid) {
+                        continue;
+                    }
+                    let qid = db
+                        .get_download(&cid)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.queue_id)
+                        .unwrap_or_else(|| "default".into());
+                    if let Some(&q_max) = enabled_queues.get(&qid) {
+                        let q_cur = per_queue_active.get(&qid).copied().unwrap_or(0);
+                        if q_cur < q_max {
+                            picked = Some(cid);
+                            break;
+                        }
+                    } else if qid == "default" {
+                        // Fallback if default queue entry is somehow absent.
+                        picked = Some(cid);
+                        break;
+                    }
+                }
+                picked
             };
             let Some(id) = next_id else { break };
-            if self.jobs.lock().contains_key(&id) {
-                break;
-            }
             self.start_job(id);
         }
+        self.busy_monitor_notify.notify_waiters();
         self.refresh_summary_counters();
     }
 
@@ -1248,6 +1914,9 @@ impl QueueManager {
         let mut limiters = vec![self.global_limiter.clone()];
         if let Some(qlim) = self.queue_limiters.lock().get(&queue_id).cloned() {
             limiters.push(qlim);
+        }
+        if let Some(jlim) = self.job_limiters.lock().get(&id).cloned() {
+            limiters.push(jlim);
         }
 
         let manager = self.clone();
@@ -1328,7 +1997,9 @@ impl QueueManager {
                         if status == "completed" || status == "cancelled" {
                             manager.media_hints.lock().remove(&id_run);
                         }
-                        if status == "completed" && manager.settings.lock().notify_on_complete {
+                        if matches!(status.as_str(), "completed" | "error")
+                            && manager.settings.lock().notify_on_complete
+                        {
                             (manager.on_complete)(view);
                         }
                     }
@@ -1394,14 +2065,20 @@ fn record_to_schedule_entry(rec: &ScheduleRecord) -> Option<ScheduleEntry> {
     let start_hm = rec
         .start_hm
         .as_deref()
-        .and_then(parse_hm)
-        .unwrap_or((0, 0));
+        .and_then(parse_hm);
     let stop_hm = rec.stop_hm.as_deref().and_then(parse_hm);
+    // Skip invalid schedule entries with neither start nor stop time.
+    let effective_start = match (start_hm, stop_hm) {
+        (Some(st), _) => st,
+        (None, Some(_)) if !rec.stop_pending => return None,
+        (None, Some(sp)) => sp,
+        (None, None) => return None,
+    };
     Some(ScheduleEntry {
         id: rec.id.clone(),
         queue_id: rec.queue_id.clone(),
         kind,
-        start_hm,
+        start_hm: effective_start,
         stop_hm,
         days_mask: (rec.days_mask & 0x7F) as u8,
         one_time_ts: rec.one_time_ts,
@@ -1485,6 +2162,12 @@ mod tests {
             server_mtime: None,
             content_encoding: None,
             content_type: None,
+            speed_limit_bps: 0,
+            custom_headers_json: None,
+            whole_file_md5: None,
+            completed_at: None,
+            media_meta_json: None,
+            subtitles_json: None,
         };
         store.insert_download(&rec).unwrap();
         let segs = vec![
@@ -1545,7 +2228,7 @@ mod tests {
             filename: Some("sample.zip".into()),
             ..DownloadRequest::default()
         };
-        let resolved = mgr
+        let (_cat_id, resolved) = mgr
             .resolve_category_dir(&req, &settings, Some("sample.zip"))
             .await;
         assert_eq!(Path::new(&resolved), archives_dir.as_path());

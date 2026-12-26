@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0-beta)"
+        description: "Release tag (e.g. v0.3.0-beta)"
         required: true
         type: string
       prerelease:
@@ -25,7 +25,7 @@ env:
 
 jobs:
   quality-gate:
-    name: Clippy & Tests
+    name: Security, Clippy, Tests & Scripts
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -42,7 +42,6 @@ jobs:
           ) | Where-Object { $_ }
           try {
             Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
-            Write-Host "Excluded from Defender: $($paths -join ', ')"
           } catch {
             Write-Host "::warning::Could not configure Windows Defender exclusions: $_"
           }
@@ -62,10 +61,30 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Quality gate (clippy & tests)
+      - name: Security check
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-check.ps1 -All -SkipGitEmailCheck
+
+      - name: Validate tag matches workspace version
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw "Missing workspace version" }
+          $expected = $Matches[1]
+          $cleanTag = ($tag -replace '^v', '') -replace '-.*$', ''
+          if ($cleanTag -ne $expected) { throw "Tag '$tag' does not match workspace version '$expected'" }
+          Write-Host "Tag/version OK: $tag == $expected"
+
+      - name: Quality gate (clippy, tests, extension, PS syntax)
         shell: pwsh
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --features media -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -75,9 +94,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test extension/tests/extension.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $failed = $false
+          Get-ChildItem -Path scripts -Filter "*.ps1" | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              Write-Host "Syntax error in $($_.Name)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
 
   build-release:
     name: Build & Package Windows Release
+    needs: [quality-gate]
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -94,7 +124,6 @@ jobs:
           ) | Where-Object { $_ }
           try {
             Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
-            Write-Host "Excluded from Defender: $($paths -join ', ')"
           } catch {
             Write-Host "::warning::Could not configure Windows Defender exclusions: $_"
           }
@@ -118,6 +147,15 @@ jobs:
           node extension/build.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Optional AMO Unlisted signing (Firefox)
+        if: env.WEB_EXT_API_KEY != '' && env.WEB_EXT_API_SECRET != ''
+        shell: pwsh
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.WEB_EXT_API_KEY }}
+          WEB_EXT_API_SECRET: ${{ secrets.WEB_EXT_API_SECRET }}
+        run: |
+          npx --yes web-ext sign --channel=unlisted --source-dir=extension/dist/firefox --artifacts-dir=extension/dist/signed
+
       - name: Build release binaries
         run: cargo build --workspace --release
 
@@ -135,11 +173,18 @@ jobs:
 
           & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable-pack.ps1 -BinDir target\release -OutDir dist\MyDownloadManager-portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -Path "LICENSE" -Destination "dist\MyDownloadManager-portable\LICENSE" -Force
           Compress-Archive -Path "dist\MyDownloadManager-portable\*" -DestinationPath "release-assets\mdm-portable-windows-x64.zip" -Force
 
-          Compress-Archive -Path "extension\dist\firefox\*" -DestinationPath "release-assets\mdm-extension-firefox.zip" -Force
+          if (Test-Path "extension\dist\mdm-extension-firefox.xpi") {
+            Copy-Item -Path "extension\dist\mdm-extension-firefox.xpi" -Destination "release-assets\mdm-extension-firefox.xpi" -Force
+          }
+          if (Test-Path "extension\dist\signed") {
+            Get-ChildItem -Path "extension\dist\signed" -Filter "*.xpi" | Select-Object -First 1 | ForEach-Object {
+              Copy-Item -Path $_.FullName -Destination "release-assets\mdm-extension-firefox-signed.xpi" -Force
+            }
+          }
           Compress-Archive -Path "extension\dist\chromium\*" -DestinationPath "release-assets\mdm-extension-chromium.zip" -Force
+          Compress-Archive -Path "extension\dist\chromium-store\*" -DestinationPath "release-assets\mdm-extension-chromium-store.zip" -Force
 
           $lines = Get-ChildItem -Path "release-assets" -File |
             Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
@@ -170,6 +215,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout annotated tag message
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download release assets artifact
         uses: actions/download-artifact@v4
         with:
@@ -182,6 +232,7 @@ jobs:
           subject-path: |
             release-assets/*.exe
             release-assets/*.zip
+            release-assets/*.xpi
 
       - name: Set release metadata
         id: meta
@@ -198,7 +249,10 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$is_pre" >> "$GITHUB_OUTPUT"
-          echo "Release tag=$tag prerelease=$is_pre"
+          git tag -l --format='%(contents)' "$tag" > release-notes.md || true
+          if [ ! -s release-notes.md ]; then
+            echo "Release $tag" > release-notes.md
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -206,20 +260,5 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
+          body_path: release-notes.md
           files: release-assets/*
-          body: |
-            ### Installation & Usage
-            - **Portable (Recommended):** Extract `mdm-portable-windows-x64.zip` and run `my-download-manager.exe`.
-            - **Standalone binaries:** `my-download-manager-windows-x64.exe` and `mdm-native-host-windows-x64.exe`.
-            - **Browser extension:** `mdm-extension-firefox.zip` (Firefox 128+) and `mdm-extension-chromium.zip` (Chrome/Edge/Brave 116+).
-
-            ### Verification & SmartScreen Note
-            - All release assets are built automatically from this open-source repository via **GitHub Actions** and include build provenance attestations.
-            - Verify downloaded files against `SHA256SUMS.txt`:
-              ```powershell
-              Get-FileHash .\mdm-portable-windows-x64.zip -Algorithm SHA256
-              ```
-            - SmartScreen warnings on first launch are normal for unsigned open-source Windows binaries. You can verify provenance with:
-              ```powershell
-              gh attestation verify .\my-download-manager-windows-x64.exe --repo ${{ github.repository }}
-              ```
