@@ -1,4 +1,69 @@
+use std::path::Path;
+
 use crate::engine::DownloadView;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Video,
+    Audio,
+    Archive,
+    Executable,
+    Document,
+    Image,
+    DiskImage,
+    Code,
+    Other,
+}
+
+pub fn classify_filename(filename: &str) -> FileKind {
+    let ext = Path::new(filename.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "ts" | "m3u8" => {
+            FileKind::Video
+        }
+        "mp3" | "flac" | "wav" | "m4a" | "ogg" | "opus" | "aac" | "wma" | "alac" => FileKind::Audio,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" => {
+            FileKind::Archive
+        }
+        "exe" | "msi" | "msp" | "msix" | "appx" | "bat" | "cmd" | "ps1" | "dmg" | "pkg" | "deb"
+        | "rpm" | "appimage" | "apk" | "ipa" => FileKind::Executable,
+        "pdf" | "epub" | "mobi" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt"
+        | "rtf" | "csv" | "md" => FileKind::Document,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tiff" | "ico" | "avif"
+        | "heic" => FileKind::Image,
+        "iso" | "img" | "vhd" | "vhdx" | "ova" | "vdi" | "qcow2" => FileKind::DiskImage,
+        "rs" | "js" | "mjs" | "cjs" | "tsx" | "jsx" | "py" | "go" | "c" | "cpp" | "h"
+        | "hpp" | "java" | "kt" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css"
+        | "sql" | "sh" | "wasm" | "onnx" | "gguf" | "safetensors" => FileKind::Code,
+        _ => FileKind::Other,
+    }
+}
+
+pub fn format_status_short(status: &str) -> &'static str {
+    match status {
+        "queued" => "Kuyrukta",
+        "downloading" => "İndiriliyor",
+        "paused" => "Duraklatıldı",
+        "completed" => "Tamamlandı",
+        "error" => "Hata",
+        "cancelled" => "İptal",
+        _ => "Bilinmiyor",
+    }
+}
+
+pub fn format_power_action(action: &str) -> &'static str {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "sleep" => "Uyku",
+        "hibernate" => "Hazırda beklet",
+        "lock" => "Ekran kilitle",
+        "shutdown" => "Kapatma",
+        _ => "",
+    }
+}
 
 pub fn format_bytes(value: Option<u64>) -> String {
     let Some(value) = value else {
@@ -75,16 +140,9 @@ pub fn percent_text(item: &DownloadView) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn status_label(item: &DownloadView) -> String {
-    let status = match item.status.as_str() {
-        "queued" => "Kuyrukta",
-        "downloading" => "İndiriliyor",
-        "paused" => "Duraklatıldı",
-        "completed" => "Tamamlandı",
-        "error" => "Hata",
-        "cancelled" => "İptal",
-        other => other,
-    };
+    let status = format_status_short(&item.status);
     if item.status == "error" {
         if let Some(title) = item.error_title.as_deref().filter(|s| !s.is_empty()) {
             return format!("{status} · {title}");
@@ -206,5 +264,18 @@ mod tests {
         v.error = Some("HTTP 403".into());
         v.error_title = Some("Erişim reddedildi (HTTP 403)".into());
         assert_eq!(status_label(&v), "Hata · Erişim reddedildi (HTTP 403)");
+    }
+
+    #[test]
+    fn classifies_common_file_extensions() {
+        assert_eq!(classify_filename("movie.MKV"), FileKind::Video);
+        assert_eq!(classify_filename("track.flac"), FileKind::Audio);
+        assert_eq!(classify_filename("backup.tar.gz"), FileKind::Archive);
+        assert_eq!(classify_filename("setup.exe"), FileKind::Executable);
+        assert_eq!(classify_filename("report.pdf"), FileKind::Document);
+        assert_eq!(classify_filename("photo.webp"), FileKind::Image);
+        assert_eq!(classify_filename("ubuntu.iso"), FileKind::DiskImage);
+        assert_eq!(classify_filename("model.onnx"), FileKind::Code);
+        assert_eq!(classify_filename("README"), FileKind::Other);
     }
 }

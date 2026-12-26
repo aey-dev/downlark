@@ -249,7 +249,7 @@ pub fn run() {
         clipboard_flag,
         Arc::new(move |url| {
             if let Some(bridge) = clipboard_slot.lock().as_ref() {
-                ui::apply_clipboard_url(bridge.window.clone(), url);
+                bridge.post_clipboard_url(url);
             }
         }),
     );

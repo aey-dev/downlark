@@ -230,6 +230,19 @@ impl QueueManager {
         Ok(views)
     }
 
+    /// Returns a live snapshot of segment progress if the download is currently active,
+    /// falling back to persisted SQLite segments when idle/paused/completed.
+    pub fn segments_snapshot(&self, id: &str) -> Vec<super::persist::SegmentRecord> {
+        let ctrl = self.jobs.lock().get(id).map(|j| j.control.clone());
+        if let Some(control) = ctrl {
+            let table = control.segment_table.lock().clone();
+            if let Some(t) = table {
+                return t.snapshot_records(id);
+            }
+        }
+        self.store.lock().segments(id).unwrap_or_default()
+    }
+
     pub fn emit_snapshot(&self) {
         (self.notify)();
     }
@@ -1405,5 +1418,163 @@ fn power_action_label(action: PowerAction) -> &'static str {
         PowerAction::Hibernate => "hibernate",
         PowerAction::Lock => "lock",
         PowerAction::Shutdown => "shutdown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::persist::SegmentRecord;
+    use super::*;
+
+    #[test]
+    fn settings_ui_preferences_round_trip_and_clamp() {
+        let mut s = Settings {
+            theme_mode: "invalid".into(),
+            accent_color: "neon".into(),
+            mica_enabled: false,
+            ..Settings::default()
+        };
+        s = s.clamped();
+        assert_eq!(s.theme_mode, "system");
+        assert_eq!(s.accent_color, "blue");
+        assert!(!s.mica_enabled);
+
+        s.theme_mode = "light".into();
+        s.accent_color = "violet".into();
+        s.mica_enabled = true;
+        let map: std::collections::BTreeMap<String, String> = s
+            .to_map()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let restored = Settings::from_map(&map);
+        assert_eq!(restored.theme_mode, "light");
+        assert_eq!(restored.accent_color, "violet");
+        assert!(restored.mica_enabled);
+    }
+
+    #[tokio::test]
+    async fn segments_snapshot_falls_back_to_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("mdm.sqlite")).unwrap();
+        let rec = DownloadRecord {
+            id: "dl-seg-test".into(),
+            url: "https://example.com/file.bin".into(),
+            final_url: "https://example.com/file.bin".into(),
+            filename: "file.bin".into(),
+            dest_path: dir.path().join("file.bin").to_string_lossy().into_owned(),
+            total_size: Some(1024),
+            downloaded: 512,
+            status: "paused".into(),
+            error: None,
+            connections: 2,
+            accept_ranges: true,
+            etag: None,
+            last_modified: None,
+            cookies: None,
+            referrer: None,
+            user_agent: None,
+            created_at: 1,
+            updated_at: 1,
+            category_id: None,
+            queue_id: Some("default".into()),
+            expected_checksum: None,
+            source_url: None,
+            min_speed_note: None,
+            priority: 0,
+            server_mtime: None,
+            content_encoding: None,
+            content_type: None,
+        };
+        store.insert_download(&rec).unwrap();
+        let segs = vec![
+            SegmentRecord {
+                download_id: rec.id.clone(),
+                idx: 0,
+                start_byte: 0,
+                end_byte: 511,
+                downloaded: 512,
+            },
+            SegmentRecord {
+                download_id: rec.id.clone(),
+                idx: 1,
+                start_byte: 512,
+                end_byte: 1023,
+                downloaded: 0,
+            },
+        ];
+        store.replace_segments(&rec.id, &segs).unwrap();
+
+        let mgr = QueueManager::new(
+            store,
+            Settings::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let snap = mgr.segments_snapshot(&rec.id);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].downloaded, 512);
+        assert_eq!(snap[1].downloaded, 0);
+        assert!(mgr.segments_snapshot("missing").is_empty());
+    }
+
+    #[tokio::test]
+    async fn reuses_existing_english_category_folder_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let archives_dir = dir.path().join("Archives");
+        std::fs::create_dir_all(&archives_dir).unwrap();
+        let existing_file = archives_dir.join("sample.zip");
+        std::fs::write(&existing_file, b"existing").unwrap();
+
+        let store = Store::open(&dir.path().join("mdm.sqlite")).unwrap();
+        let settings = Settings {
+            download_dir: dir.path().to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        let mgr = QueueManager::new(
+            store,
+            settings.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        let req = DownloadRequest {
+            url: "https://example.com/sample.zip".into(),
+            filename: Some("sample.zip".into()),
+            ..DownloadRequest::default()
+        };
+        let resolved = mgr
+            .resolve_category_dir(&req, &settings, Some("sample.zip"))
+            .await;
+        assert_eq!(Path::new(&resolved), archives_dir.as_path());
+
+        let probe = super::super::probe::ProbeResult {
+            final_url: req.url.clone(),
+            size: Some(1024),
+            accept_ranges: true,
+            filename: Some("sample.zip".into()),
+            etag: None,
+            last_modified: None,
+            content_type: Some("application/zip".into()),
+            content_encoding: None,
+            whole_file_md5: None,
+            strong_etag: None,
+            is_web_page: false,
+            is_browser_check: false,
+        };
+        let rec = prepare_record_with_dir(
+            &mgr.store.lock(),
+            &settings,
+            req,
+            &probe,
+            Path::new(&resolved),
+        )
+        .unwrap();
+        let dest_path = Path::new(&rec.dest_path);
+        assert_eq!(dest_path.parent(), Some(archives_dir.as_path()));
+        assert_ne!(dest_path, existing_file.as_path());
+        assert_eq!(std::fs::read(&existing_file).unwrap(), b"existing");
     }
 }

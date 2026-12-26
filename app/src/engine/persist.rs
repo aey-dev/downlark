@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{DownloadView, EngineError, Settings};
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRecord {
@@ -1305,11 +1305,11 @@ fn migrate(conn: &mut Connection) -> Result<(), EngineError> {
             params![now],
         )?;
         let defaults = [
-            ("videos", "Videolar", "Videolar", "mp4,mkv,webm,avi,mov,flv,wmv,m4v,ts", "", 10),
-            ("music", "Müzik", "Müzik", "mp3,flac,wav,aac,m4a,ogg,opus,wma", "", 10),
-            ("documents", "Belgeler", "Belgeler", "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,csv,epub,rtf", "", 10),
-            ("archives", "Arşivler", "Arşivler", "zip,rar,7z,tar,gz,bz2,xz,zst,iso", "", 10),
-            ("programs", "Programlar", "Programlar", "exe,msi,msix,appx,dmg,pkg,deb,rpm,appimage", "", 10),
+            ("videos", "Videolar", "Videos", "mp4,mkv,webm,avi,mov,flv,wmv,m4v,ts", "", 10),
+            ("music", "Müzik", "Music", "mp3,flac,wav,aac,m4a,ogg,opus,wma", "", 10),
+            ("documents", "Belgeler", "Documents", "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,csv,epub,rtf", "", 10),
+            ("archives", "Arşivler", "Archives", "zip,rar,7z,tar,gz,bz2,xz,zst,iso", "", 10),
+            ("programs", "Programlar", "Programs", "exe,msi,msix,appx,dmg,pkg,deb,rpm,appimage", "", 10),
         ];
         for (id, name, folder, exts, patterns, prio) in defaults {
             tx.execute(
@@ -1357,6 +1357,25 @@ fn migrate(conn: &mut Connection) -> Result<(), EngineError> {
             PRAGMA user_version = 3;
             ",
         )?;
+        tx.commit()?;
+    }
+
+    if current < 4 {
+        let tx = conn.transaction()?;
+        let updates = [
+            ("videos", "Videolar", "Videos"),
+            ("music", "Müzik", "Music"),
+            ("documents", "Belgeler", "Documents"),
+            ("archives", "Arşivler", "Archives"),
+            ("programs", "Programlar", "Programs"),
+        ];
+        for (id, old_folder, new_folder) in updates {
+            tx.execute(
+                "UPDATE categories SET folder = ?1 WHERE id = ?2 AND folder = ?3",
+                params![new_folder, id, old_folder],
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 4;")?;
         tx.commit()?;
     }
 
@@ -1565,5 +1584,92 @@ mod tests {
             store2.load_setting_raw("download_dir").unwrap().as_deref(),
             Some("C:\\DL")
         );
+    }
+
+    #[test]
+    fn migrates_v3_turkish_category_folders_to_english_preserving_custom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("v3.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    final_url TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    dest_path TEXT NOT NULL,
+                    total_size INTEGER,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    connections INTEGER NOT NULL,
+                    accept_ranges INTEGER NOT NULL DEFAULT 0,
+                    etag TEXT,
+                    last_modified TEXT,
+                    cookies TEXT,
+                    referrer TEXT,
+                    user_agent TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    category_id TEXT,
+                    queue_id TEXT,
+                    expected_checksum TEXT,
+                    source_url TEXT,
+                    min_speed_note TEXT,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    server_mtime TEXT,
+                    content_encoding TEXT,
+                    content_type TEXT
+                );
+                CREATE TABLE segments (
+                    download_id TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    start_byte INTEGER NOT NULL,
+                    end_byte INTEGER NOT NULL,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (download_id, idx)
+                );
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE queues (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    max_concurrent INTEGER NOT NULL DEFAULT 3,
+                    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    stop_on_complete INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE categories (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    extensions TEXT NOT NULL DEFAULT '',
+                    url_patterns TEXT NOT NULL DEFAULT '',
+                    priority INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO categories VALUES ('videos', 'Videolar', 'Videolar', 'mp4', '', 10);
+                INSERT INTO categories VALUES ('music', 'Müzik', 'Müzik', 'mp3', '', 10);
+                INSERT INTO categories VALUES ('documents', 'Belgeler', 'Belgeler', 'pdf', '', 10);
+                INSERT INTO categories VALUES ('archives', 'Arşivler', 'Arşivler', 'zip', '', 10);
+                INSERT INTO categories VALUES ('programs', 'Programlar', 'MyApps', 'exe', '', 10);
+                PRAGMA user_version = 3;
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 4);
+        let cats = store.list_categories().unwrap();
+        let find = |id: &str| cats.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(find("videos").name, "Videolar");
+        assert_eq!(find("videos").folder, "Videos");
+        assert_eq!(find("music").folder, "Music");
+        assert_eq!(find("documents").folder, "Documents");
+        assert_eq!(find("archives").name, "Arşivler");
+        assert_eq!(find("archives").folder, "Archives");
+        assert_eq!(find("programs").folder, "MyApps");
     }
 }

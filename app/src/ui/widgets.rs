@@ -1,0 +1,855 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use egui::epaint::{PathShape, Shadow};
+use egui::{
+    Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Order,
+    Pos2, Rect, ResizeDirection, Response, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
+};
+use egui_phosphor::regular as icons;
+
+use crate::engine::persist::SegmentRecord;
+
+use super::format::{classify_filename, FileKind};
+use super::theme::{blend_color, icon_family, icon_text_job, medium_family, semibold_family, ThemePalette};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastItem {
+    pub id: u64,
+    pub text: String,
+    pub kind: ToastKind,
+    pub created_at: Instant,
+}
+
+impl ToastItem {
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created_at) >= Duration::from_secs(4)
+    }
+}
+
+pub fn card_frame(p: &ThemePalette) -> Frame {
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::same(16))
+}
+
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool, p: &ThemePalette) -> Response {
+    let desired_size = Vec2::new(36.0, 20.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, "")
+    });
+
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = rect.height() * 0.5;
+        let off_bg = if p.dark {
+            Color32::from_rgb(0x2D, 0x31, 0x3A)
+        } else {
+            Color32::from_rgb(0xD0, 0xD6, 0xE0)
+        };
+        let bg = blend_color(off_bg, p.accent_solid, how_on);
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(radius as u8), bg);
+
+        let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let center = Pos2::new(circle_x, rect.center().y);
+        painter.circle_filled(center, radius - 2.5, Color32::WHITE);
+    }
+
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+pub fn primary_button(ui: &mut Ui, icon: Option<&str>, label: &str, p: &ThemePalette) -> Response {
+    let fg = p.on_accent;
+    let galley = match icon {
+        Some(ic) => ui
+            .painter()
+            .layout_job(icon_text_job(ic, label, 14.0, 12.5, semibold_family(), fg, fg)),
+        None => ui
+            .painter()
+            .layout_no_wrap(label.to_string(), FontId::new(12.5, semibold_family()), fg),
+    };
+    let size = Vec2::new(galley.size().x + 24.0, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let bg = if !enabled {
+            blend_color(p.surface_subtle, p.accent_solid, 0.35)
+        } else if response.is_pointer_button_down_on() {
+            blend_color(p.accent_hover, Color32::BLACK, 0.08)
+        } else if response.hovered() {
+            p.accent_hover
+        } else {
+            p.accent_solid
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
+
+    if response.hovered() && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+pub fn secondary_button(ui: &mut Ui, icon: Option<&str>, label: &str, p: &ThemePalette) -> Response {
+    let color = if ui.is_enabled() {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+    let galley = match icon {
+        Some(ic) => ui.painter().layout_job(icon_text_job(
+            ic,
+            label,
+            14.0,
+            12.5,
+            medium_family(),
+            color,
+            color,
+        )),
+        None => ui
+            .painter()
+            .layout_no_wrap(label.to_string(), FontId::new(12.5, medium_family()), color),
+    };
+    let size = Vec2::new(galley.size().x + 22.0, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let bg = if response.is_pointer_button_down_on() {
+            p.surface_subtle
+        } else if response.hovered() {
+            p.surface_hover
+        } else {
+            p.surface
+        };
+        let stroke = if response.hovered() {
+            p.border_strong
+        } else {
+            p.border
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            bg,
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, color);
+    }
+
+    if response.hovered() && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+pub fn danger_button(ui: &mut Ui, icon: Option<&str>, label: &str, p: &ThemePalette) -> Response {
+    let fg = p.danger;
+    let galley = match icon {
+        Some(ic) => ui
+            .painter()
+            .layout_job(icon_text_job(ic, label, 14.0, 12.5, medium_family(), fg, fg)),
+        None => ui
+            .painter()
+            .layout_no_wrap(label.to_string(), FontId::new(12.5, medium_family()), fg),
+    };
+    let size = Vec2::new(galley.size().x + 22.0, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let bg = if response.hovered() {
+            blend_color(p.danger_bg, p.danger, 0.14)
+        } else {
+            p.danger_bg
+        };
+        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 65));
+        ui.painter()
+            .rect(rect, CornerRadius::same(8), bg, stroke, StrokeKind::Inside);
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
+
+    if response.hovered() && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+pub fn icon_button(
+    ui: &mut Ui,
+    icon: &str,
+    tooltip: &str,
+    danger: bool,
+    size: f32,
+    p: &ThemePalette,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered() && ui.is_enabled();
+        if hovered {
+            let bg = if danger { p.danger_bg } else { p.surface_hover };
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        }
+        let color = if !ui.is_enabled() {
+            p.text_muted
+        } else if danger && hovered {
+            p.danger
+        } else if hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::new((size * 0.48).clamp(13.0, 16.0), icon_family()),
+            color,
+        );
+    }
+
+    if response.hovered() && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if !tooltip.is_empty() {
+        response.on_hover_text(tooltip)
+    } else {
+        response
+    }
+}
+
+/// Neutral elevated filter chip — no colored borders or muddy accent washes.
+pub fn filter_chip(
+    ui: &mut Ui,
+    label: &str,
+    count: usize,
+    active: bool,
+    p: &ThemePalette,
+) -> Response {
+    let label_font = FontId::new(12.0, if active { semibold_family() } else { medium_family() });
+    let count_font = FontId::new(11.0, medium_family());
+    let fg = if active {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let count_fg = if count == 0 {
+        Color32::from_rgba_unmultiplied(p.text_muted.r(), p.text_muted.g(), p.text_muted.b(), 145)
+    } else if active {
+        p.text_secondary
+    } else {
+        p.text_muted
+    };
+
+    let label_galley = ui.painter().layout_no_wrap(label.to_string(), label_font, fg);
+    let count_galley = ui.painter().layout_no_wrap(count.to_string(), count_font, count_fg);
+
+    let width = label_galley.size().x + count_galley.size().x + 26.0;
+    let height = 28.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let bg = if active {
+            if p.dark { p.surface_subtle } else { p.surface }
+        } else if response.hovered() {
+            p.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if active {
+            Stroke::new(1.0, p.border_strong)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter()
+            .rect(rect, CornerRadius::same(7), bg, stroke, StrokeKind::Inside);
+
+        let lx = rect.left() + 10.0;
+        let ly = rect.center().y - label_galley.size().y * 0.5;
+        let cx = lx + label_galley.size().x + 6.0;
+        let cy = rect.center().y - count_galley.size().y * 0.5;
+        ui.painter().galley(Pos2::new(lx, ly), label_galley, fg);
+        ui.painter().galley(Pos2::new(cx, cy), count_galley, count_fg);
+    }
+
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+pub fn status_pill(ui: &mut Ui, status: &str, text: &str, p: &ThemePalette) {
+    let (fg, bg) = match status {
+        "downloading" => (p.accent, p.accent_soft),
+        "completed" => (p.success, p.success_bg),
+        "paused" => (p.warning, p.warning_bg),
+        "error" => (p.danger, p.danger_bg),
+        "queued" => (p.info, p.info_bg),
+        _ => (p.text_secondary, p.surface_subtle),
+    };
+    let font = FontId::new(11.5, medium_family());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let size = Vec2::new(galley.size().x + 22.0, 22.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        paint_status_pill(ui.painter(), rect, fg, bg, galley);
+    }
+}
+
+pub fn paint_status_pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    fg: Color32,
+    bg: Color32,
+    galley: std::sync::Arc<egui::Galley>,
+) {
+    painter.rect_filled(rect, CornerRadius::same(11), bg);
+    painter.circle_filled(Pos2::new(rect.left() + 9.0, rect.center().y), 2.8, fg);
+    painter.galley(
+        Pos2::new(rect.left() + 16.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
+pub fn file_type_icon_and_color(filename: &str, p: &ThemePalette) -> (&'static str, Color32) {
+    match classify_filename(filename) {
+        FileKind::Video => (
+            icons::FILE_VIDEO,
+            if p.dark { Color32::from_rgb(0xA4, 0x97, 0xD6) } else { Color32::from_rgb(0x63, 0x52, 0xA8) },
+        ),
+        FileKind::Audio => (
+            icons::FILE_AUDIO,
+            if p.dark { Color32::from_rgb(0xCF, 0x8F, 0xAB) } else { Color32::from_rgb(0x9E, 0x45, 0x6D) },
+        ),
+        FileKind::Archive => (
+            icons::FILE_ARCHIVE,
+            if p.dark { Color32::from_rgb(0xC9, 0xA8, 0x6C) } else { Color32::from_rgb(0x8F, 0x6B, 0x29) },
+        ),
+        FileKind::Executable => (
+            icons::LIGHTNING,
+            if p.dark { Color32::from_rgb(0x7F, 0xA8, 0xE0) } else { Color32::from_rgb(0x32, 0x63, 0xAD) },
+        ),
+        FileKind::Document => (
+            icons::FILE_TEXT,
+            if p.dark { Color32::from_rgb(0x73, 0xB8, 0x9A) } else { Color32::from_rgb(0x28, 0x7A, 0x56) },
+        ),
+        FileKind::Image => (
+            icons::FILE_IMAGE,
+            if p.dark { Color32::from_rgb(0x7A, 0xB4, 0xCE) } else { Color32::from_rgb(0x2B, 0x6F, 0x8E) },
+        ),
+        FileKind::DiskImage => (
+            icons::DISC,
+            if p.dark { Color32::from_rgb(0xCE, 0x9B, 0x75) } else { Color32::from_rgb(0x99, 0x5A, 0x2D) },
+        ),
+        FileKind::Code => (
+            icons::FILE_CODE,
+            if p.dark { Color32::from_rgb(0x70, 0xB8, 0xB2) } else { Color32::from_rgb(0x25, 0x7A, 0x72) },
+        ),
+        FileKind::Other => (icons::FILE, p.text_secondary),
+    }
+}
+
+/// Quiet neutral container with a subtly tinted file-type icon (zero muddy colored squares).
+pub fn paint_file_type_badge(painter: &egui::Painter, rect: Rect, filename: &str, p: &ThemePalette) {
+    let (icon, fg) = file_type_icon_and_color(filename, p);
+    painter.rect(
+        rect,
+        CornerRadius::same(9),
+        p.surface_subtle,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::new(rect.height() * 0.48, icon_family()),
+        fg,
+    );
+}
+
+pub fn file_type_badge(ui: &mut Ui, filename: &str, size: f32, p: &ThemePalette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_file_type_badge(ui.painter(), rect, filename, p);
+    }
+}
+
+pub fn progress_bar(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    ratio: f32,
+    fill_color: Color32,
+    p: &ThemePalette,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), height), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_progress_bar(ui.painter(), rect, ratio, fill_color, p);
+    }
+}
+
+pub fn paint_progress_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    ratio: f32,
+    fill_color: Color32,
+    p: &ThemePalette,
+) {
+    let r = ratio.clamp(0.0, 1.0);
+    let cr = CornerRadius::same((rect.height() * 0.5).ceil() as u8);
+    let track = if p.dark {
+        Color32::from_rgb(0x25, 0x28, 0x30)
+    } else {
+        Color32::from_rgb(0xE4, 0xE7, 0xED)
+    };
+    painter.rect_filled(rect, cr, track);
+    if r > 0.0 {
+        let fill_w = (rect.width() * r).max(rect.height().min(rect.width()));
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, cr, fill_color);
+    }
+}
+
+pub fn speed_sparkline(
+    ui: &mut Ui,
+    samples: &VecDeque<u64>,
+    width: f32,
+    height: f32,
+    color: Color32,
+    p: &ThemePalette,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(16.0), height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let bg = if p.dark {
+        Color32::from_rgba_unmultiplied(0x0B, 0x0C, 0x0E, 145)
+    } else {
+        p.surface_subtle
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+
+    if samples.len() < 2 {
+        let y = rect.bottom() - 4.0;
+        ui.painter().line_segment(
+            [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 55)),
+        );
+        return;
+    }
+
+    let max_val = samples.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let pad_x = 4.0;
+    let pad_top = 6.0;
+    let pad_bottom = 3.0;
+    let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
+    let inner_h = (rect.height() - pad_top - pad_bottom).max(1.0);
+    let n = samples.len();
+
+    let mut line_pts = Vec::with_capacity(n);
+    for (i, &val) in samples.iter().enumerate() {
+        let t = i as f32 / (n - 1) as f32;
+        let x = rect.left() + pad_x + t * inner_w;
+        let norm = (val as f32 / max_val).clamp(0.0, 1.0);
+        let y = rect.bottom() - pad_bottom - norm * inner_h;
+        line_pts.push(Pos2::new(x, y));
+    }
+
+    let mut area_pts = Vec::with_capacity(n + 2);
+    area_pts.push(Pos2::new(line_pts[0].x, rect.bottom() - pad_bottom));
+    area_pts.extend_from_slice(&line_pts);
+    area_pts.push(Pos2::new(
+        line_pts[line_pts.len() - 1].x,
+        rect.bottom() - pad_bottom,
+    ));
+
+    let fill_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if p.dark { 36 } else { 28 });
+    ui.painter()
+        .add(PathShape::convex_polygon(area_pts, fill_color, Stroke::NONE));
+    ui.painter()
+        .add(PathShape::line(line_pts, Stroke::new(1.6, color)));
+}
+
+pub fn segment_bar(
+    ui: &mut Ui,
+    total_size: u64,
+    segments: &[SegmentRecord],
+    width: f32,
+    height: f32,
+    fill_color: Color32,
+    p: &ThemePalette,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(16.0), height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let track = if p.dark {
+        Color32::from_rgb(0x23, 0x26, 0x2D)
+    } else {
+        Color32::from_rgb(0xE4, 0xE7, 0xED)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), track);
+
+    if total_size == 0 || segments.is_empty() {
+        return;
+    }
+
+    let total_f = total_size as f64;
+    let gap = if segments.len() > 1 { 1.5 } else { 0.0 };
+    let divider_color = if p.dark { p.canvas } else { p.surface };
+
+    for seg in segments {
+        let len = seg.len();
+        if len == 0 {
+            continue;
+        }
+        let x0 = rect.left() + ((seg.start_byte as f64 / total_f) as f32) * rect.width();
+        let x1 = rect.left()
+            + (((seg.end_byte.saturating_add(1)).min(total_size) as f64 / total_f) as f32)
+                * rect.width();
+        let seg_w = (x1 - x0 - gap * 0.5).max(1.0);
+        let done_ratio = (seg.downloaded.min(len) as f64 / len as f64).clamp(0.0, 1.0) as f32;
+        if done_ratio > 0.0 {
+            let filled_rect = Rect::from_min_size(
+                Pos2::new(x0, rect.top()),
+                Vec2::new((seg_w * done_ratio).max(1.0), rect.height()),
+            );
+            ui.painter()
+                .rect_filled(filled_rect, CornerRadius::same(3), fill_color);
+        }
+        if seg.start_byte > 0 {
+            ui.painter().line_segment(
+                [Pos2::new(x0, rect.top()), Pos2::new(x0, rect.bottom())],
+                Stroke::new(1.0, divider_color),
+            );
+        }
+    }
+}
+
+pub fn segmented_tabs(ui: &mut Ui, items: &[&str], active: &mut usize, p: &ThemePalette) -> bool {
+    let mut changed = false;
+    let outer = Frame::new()
+        .fill(p.surface_subtle)
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(3));
+    outer.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (idx, label) in items.iter().enumerate() {
+                let is_active = *active == idx;
+                let font = FontId::new(12.0, if is_active { semibold_family() } else { medium_family() });
+                let fg = if is_active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                };
+                let galley = ui.painter().layout_no_wrap((*label).to_string(), font, fg);
+                let size = Vec2::new(galley.size().x + 22.0, 26.0);
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                if ui.is_rect_visible(rect) {
+                    if is_active {
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(7),
+                            p.surface,
+                            Stroke::new(1.0, p.border_strong),
+                            StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(
+                                p.text_primary.r(),
+                                p.text_primary.g(),
+                                p.text_primary.b(),
+                                10,
+                            ),
+                        );
+                    }
+                    ui.painter().galley(
+                        Pos2::new(
+                            rect.center().x - galley.size().x * 0.5,
+                            rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        fg,
+                    );
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if resp.clicked() && !is_active {
+                    *active = idx;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+pub fn custom_titlebar(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    is_maximized: bool,
+    on_minimize: &mut bool,
+    on_close_to_tray: &mut bool,
+) {
+    let height = 32.0;
+    let available = ui.available_width();
+    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(available, height), Sense::hover());
+
+    let btns_w = 132.0;
+    let drag_rect = Rect::from_min_max(
+        full_rect.min,
+        Pos2::new((full_rect.right() - btns_w).max(full_rect.left()), full_rect.bottom()),
+    );
+    let drag_resp = ui.interact(drag_rect, Id::unique("mdm_titlebar_drag"), Sense::click_and_drag());
+    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    if drag_resp.double_clicked() {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+    }
+
+    let painter = ui.painter();
+    let btn_w = 44.0;
+    let min_rect = Rect::from_min_size(Pos2::new(full_rect.right() - btn_w * 3.0, full_rect.top()), Vec2::new(btn_w, height));
+    let max_rect = Rect::from_min_size(Pos2::new(full_rect.right() - btn_w * 2.0, full_rect.top()), Vec2::new(btn_w, height));
+    let close_rect = Rect::from_min_size(Pos2::new(full_rect.right() - btn_w, full_rect.top()), Vec2::new(btn_w, height));
+
+    let min_resp = ui.interact(min_rect, Id::unique("mdm_cap_min"), Sense::click());
+    let max_resp = ui.interact(max_rect, Id::unique("mdm_cap_max"), Sense::click());
+    let close_resp = ui.interact(close_rect, Id::unique("mdm_cap_close"), Sense::click());
+
+    if min_resp.hovered() {
+        painter.rect_filled(min_rect, CornerRadius::ZERO, p.surface_hover);
+    }
+    painter.text(
+        min_rect.center(),
+        Align2::CENTER_CENTER,
+        icons::MINUS,
+        FontId::new(13.0, icon_family()),
+        if min_resp.hovered() { p.text_primary } else { p.text_secondary },
+    );
+
+    if max_resp.hovered() {
+        painter.rect_filled(max_rect, CornerRadius::ZERO, p.surface_hover);
+    }
+    painter.text(
+        max_rect.center(),
+        Align2::CENTER_CENTER,
+        if is_maximized { icons::STACK } else { icons::SQUARE },
+        FontId::new(11.5, icon_family()),
+        if max_resp.hovered() { p.text_primary } else { p.text_secondary },
+    );
+
+    if close_resp.hovered() {
+        painter.rect_filled(close_rect, CornerRadius::ZERO, Color32::from_rgb(0xC7, 0x38, 0x4B));
+    }
+    painter.text(
+        close_rect.center(),
+        Align2::CENTER_CENTER,
+        icons::X,
+        FontId::new(13.0, icon_family()),
+        if close_resp.hovered() { Color32::WHITE } else { p.text_secondary },
+    );
+
+    if min_resp.on_hover_text("Küçült").clicked() {
+        *on_minimize = true;
+    }
+    if max_resp
+        .on_hover_text(if is_maximized { "Önceki boyut" } else { "Ekranı kapla" })
+        .clicked()
+    {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+    }
+    if close_resp.on_hover_text("Tepsiye gizle").clicked() {
+        *on_close_to_tray = true;
+    }
+}
+
+/// 6px border & corner hit-test for frameless window resizing.
+pub fn handle_frameless_resize(ctx: &egui::Context, is_maximized: bool) {
+    if is_maximized {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let border = 6.0;
+    let left = pos.x - rect.left() < border;
+    let right = rect.right() - pos.x < border;
+    let top = pos.y - rect.top() < border;
+    let bottom = rect.bottom() - pos.y < border;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+pub fn draw_toasts(ctx: &egui::Context, toasts: &mut Vec<ToastItem>, p: &ThemePalette) {
+    let now = Instant::now();
+    toasts.retain(|t| !t.is_expired(now));
+    if toasts.is_empty() {
+        return;
+    }
+
+    let mut dismiss_id: Option<u64> = None;
+    Area::new(Id::unique("mdm_toasts"))
+        .order(Order::Foreground)
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+        .show(ctx, |ui| {
+            ui.with_layout(egui::Layout::bottom_up(Align::RIGHT), |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for toast in toasts.iter().rev().take(4) {
+                    let (icon, fg, tint_bg) = match toast.kind {
+                        ToastKind::Success => (icons::CHECK_CIRCLE, p.success, p.success_bg),
+                        ToastKind::Error => (icons::WARNING_CIRCLE, p.danger, p.danger_bg),
+                        ToastKind::Info => (icons::INFO, p.accent, p.accent_soft),
+                    };
+                    let frame = Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .shadow(Shadow {
+                            offset: [0, 6],
+                            blur: 16,
+                            spread: 0,
+                            color: p.shadow_color,
+                        });
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                            ui.painter().rect_filled(badge_rect, CornerRadius::same(6), tint_bg);
+                            ui.painter().text(
+                                badge_rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon,
+                                FontId::new(13.0, icon_family()),
+                                fg,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&toast.text)
+                                        .size(12.5)
+                                        .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                            if icon_button(ui, icons::X, "Kapat", false, 22.0, p).clicked() {
+                                dismiss_id = Some(toast.id);
+                            }
+                        });
+                    });
+                }
+            });
+        });
+
+    if let Some(id) = dismiss_id {
+        toasts.retain(|t| t.id != id);
+    }
+}
+
+pub fn paint_checkbox(painter: &egui::Painter, rect: Rect, checked: bool, hovered: bool, p: &ThemePalette) {
+    let bg = if checked {
+        p.accent_solid
+    } else if hovered {
+        p.surface_hover
+    } else {
+        p.input_bg
+    };
+    let border = if checked {
+        p.accent_solid
+    } else {
+        p.border_strong
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        bg,
+        Stroke::new(1.2, border),
+        StrokeKind::Inside,
+    );
+    if checked {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icons::CHECK,
+            FontId::new(11.0, icon_family()),
+            p.on_accent,
+        );
+    }
+}
+
+#[allow(dead_code)]
+pub fn draw_checkbox(ui: &mut Ui, checked: &mut bool, p: &ThemePalette) -> Response {
+    let size = Vec2::splat(17.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        paint_checkbox(ui.painter(), rect, *checked, resp.hovered(), p);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}

@@ -194,6 +194,12 @@ fn default_memory_budget_mb() -> u64 {
 fn default_duplicate_strategy() -> String {
     "rename".into()
 }
+fn default_theme_mode() -> String {
+    "system".into()
+}
+fn default_accent_color() -> String {
+    "blue".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +246,12 @@ pub struct Settings {
     pub custom_ytdlp_path: String,
     #[serde(default)]
     pub post_complete_command: String,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
+    #[serde(default = "default_true")]
+    pub mica_enabled: bool,
 }
 
 impl Default for Settings {
@@ -275,6 +287,9 @@ impl Default for Settings {
             custom_ffmpeg_path: String::new(),
             custom_ytdlp_path: String::new(),
             post_complete_command: String::new(),
+            theme_mode: "system".into(),
+            accent_color: "blue".into(),
+            mica_enabled: true,
         }
     }
 }
@@ -297,6 +312,20 @@ impl Settings {
             "overwrite" => "overwrite".into(),
             "ask" => "ask".into(),
             _ => "rename".into(),
+        };
+        let theme = self.theme_mode.trim().to_ascii_lowercase();
+        self.theme_mode = match theme.as_str() {
+            "light" => "light".into(),
+            "dark" => "dark".into(),
+            _ => "system".into(),
+        };
+        let accent = self.accent_color.trim().to_ascii_lowercase();
+        self.accent_color = match accent.as_str() {
+            "violet" => "violet".into(),
+            "emerald" => "emerald".into(),
+            "coral" => "coral".into(),
+            "amber" => "amber".into(),
+            _ => "blue".into(),
         };
         self
     }
@@ -364,6 +393,9 @@ impl Settings {
                 "custom_ffmpeg_path" => s.custom_ffmpeg_path = value.clone(),
                 "custom_ytdlp_path" => s.custom_ytdlp_path = value.clone(),
                 "post_complete_command" => s.post_complete_command = value.clone(),
+                "theme_mode" => s.theme_mode = value.clone(),
+                "accent_color" => s.accent_color = value.clone(),
+                "mica_enabled" => s.mica_enabled = parse_flag(value),
                 _ => {}
             }
         }
@@ -407,6 +439,9 @@ impl Settings {
             ("custom_ffmpeg_path", self.custom_ffmpeg_path.clone()),
             ("custom_ytdlp_path", self.custom_ytdlp_path.clone()),
             ("post_complete_command", self.post_complete_command.clone()),
+            ("theme_mode", self.theme_mode.clone()),
+            ("accent_color", self.accent_color.clone()),
+            ("mica_enabled", flag_text(self.mica_enabled).into()),
         ]
     }
 }
@@ -427,6 +462,7 @@ pub struct JobControl {
     pub notify: Notify,
     pub refresh_notify: Notify,
     pub source_generation: AtomicU64,
+    pub segment_table: Mutex<Option<Arc<SegmentTable>>>,
 }
 
 impl JobControl {
@@ -443,6 +479,7 @@ impl JobControl {
             notify: Notify::new(),
             refresh_notify: Notify::new(),
             source_generation: AtomicU64::new(0),
+            segment_table: Mutex::new(None),
         })
     }
 
@@ -1171,6 +1208,14 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     let writer = Arc::new(writer);
 
     let table = Arc::new(SegmentTable::from_records(total_size, &segments));
+    struct SegmentTableGuard(Arc<JobControl>);
+    impl Drop for SegmentTableGuard {
+        fn drop(&mut self) {
+            *self.0.segment_table.lock() = None;
+        }
+    }
+    *control.segment_table.lock() = Some(table.clone());
+    let _segment_table_guard = SegmentTableGuard(control.clone());
     let clock = DownloadClock::new_shared();
     clock.start_run();
 

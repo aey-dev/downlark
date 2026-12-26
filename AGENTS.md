@@ -4,11 +4,11 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
 
 ## 1. Mimari ve Anti-Bloat Sınırları
 
-- **Arayüz:** Slint `1.19.1` yazılım renderer (`winit-software`, `fluent-dark`) korunur. WebView2, Electron, Tauri, Node runtime veya JVM **eklenmez**.
+- **Arayüz:** `egui` / `eframe` (`glow` OpenGL backend) + `egui-phosphor` + `tray-icon` / `muda` kullanılır (Sistem/Açık/Koyu tema ve isteğe bağlı Windows 11 Mica destekli). WebView2, Electron, Tauri, Node runtime veya JVM **eklenmez**.
 - **Ağ & TLS:** `reqwest 0.12` + `native-tls` (Windows Schannel) kullanılır. `gzip`/`brotli` otomatik açma özellikleri, `rustls`/`aws-lc-rs`, `openssl` veya ağır HTTP sunucu crate'leri **açılmaz/eklenmez**.
 - **Kalıcılık:** Tek `rusqlite 0.32` (bundled) bağlantısı, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` ve versiyonlu `PRAGMA user_version` migrasyonları korunur. Chunk başına SQLite yazması veya dosya başına JSON parça deposu **yasaktır**.
 - **IPC:** Tarayıcı ↔ uygulama iletişimi `mdm-native-host` ve Named Pipe (`\\.\pipe\mydownloadmanager`) üzerinden yürütülür. Boşta dinleyen yerel HTTP/TCP portu (localhost sunucusu) **açılmaz**.
-- **Minimal Native Host & Proto:** `proto/` (`mdm-proto`) ve `native-host/` (`mdm-native-host`) yalnızca hafif bağımlılıklar taşır; bunlara `tokio`, `reqwest`, `rusqlite` veya `slint` **eklenmez**.
+- **Minimal Native Host & Proto:** `proto/` (`mdm-proto`) ve `native-host/` (`mdm-native-host`) yalnızca hafif bağımlılıklar taşır; bunlara `tokio`, `reqwest`, `rusqlite`, `egui` veya `eframe` **eklenmez**.
 - **Harici Araçlar:** `ffmpeg`, `yt-dlp` veya `deno` ikilileri repoya veya release paketine **gömülmez**; yalnızca kullanıcı sisteminde veya yönetilen araç klasöründe isteğe bağlı (on-demand) çalıştırılır.
 
 ## 2. İndirme Motoru ve Veri Bütünlüğü Değişmezleri
@@ -25,17 +25,17 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
 ## 3. Güvenlik, Gizlilik ve Yasal Kurallar
 
 - **Public Repo Hijyeni:** Repoya kişisel dosya yolları (`C:\Users\...`), kullanıcı adları, kişisel e-postalar, özel IP adresleri, API token'ları, özel anahtarlar (private key) veya makineye özel dosyalar (`.cargo/config.toml`, `.cursor/`, `.agent/`) **eklenmez**.
-- **Lisans & Telif:** Proje **`GPL-3.0-or-later`** lisanslıdır ve Slint açık kaynak GPLv3 koşullarıyla uyumludur. Üçüncü taraf kaynak kodları birebir kopyalanmaz; resmi `LICENSE` metni değiştirilmez.
+- **Lisans & Telif:** Proje **`GPL-3.0-or-later`** lisanslıdır. Üçüncü taraf kaynak kodları birebir kopyalanmaz; resmi `LICENSE` metni değiştirilmez.
 - **DRM ve İstismar Yasağı:** `SAMPLE-AES` / `ContentProtection` gibi DRM korumalarını kıran veya atlatan kod **yazılmaz**; bu akışlar açıkça reddedilir.
 - **IPC Güvenliği:** Named Pipe yalnızca geçerli kullanıcı SID'sine (`D:(A;;GA;;;<SID>)`) açılır ve uzak istemcileri reddeder (`PIPE_REJECT_REMOTE_CLIENTS`). Çerçeve boyutu bellek ayrılmadan önce `MAX_IPC_FRAME = 4 MiB` ile sınırlandırılır. `ping`/`hello` yanıtları hiçbir zaman dosya yolu veya `data_dir` döndürmez. `mdm-native-host` gelen çağrıları `caller_allowed` ile doğrular.
 - **Kimlik Bilgisi ve Çerezler:** `Authorization` başlıkları yalnızca RAM'de tutulur (`SensitiveHeaders`), diske yazılmaz. Gizli sekmelerde normal çerez deposuna düşülmez; normal indirme tamamlandığında/iptal edildiğinde `cookies` sütunu temizlenir. `ACCOUNT_LOCK_SITES`, `SameSite=Strict` çapraz site koruması ve `GHSA-p4jr` JSON içe aktarma filtresi (özel komut ve araç yollarını soyma) korunur.
 - **Dosya Adı ve Shell Güvenliği:** `sanitize_filename` (Windows ayrılmış adları `CON..LPT9`, BiDi karakterleri, `MAX_PATH`/200 sınırları, `file_name_stays_inside`) ve `:Zone.Identifier` (Mark of the Web) ADS yazımı atlanmaz. Harici komutlarda `cmd /c` veya `powershell` shell sarmalayıcısı yerine doğrudan `Command::new(exe).args(...)` kullanılır. `yt-dlp` çağrılarında URL'den önce `--` zorunludur.
 
-## 4. Slint Yazılım Renderer ve UI Disiplini
+## 4. `egui` / `eframe` ve UI Disiplini
 
-- **Gizli/Küçültülmüş Pencere:** `refresh_ui` en başta `is_visible() && !is_minimized()` kontrol eder; pencere gizliyse SQLite okunmaz ve Slint listesi güncellenmez. Tray tooltip yalnızca `active_summary()` üzerinden en fazla 1 Hz ve metin değiştiğinde güncellenir.
-- **Delta Güncelleme & Hafif Çizim:** `model.set_vec(...)` yalnızca yapısal/filtre/sıralama değişimlerinde kullanılır; progress tick'lerinde `model.set_row_data` ile yalnızca değişen satır güncellenir. `backdrop-filter`, bulanıklık, ağır gölge veya 60 FPS sürekli animasyon kullanılmaz (yazılım renderer + eklenti RTX VSR/HDR koruması `#369`).
-- **UI Thread:** Slint event loop içinde ağ, SQLite veya bloklayıcı dosya I/O yapılmaz; tüm işlemler async runtime'a gönderilir.
+- **Gizli/Küçültülmüş Pencere:** Pencere kapatıldığında `ViewportCommand::CancelClose` + Win32 `SW_HIDE` ile tepsiye gizlenir; gizliyken/küçültülmüşken `request_repaint()` çağrılmaz, SQLite okunmaz ve `0%` boşta CPU korunur. Tray tooltip yalnızca `active_summary()` üzerinden adanmış `mdm-tray` thread'inde en fazla 1 Hz ve metin değiştiğinde güncellenir.
+- **Hafif Çizim & Boşta Tasarrufu:** Boşta 60 FPS sürekli çizim döngüsü **açılmaz**; zamanlı `request_repaint_after` yalnızca aktif indirme, güç geri sayımı veya toast bildirimi varken planlanır. Windows 10'da Mica desteklenmiyorsa opak yüzeyler çizilir. Tarayıcı eklentisi popup'ında `backdrop-filter` veya ağır bulanıklık kullanılmaz (RTX VSR/HDR koruması `#369`).
+- **UI Thread:** `eframe::App::ui` içinde ağ, SQLite ağır yazmaları, dosya seçici (`rfd`) veya bloklayıcı dosya I/O yapılmaz; tüm işlemler async runtime'a veya arka plan thread'ine gönderilip `mpsc` kanalıyla sonuç döndürülür.
 
 ## 5. Eklenti ve Protokol Eşgüdümü
 

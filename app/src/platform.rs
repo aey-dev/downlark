@@ -210,64 +210,72 @@ fn keep_awake_thread(inner: Arc<KeepAwakeInner>) {
     }
 }
 
-pub fn apply_window_chrome(window: &crate::ui::MainWindow) {
-    let weak = slint::ComponentHandle::as_weak(window);
-    slint::Timer::single_shot(std::time::Duration::from_millis(30), move || {
-        if let Some(window) = weak.upgrade() {
-            apply_native_chrome(slint::ComponentHandle::window(&window));
-        }
-    });
-}
-
-fn apply_native_chrome(window: &slint::Window) {
+/// Reads whether Windows apps are configured to use the light theme (`AppsUseLightTheme`).
+pub fn is_apps_light_theme() -> bool {
     #[cfg(windows)]
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let Ok(key) = hkcu.open_subkey_with_flags(PERSONALIZE_SUBKEY, winreg::enums::KEY_READ)
+        else {
+            return false;
+        };
+        let val: u32 = key.get_value("AppsUseLightTheme").unwrap_or(0);
+        val != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Applies Win32 DWM dark mode, native rounded corners, window icons, and optional Win11 Mica.
+/// Returns `true` ONLY when Windows 11 Mica backdrop (`DWMSBT_MAINWINDOW`) actually succeeded.
+pub fn apply_win32_window_chrome(hwnd_raw: isize, dark: bool, mica_requested: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
         };
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Controls::MARGINS;
         use windows::Win32::UI::WindowsAndMessaging::{
             LoadIconW, SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON,
         };
 
-        let handle = window.window_handle();
-        let Ok(raw) = handle.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(win32) = raw.as_raw() else {
-            return;
-        };
-        let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
-        let enabled: i32 = 1;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: i32 = 2;
+        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+        const DWMSBT_NONE: i32 = 1;
+        const DWMSBT_MAINWINDOW: i32 = 2;
+
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let dark_flag: i32 = if dark { 1 } else { 0 };
+        let round: i32 = DWMWCP_ROUND;
+
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &enabled as *const i32 as *const core::ffi::c_void,
+                &dark_flag as *const i32 as *const core::ffi::c_void,
                 std::mem::size_of::<i32>() as u32,
             );
             let _ = DwmSetWindowAttribute(
                 hwnd,
-                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19),
-                &enabled as *const i32 as *const core::ffi::c_void,
+                DWMWINDOWATTRIBUTE(19),
+                &dark_flag as *const i32 as *const core::ffi::c_void,
                 std::mem::size_of::<i32>() as u32,
             );
-            let caption: u32 = 0x0019140f;
-            let text: u32 = 0x00f4eee8;
             let _ = DwmSetWindowAttribute(
                 hwnd,
-                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35),
-                &caption as *const u32 as *const core::ffi::c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(36),
-                &text as *const u32 as *const core::ffi::c_void,
-                std::mem::size_of::<u32>() as u32,
+                DWMWINDOWATTRIBUTE(DWMWA_WINDOW_CORNER_PREFERENCE as i32),
+                &round as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
             );
 
             if let Ok(instance) = GetModuleHandleW(None) {
@@ -289,11 +297,102 @@ fn apply_native_chrome(window: &slint::Window) {
                     );
                 }
             }
+
+            if mica_requested {
+                let full_margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let backdrop: i32 = DWMSBT_MAINWINDOW;
+                let ext_ok = DwmExtendFrameIntoClientArea(hwnd, &full_margins).is_ok();
+                let attr_ok = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(DWMWA_SYSTEMBACKDROP_TYPE as i32),
+                    &backdrop as *const i32 as *const core::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                )
+                .is_ok();
+                if ext_ok && attr_ok {
+                    return true;
+                }
+            }
+
+            let zero_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let none_backdrop: i32 = DWMSBT_NONE;
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(DWMWA_SYSTEMBACKDROP_TYPE as i32),
+                &none_backdrop as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            false
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
+        let _ = (dark, mica_requested);
+        false
+    }
+}
+
+pub fn show_and_focus_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn hide_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn is_hwnd_visible_and_not_minimized(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -951,6 +1050,7 @@ fn schedule_shutdown(force: bool) -> io::Result<()> {
     }
 }
 
+#[allow(dead_code)]
 pub fn cancel_pending_shutdown() -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -1027,6 +1127,35 @@ impl ThemeWatcherHandle {
     }
 }
 
+pub fn spawn_app_theme_watcher(
+    on_change: Arc<dyn Fn(bool) + Send + Sync>,
+) -> ThemeWatcherHandle {
+    let stop_event = Arc::new(AtomicIsize::new(0));
+    let stopped = Arc::new(AtomicBool::new(false));
+
+    #[cfg(windows)]
+    let join = {
+        let stop_event_ref = Arc::clone(&stop_event);
+        let stopped_ref = Arc::clone(&stopped);
+        thread::Builder::new()
+            .name("mdm-app-theme-watcher".to_string())
+            .spawn(move || theme_watcher_loop_key(on_change, stop_event_ref, stopped_ref, "AppsUseLightTheme"))
+            .ok()
+    };
+
+    #[cfg(not(windows))]
+    let join = {
+        let _ = on_change;
+        None
+    };
+
+    ThemeWatcherHandle {
+        stop_event,
+        stopped,
+        join: Mutex::new(join),
+    }
+}
+
 #[allow(dead_code)]
 pub fn spawn_taskbar_theme_watcher(
     on_change: Arc<dyn Fn(bool) + Send + Sync>,
@@ -1040,7 +1169,7 @@ pub fn spawn_taskbar_theme_watcher(
         let stopped_ref = Arc::clone(&stopped);
         thread::Builder::new()
             .name("mdm-theme-watcher".to_string())
-            .spawn(move || theme_watcher_loop(on_change, stop_event_ref, stopped_ref))
+            .spawn(move || theme_watcher_loop_key(on_change, stop_event_ref, stopped_ref, "SystemUsesLightTheme"))
             .ok()
     };
 
@@ -1058,11 +1187,11 @@ pub fn spawn_taskbar_theme_watcher(
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
-fn theme_watcher_loop(
+fn theme_watcher_loop_key(
     on_change: Arc<dyn Fn(bool) + Send + Sync>,
     stop_event_slot: Arc<AtomicIsize>,
     stopped: Arc<AtomicBool>,
+    value_name: &str,
 ) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, WAIT_EVENT, WAIT_OBJECT_0};
@@ -1071,6 +1200,14 @@ fn theme_watcher_loop(
         REG_NOTIFY_CHANGE_LAST_SET,
     };
     use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
+
+    let read_val = || {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        hkcu.open_subkey_with_flags(PERSONALIZE_SUBKEY, winreg::enums::KEY_READ)
+            .ok()
+            .map(|k| k.get_value::<u32, _>(value_name).unwrap_or(0) != 0)
+            .unwrap_or(false)
+    };
 
     let subkey = wide_null(PERSONALIZE_SUBKEY);
     let mut hkey = HKEY::default();
@@ -1112,7 +1249,7 @@ fn theme_watcher_loop(
         return;
     }
 
-    let mut last_light = is_taskbar_light_theme();
+    let mut last_light = read_val();
     let handles = [stop_event, change_event];
 
     while !stopped.load(Ordering::SeqCst) {
@@ -1133,7 +1270,7 @@ fn theme_watcher_loop(
             break;
         }
         if waited == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
-            let current = is_taskbar_light_theme();
+            let current = read_val();
             if current != last_light {
                 last_light = current;
                 on_change(current);
