@@ -16,7 +16,7 @@ $root = Split-Path -Parent $PSScriptRoot
 
 # Read workspace version from Cargo.toml
 $cargoText = Get-Content -Path (Join-Path $root "Cargo.toml") -Raw
-$version = if ($cargoText -match '\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.3.0" }
+$version = if ($cargoText -match '(?m)\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.3.0" }
 
 if ([string]::IsNullOrWhiteSpace($BinDir)) {
   $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json

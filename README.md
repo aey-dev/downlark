@@ -146,7 +146,26 @@ node extension/build.mjs
 
 - **Firefox / LibreWolf / Waterfox (128+):** Install `mdm-extension-firefox.xpi` from Releases, or load `extension/dist/firefox/manifest.json` via `about:debugging` → **This Firefox** → **Load Temporary Add-on**. ID: `my-download-manager@aey-dev.github.io` (legacy `my-download-manager@local` is also accepted by `mdm-native-host`).
 - **Chrome / Edge / Brave / Vivaldi / Chromium (116+):** Open `chrome://extensions` → **Developer mode** → **Load unpacked** → `extension/dist/chromium` (or extracted `mdm-extension-chromium.zip`). Deterministic RSA-2048 ID: `clfbglfpfmgfdfkpkdbakicjbbhjpeen`.
+- **Portable mode note:** Open **Settings → Browser → Register / Repair Native Host** in the desktop app to opt in to browser integration; click **Unregister / Clean** before unplugging.
 - **Store packaging:** See [docs/EXTENSION_STORES.md](docs/EXTENSION_STORES.md) for `mdm-extension-chromium-store.zip` (without `"key"`) and AMO Unlisted signing details.
+
+### How to Use the Extension
+
+Once installed and connected (green **Connected · v0.3.0** pill in the popup header), click the MDM toolbar icon:
+
+1. **Downloads tab:** View live and recent desktop downloads with progress bars and one-click **Pause / Resume / Cancel / Open / Show in folder** controls without leaving your browser.
+2. **Media tab:** Automatically lists detected HLS (`.m3u8`), DASH (`.mpd`), and video streams for the active tab — the toolbar icon shows a numeric blue **media badge** when streams are found. View quality tags (`1080p`, `720p`, …), file sizes, attached subtitle counts, copy stream URLs, clear the list, or send straight to MDM.
+3. **Batch tab (Smart Link Collector):** Click **Collect page links** to scan the page and embedded iframes (`allFrames: true`). Filter by keyword or **category chips** (`Video`, `Audio`, `Archive`, `Docs`, `Images`, `Other`). Plain HTML navigation links are left unchecked by default; toggle **All** (synced with the current filter) and click **Send** to queue them in bulk.
+4. **Settings tab:**
+   - **Capture downloads:** Toggle automatic browser download interception on/off.
+   - **Hold Alt to capture:** When *off* (default), holding **Alt** while clicking a link (or pressing **Alt+Enter**) bypasses MDM so the browser downloads it directly. When *on*, MDM only captures while **Alt** is held.
+   - **Capture in incognito:** Off by default; uses an isolated cookie store and never falls back to normal cookies.
+   - **Language:** `System / Türkçe / English` — synced bidirectionally with the desktop app and right-click menus.
+   - **Minimum size (KB):** Skip small files below this threshold.
+   - **Excluded sites:** Exclude/re-enable the active site with one click, or add/remove domains in the full editor list.
+   - **Connection Diagnostics:** Shows Native Host status, version, last ping time, last error, and a **Test connection** button.
+
+**Right-click context menus:** Right-click any **link**, **image / video / audio**, **selected URL text**, or **page** to choose *Download with MDM*, *Download Media with MDM*, *Download Selection with MDM*, or *Collect Page Links with MDM*.
 
 ---
 

@@ -73,7 +73,7 @@ jobs:
         run: |
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
           $cargo = Get-Content Cargo.toml -Raw
-          if ($cargo -notmatch '\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw "Missing workspace version" }
+          if ($cargo -notmatch '(?m)\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw "Missing workspace version" }
           $expected = $Matches[1]
           $cleanTag = ($tag -replace '^v', '') -replace '-.*$', ''
           if ($cleanTag -ne $expected) { throw "Tag '$tag' does not match workspace version '$expected'" }

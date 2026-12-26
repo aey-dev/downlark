@@ -64,7 +64,7 @@ jobs:
         shell: pwsh
         run: |
           $cargo = Get-Content Cargo.toml -Raw
-          if ($cargo -notmatch '\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw "Missing workspace version" }
+          if ($cargo -notmatch '(?m)\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw "Missing workspace version" }
           $vCargo = $Matches[1]
           $consts = Get-Content extension/src/shared/constants.js -Raw
           if ($consts -notmatch 'EXTENSION_VERSION\s*=\s*"([^"]+)"') { throw "Missing extension version" }
@@ -89,7 +89,7 @@ jobs:
         run: |
           node extension/build.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git diff --exit-code extension/
+          git diff --ignore-cr-at-eol --exit-code extension/
           if ($LASTEXITCODE -ne 0) { throw "Extension dist/mirror out of sync! Run node extension/build.mjs and commit." }
           node --test extension/tests/extension.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
