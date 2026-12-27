@@ -1,3 +1,5 @@
+![My Download Manager: segmented downloads with live progress](docs/images/demo.gif)
+
 # My Download Manager (MDM)
 
 A fast, lightweight, secure, segmented download manager for Windows built in pure Rust with **`egui` (`eframe` + `glow`)** — no WebView2, Electron, Tauri, Node runtime, or JVM.
@@ -9,7 +11,7 @@ A fast, lightweight, secure, segmented download manager for Windows built in pur
 [![Status: Beta](https://img.shields.io/badge/Status-Beta-orange.svg)](#roadmap)
 
 > [!NOTE]
-> **v0.3.5-beta:** MDM is under active development. The download engine, SQLite v5 persistence, IPC security boundary, media pipeline v2, Turkish/Unicode filename integrity, compact IDM-style capture dialog, SHA-256 verified self-updater, smart extension hub, on-video hover button, and release pipeline are covered by automated tests (140+ Rust tests + 42 Node extension tests + security audit).
+> **v0.3.6-beta:** MDM is under active development. The download engine, SQLite v5 persistence, IPC security boundary, media pipeline v2, Turkish/Unicode filename integrity, compact IDM-style capture dialog, SHA-256 verified self-updater, smart extension hub, on-video hover button, and release pipeline are covered by automated tests (140+ Rust tests + 42 Node extension tests + security audit).
 
 ---
 
@@ -33,7 +35,7 @@ Most modern download managers ship Electron/WebView2, Node.js, or JVM/Swing runt
 
 ## Key Features
 
-### Modern Native Interface (`v0.3.5-beta`)
+### Modern Native Interface (`v0.3.6-beta`)
 - **Dual-language (`System / Türkçe / English`)** interface with Turkish-aware case folding (`İ → i`, `I → ı`) and full **Turkish/Unicode filename integrity** (`windows-1254` / `iso-8859-9`, Latin-1 mojibake repair, ASP.NET percent-decoding, and `PYTHONUTF8=1` for `yt-dlp`) synchronized automatically with the browser extension.
 - **Compact IDM-style "Download Captured" viewport:** Browser captures pop up a small theme-matched native secondary window while keeping the main app hidden in the tray — with live background pre-probing (filename & size), category/folder picker, `Download Now` / `Queue` / `Cancel`, and an optional auto-start toggle.
 - **Smart In-App Self-Updater & Extension Hub:** True `SemVer` release checking with release notes preview, official GitHub HTTPS origin allowlist, `SHA256SUMS.txt` verification, safe pure-Rust ZIP extraction (`flate2`, Zip-Slip & size-limit guarded), atomic binary swap (Installed & Portable), plus 1-click signed Firefox `.xpi` and managed in-place Chromium extension updates.
@@ -42,7 +44,7 @@ Most modern download managers ship Electron/WebView2, Node.js, or JVM/Swing runt
 - **Virtualized download list** (`ScrollArea::show_rows`) with `Shift+Click` range selection, keyboard navigation (`↑`/`↓`, `Ctrl+C`, `Ctrl+,`), hover tooltips, safe delete confirmation modal (list removal keeps completed files by default; optional disk deletion checkbox), and safe quit confirmation when downloads are active.
 - **Enhanced right Inspector:** Inline Queue / Category / per-download speed limit / checksum editing, live speed sparkline, **live multi-segment chunk progress bar**, on-demand **SHA-256 / SHA-1 / MD5** hash computation, MIME/ETag/Last-Modified details, localized error guidance card honoring `error_action`, expandable raw error toggle, and HTTP 401/407 auth prompt modal.
 - **Scheduler v2:** Dedicated page with TR/EN labels, Mon–Sun weekday toggle chips (`days_mask`), One-Time date selector, editing of existing rules, and `sleep` / `hibernate` / `lock` / `shutdown` power actions.
-- **7-Tab Settings & Diagnostics:** `General`, **`Folders & Categories`** (default folder + inline per-category download folders, extensions, and URL patterns), `Appearance`, `Network & Speed` (custom User-Agent, proxy with automatic loopback exemption for `127.0.0.1`/`localhost`/`::1`), **`Browser` Extension Hub** (live version comparison, 1-click Firefox `.xpi` & Chromium managed updates, compact capture toggle, Register/Repair & Unregister/Clean, Portable mode zero-trace tip), **`Tools & Data`** (clear optional `yt-dlp`/`ffmpeg`/`deno` role cards with 1-click managed install, collapsible custom paths, `host_limits` reset, DB Optimize, Diagnostics Log Viewer), and **`About`** (`v0.3.5`, Portable/Installed badge, release notes, and 1-click SHA-256 verified self-updater).
+- **7-Tab Settings & Diagnostics:** `General`, **`Folders & Categories`** (default folder + inline per-category download folders, extensions, and URL patterns), `Appearance`, `Network & Speed` (custom User-Agent, proxy with automatic loopback exemption for `127.0.0.1`/`localhost`/`::1`), **`Browser` Extension Hub** (live version comparison, 1-click Firefox `.xpi` & Chromium managed updates, compact capture toggle, Register/Repair & Unregister/Clean, Portable mode zero-trace tip), **`Tools & Data`** (clear optional `yt-dlp`/`ffmpeg`/`deno` role cards with 1-click managed install, collapsible custom paths, `host_limits` reset, DB Optimize, Diagnostics Log Viewer), and **`About`** (`v0.3.6`, Portable/Installed badge, release notes, and 1-click SHA-256 verified self-updater).
 
 ### Download Engine & Integrity
 - **Dynamic segmentation:** Lock-reduced `SafeZone` (`1 MiB`) splitting, `4 KiB`-aligned `req_end` split hints, adjacent open-socket `takeOverChunk`, and adaptive `4 → 64 MiB` request sizing.
@@ -153,7 +155,7 @@ node extension/build.mjs
 
 ### How to Use the Extension
 
-Once installed and connected (green **Connected · v0.3.5** pill in the popup header), click the MDM toolbar icon:
+Once installed and connected (green **Connected · v0.3.6** pill in the popup header), click the MDM toolbar icon:
 
 1. **Downloads tab:** View live and recent desktop downloads with progress bars and one-click **Pause / Resume / Cancel / Open / Show in folder** controls without leaving your browser.
 2. **Media tab:** Automatically lists detected HLS (`.m3u8`), DASH (`.mpd`), and video streams for the active tab — the toolbar icon shows a numeric blue **media badge** when streams are found. View quality tags (`1080p`, `720p`, …), file sizes, attached subtitle counts, copy stream URLs, clear the list, or send straight to MDM.
@@ -176,7 +178,7 @@ Once installed and connected (green **Connected · v0.3.5** pill in the popup he
 | Flag | Description |
 |---|---|
 | `--help`, `-h` | Prints CLI usage and exits |
-| `--version`, `-V` | Prints application version (`0.3.5`) and exits |
+| `--version`, `-V` | Prints application version (`0.3.6`) and exits |
 | `--background` | Starts hidden in the system tray |
 | `--add <URL>` | Sends a download URL to the running instance (or starts and queues it) |
 | `--headless` | Downloads the `--add` URL without opening a UI window and exits |
@@ -226,6 +228,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-check.ps1
 - [x] UI Redesign: `egui` (`eframe 0.38` + `glow`), embedded Inter v4.1 + isolated Phosphor icons, System/Light/Dark + 5 accent presets + Windows 11 Mica, frameless chrome, right Inspector with live speed & segment charts, matching Light/Dark extension popup
 - [x] **v0.3.0-beta:** Dual-language TR/EN (`i18n`), HLS `METHOD=AES-128` (Windows CNG), DASH duration-based `<SegmentTemplate>` & `<SegmentBase>`, `yt-dlp` split muxing + Deno + `--proxy`, stream quality picker, DPAPI cookie/proxy protection, HTTP 401/407 Basic/Digest Auth modal, system proxy support, per-download speed limits, `ITaskbarList3` progress & adaptive tray icon, Extension v2 (4-tab popup, context menus, media badge, `storage.session`, `.xpi`, `chromium-store`), portable zero-trace opt-in registration, expanded browser registry keys, Diagnostics Log Viewer, and optional GitHub Releases update checker
 - [x] **v0.3.5-beta:** Full Turkish/Unicode filename integrity (`windows-1254`/`iso-8859-9`, mojibake repair, `PYTHONUTF8=1`), dedicated **Folders & Categories** settings tab, vertically centered search bar, compact IDM-style **Download Captured** secondary native window, SHA-256 verified **in-app self-updater** (Installed & Portable) with official GitHub HTTPS origin allowlist, **Smart Extension Hub** (1-click Firefox `.xpi` & Chromium managed updates), clear optional media tool cards with 1-click `yt-dlp`/`ffmpeg`/`deno` managed installation, YouTube/video page detection + Shadow DOM on-video hover button (RTX VSR/HDR safe), and automatic loopback proxy exemption
+- [x] **v0.3.6-beta:** Resumable YouTube / `yt-dlp` video and audio streams with a combined total size, self-updater that replaces a running native host and rolls back on failure, signed-only Firefox `.xpi` installs, and a header layout that adapts to narrow windows
 - [ ] Beta field testing: live Firefox (Private / Containers), Chromium MV3, and external `ffmpeg`/`yt-dlp`/`deno` workflows
 - [ ] Planned: `MirrorPool` UI, `mdm://` protocol handler, and store publication on AMO / Chrome Web Store / Edge Add-ons
 

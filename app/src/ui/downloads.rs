@@ -22,6 +22,15 @@ use super::widgets::{
 };
 use super::{MdmApp, NavSection, RowAction, SortCol};
 
+/// Room the "New Download" button needs next to the title, including gaps.
+const HEADER_NEW_BUTTON_W: f32 = 170.0;
+/// Room for every header control on one row, with a usable search box.
+const HEADER_CONTROLS_W: f32 = 560.0;
+/// Room for the tools plus a usable search box on the second row.
+const HEADER_SECOND_ROW_W: f32 = 400.0;
+/// Room for the sort dropdown and direction button.
+const SORT_CONTROLS_W: f32 = 160.0;
+
 pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
     let p = app.palette;
 
@@ -88,31 +97,53 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
         .fill(Color32::TRANSPARENT)
         .inner_margin(inner_margin)
         .show(ui, |ui| {
+            let sub = if active_count > 0 {
+                if lang.is_en() {
+                    format!("{total_count} items · {active_count} active")
+                } else {
+                    format!("{total_count} öğe · {active_count} aktif")
+                }
+            } else if lang.is_en() {
+                format!("{total_count} items")
+            } else {
+                format!("{total_count} öğe")
+            };
+            let title_font = FontId::new(20.0, bold_family());
+            let sub_font = FontId::new(12.0, medium_family());
+            let text_w = |text: &str, font: &FontId| {
+                ui.painter()
+                    .layout_no_wrap(text.to_owned(), font.clone(), p.text_primary)
+                    .size()
+                    .x
+            };
+            let sub_w = text_w(&sub, &sub_font);
+            // When the title and all controls cannot share one row (narrow window or
+            // open inspector), search and tools move to a second row.
+            let title_w = text_w(&title, &title_font);
+            let compact = ui.available_width() < title_w + sub_w + HEADER_CONTROLS_W;
+            // The title matters more than the item count when both do not fit.
+            let show_sub = ui.available_width() >= title_w + sub_w + HEADER_NEW_BUTTON_W;
+            let sub_w = if show_sub { sub_w } else { 0.0 };
+
             // Single uniform 32px-aligned header row
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
-                ui.label(
-                    egui::RichText::new(title)
-                        .font(FontId::new(20.0, bold_family()))
-                        .color(p.text_primary),
-                );
-                let sub = if active_count > 0 {
-                    if lang.is_en() {
-                        format!("{total_count} items · {active_count} active")
-                    } else {
-                        format!("{total_count} öğe · {active_count} aktif")
-                    }
-                } else if lang.is_en() {
-                    format!("{total_count} items")
-                } else {
-                    format!("{total_count} öğe")
-                };
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(sub)
-                        .font(FontId::new(12.0, medium_family()))
-                        .color(p.text_muted),
-                );
+                let title_max = (ui.available_width() - sub_w - HEADER_NEW_BUTTON_W).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(title_max);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .font(title_font)
+                                .color(p.text_primary),
+                        )
+                        .truncate(),
+                    );
+                });
+                if show_sub {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(sub).font(sub_font).color(p.text_muted));
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -128,123 +159,32 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                         app.open_new_dialog();
                     }
 
-                    // Uniform 32px Speed limit dropdown pill (displays custom values accurately!)
-                    let spd_idx = app.speed_limit_index;
-                    let settings_snap = app.manager.settings.lock().clone();
-                    let spd_active = !settings_snap.speed_limit_mode.eq_ignore_ascii_case("off")
-                        && settings_snap.speed_limit_bps > 0;
-                    let spd_text = super::format::speed_limit_display_label(
-                        settings_snap.speed_limit_bps,
-                        &settings_snap.speed_limit_mode,
-                        app.lang,
-                    );
-                    let spd_col = if spd_active { p.accent } else { p.text_secondary };
-                    let spd_job = icon_text_job(
-                        icons::SPEEDOMETER,
-                        &spd_text,
-                        13.0,
-                        12.0,
-                        medium_family(),
-                        spd_col,
-                        spd_col,
-                    );
-                    egui::ComboBox::from_id_salt("header_speed_limit")
-                        .width(124.0)
-                        .height(220.0)
-                        .selected_text(spd_job)
-                        .show_ui(ui, |ui| {
-                            for idx in 0..=4 {
-                                let lbl = super::format::speed_limit_label_lang(idx, app.lang);
-                                if ui.selectable_label(spd_idx == idx, lbl).clicked() {
-                                    app.apply_speed_limit_preset(idx);
-                                }
-                            }
-                        });
-
-                    if icon_button(
-                        ui,
-                        icons::BROOM,
-                        crate::i18n::t(app.lang, "Tamamlananları temizle", "Clear completed"),
-                        false,
-                        32.0,
-                        &p,
-                    )
-                    .clicked()
-                    {
-                        app.clear_completed();
-                    }
-                    if icon_button(
-                        ui,
-                        icons::PLAY,
-                        crate::i18n::t(app.lang, "Tümünü sürdür", "Resume all"),
-                        false,
-                        32.0,
-                        &p,
-                    )
-                    .clicked()
-                    {
-                        app.resume_all();
-                    }
-                    if icon_button(
-                        ui,
-                        icons::PAUSE,
-                        crate::i18n::t(app.lang, "Tümünü duraklat", "Pause all"),
-                        false,
-                        32.0,
-                        &p,
-                    )
-                    .clicked()
-                    {
-                        app.pause_all();
-                    }
-
-                    // Left-to-right search pill (explicitly overrides parent right_to_left!)
-                    if ui.available_width() >= 120.0 {
-                        let search_w = (ui.available_width() - 12.0).clamp(110.0, 220.0);
-                        let search_frame = Frame::new()
-                            .fill(p.input_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 0));
-                        search_frame.show(ui, |ui| {
-                            let inner_w = (search_w - 20.0).max(80.0);
-                            ui.set_width(inner_w);
-                            ui.set_height(30.0);
-                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 7.0;
-                                ui.label(icon_rich(icons::MAGNIFYING_GLASS, 13.5, p.text_muted));
-                                let clear_reserve = if app.search.is_empty() { 4.0 } else { 24.0 };
-                                let edit_w = (ui.available_width() - clear_reserve).max(40.0);
-                                let edit = egui::TextEdit::singleline(&mut app.search)
-                                    .frame(egui::Frame::NONE)
-                                    .desired_width(edit_w)
-                                    .align(Align2::LEFT_CENTER)
-                                    .min_size(Vec2::new(edit_w, 28.0))
-                                    .hint_text(crate::i18n::t(lang, "Ara (Ctrl+F)", "Search (Ctrl+F)"));
-                                let resp = ui.add(edit);
-                                app.search_input_id = Some(resp.id);
-                                if app.request_search_focus {
-                                    resp.request_focus();
-                                    app.request_search_focus = false;
-                                }
-                                if !app.search.is_empty()
-                                    && icon_button(
-                                        ui,
-                                        icons::X,
-                                        crate::i18n::t(lang, "Temizle", "Clear"),
-                                        false,
-                                        18.0,
-                                        &p,
-                                    )
-                                    .clicked()
-                                {
-                                    app.search.clear();
-                                }
-                            });
-                        });
+                    if !compact {
+                        header_tools(ui, app, &p);
+                        header_search(ui, app, &p, 220.0);
                     }
                 });
             });
+
+            if compact {
+                // Too narrow even for search next to the tools: give search its own row.
+                let split_search = ui.available_width() < HEADER_SECOND_ROW_W;
+                ui.add_space(8.0);
+                if split_search {
+                    ui.horizontal(|ui| header_search(ui, app, &p, f32::INFINITY));
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.set_min_height(34.0);
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        header_tools(ui, app, &p);
+                        if !split_search {
+                            header_search(ui, app, &p, f32::INFINITY);
+                        }
+                    });
+                });
+            }
 
             ui.add_space(12.0);
 
@@ -278,6 +218,9 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                     app.retry_all_failed();
                 }
 
+                if ui.available_size_before_wrap().x < SORT_CONTROLS_W {
+                    ui.end_row();
+                }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let (dir_icon, dir_tip) = if app.sort_asc {
@@ -385,6 +328,128 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
     if app.selected_ids.len() > 1 {
         show_batch_bar(ui, app, &p);
     }
+}
+
+/// Speed limit dropdown and bulk actions (called inside a right-to-left layout).
+fn header_tools(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    // Uniform 32px Speed limit dropdown pill (displays custom values accurately!)
+    let spd_idx = app.speed_limit_index;
+    let settings_snap = app.manager.settings.lock().clone();
+    let spd_active = !settings_snap.speed_limit_mode.eq_ignore_ascii_case("off")
+        && settings_snap.speed_limit_bps > 0;
+    let spd_text = super::format::speed_limit_display_label(
+        settings_snap.speed_limit_bps,
+        &settings_snap.speed_limit_mode,
+        app.lang,
+    );
+    let spd_col = if spd_active { p.accent } else { p.text_secondary };
+    let spd_job = icon_text_job(
+        icons::SPEEDOMETER,
+        &spd_text,
+        13.0,
+        12.0,
+        medium_family(),
+        spd_col,
+        spd_col,
+    );
+    egui::ComboBox::from_id_salt("header_speed_limit")
+        .width(124.0)
+        .height(220.0)
+        .selected_text(spd_job)
+        .show_ui(ui, |ui| {
+            for idx in 0..=4 {
+                let lbl = super::format::speed_limit_label_lang(idx, app.lang);
+                if ui.selectable_label(spd_idx == idx, lbl).clicked() {
+                    app.apply_speed_limit_preset(idx);
+                }
+            }
+        });
+
+    if icon_button(
+        ui,
+        icons::BROOM,
+        crate::i18n::t(app.lang, "Tamamlananları temizle", "Clear completed"),
+        false,
+        32.0,
+        p,
+    )
+    .clicked()
+    {
+        app.clear_completed();
+    }
+    if icon_button(
+        ui,
+        icons::PLAY,
+        crate::i18n::t(app.lang, "Tümünü sürdür", "Resume all"),
+        false,
+        32.0,
+        p,
+    )
+    .clicked()
+    {
+        app.resume_all();
+    }
+    if icon_button(
+        ui,
+        icons::PAUSE,
+        crate::i18n::t(app.lang, "Tümünü duraklat", "Pause all"),
+        false,
+        32.0,
+        p,
+    )
+    .clicked()
+    {
+        app.pause_all();
+    }
+}
+
+fn header_search(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette, max_w: f32) {
+    let lang = app.lang;
+    // Full-width search lines up with the left edge; otherwise keep clear of the title.
+    let gap = if max_w.is_finite() { 12.0 } else { 2.0 };
+    // Left-to-right search pill (explicitly overrides parent right_to_left!)
+    let search_w = (ui.available_width() - gap).clamp(110.0, max_w);
+    let search_frame = Frame::new()
+        .fill(p.input_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 0));
+    search_frame.show(ui, |ui| {
+        let inner_w = (search_w - 20.0).max(80.0);
+        ui.set_width(inner_w);
+        ui.set_height(30.0);
+        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            ui.label(icon_rich(icons::MAGNIFYING_GLASS, 13.5, p.text_muted));
+            let clear_reserve = if app.search.is_empty() { 4.0 } else { 24.0 };
+            let edit_w = (ui.available_width() - clear_reserve).max(40.0);
+            let edit = egui::TextEdit::singleline(&mut app.search)
+                .frame(egui::Frame::NONE)
+                .desired_width(edit_w)
+                .align(Align2::LEFT_CENTER)
+                .min_size(Vec2::new(edit_w, 28.0))
+                .hint_text(crate::i18n::t(lang, "Ara (Ctrl+F)", "Search (Ctrl+F)"));
+            let resp = ui.add(edit);
+            app.search_input_id = Some(resp.id);
+            if app.request_search_focus {
+                resp.request_focus();
+                app.request_search_focus = false;
+            }
+            if !app.search.is_empty()
+                && icon_button(
+                    ui,
+                    icons::X,
+                    crate::i18n::t(lang, "Temizle", "Clear"),
+                    false,
+                    18.0,
+                    p,
+                )
+                .clicked()
+            {
+                app.search.clear();
+            }
+        });
+    });
 }
 
 fn show_banners(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {

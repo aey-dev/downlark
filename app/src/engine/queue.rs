@@ -944,6 +944,11 @@ impl QueueManager {
                 let rec = db.get_download(&id_c)?;
                 let status = rec.as_ref().map(|r| r.status.clone());
                 let dest = rec.map(|r| r.dest_path);
+                if status.as_deref() != Some("completed") {
+                    if let Some(path) = dest.as_deref() {
+                        super::ytdlp_stream::remove_work_dir(Path::new(path), &id_c);
+                    }
+                }
                 db.clear_cookies_for_download(&id_c)?;
                 if status.as_deref() != Some("completed") {
                     db.set_status(&id_c, "cancelled", None)?;
@@ -992,6 +997,9 @@ impl QueueManager {
         let dest = tokio::task::spawn_blocking(move || -> Result<Option<String>, EngineError> {
             let db = store_c.lock();
             let dest = db.get_download(&id_c)?.map(|r| r.dest_path);
+            if let Some(path) = dest.as_deref() {
+                super::ytdlp_stream::remove_work_dir(Path::new(path), &id_c);
+            }
             db.delete_download(&id_c)?;
             Ok(dest)
         })

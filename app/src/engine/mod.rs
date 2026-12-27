@@ -17,6 +17,7 @@ pub mod segment;
 pub mod site;
 pub mod speed;
 pub mod writer;
+pub mod ytdlp_stream;
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -1218,21 +1219,37 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     }
     if let Some(mut detected) = detected_media {
         let mut active_manifest = manifest_body;
-        let mut ytdlp_split_audio: Option<String> = None;
+        let mut ytdlp_split: Option<(ytdlp_stream::YtStream, ytdlp_stream::YtStream)> = None;
         if detected == DetectedMedia::YtDlp {
             let resolved = resolve_ytdlp_media(&current_record, &settings).await?;
-            ytdlp_split_audio = resolved.audio_url;
+            ytdlp_split = resolved.split;
             current_record.final_url = resolved.url.clone();
             if !site::cookies_may_go(&current_record.url, &current_record.final_url) {
                 headers.remove(COOKIE);
                 headers.remove(reqwest::header::AUTHORIZATION);
             }
-            if let Some(new_name) = resolved.filename {
+            // An unfinished job keeps its destination (and thus its partial data).
+            let continuing = {
+                let dest = PathBuf::from(&current_record.dest_path);
+                !segments.is_empty()
+                    || (current_record.downloaded > 0 && filename::long_path(&dest).is_file())
+                    || ytdlp_stream::is_continuation(&dest, &id, current_record.downloaded)
+            };
+            if segments.is_empty() {
+                // A total stored by an earlier split attempt must not skip the probe below.
+                current_record.total_size = None;
+            }
+            if let Some(new_name) = resolved.filename.filter(|_| !continuing) {
                 let dest_dir = Path::new(&current_record.dest_path)
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from(&settings.download_dir));
-                let next_dest = unique_path(&dest_dir, &new_name);
+                let next_dest = ytdlp_stream::reserve_dest(
+                    &dest_dir,
+                    &new_name,
+                    &id,
+                    ytdlp_split.is_some(),
+                )?;
                 let final_name = next_dest
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1298,59 +1315,25 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                 .await;
             }
             DetectedMedia::YtDlp => {
-                if let Some(audio_url) = ytdlp_split_audio {
+                if let Some((video, audio)) = ytdlp_split {
                     let orig_dest = PathBuf::from(&current_record.dest_path);
                     let output_path = ensure_media_output_path(&orig_dest, "mp4");
-                    let work_dir = PathBuf::from(format!("{}.mdm-ytdlp", output_path.to_string_lossy()));
-                    let v_tasks = vec![MediaSegmentTask {
-                        url: current_record.final_url.clone(),
-                        byte_range: None,
-                        hls_key: None,
-                        media_seq: 0,
-                    }];
-                    let a_tasks = vec![MediaSegmentTask {
-                        url: audio_url,
-                        byte_range: None,
-                        hls_key: None,
-                        media_seq: 0,
-                    }];
-                    let mut total_dl = 0u64;
-                    let v_files = download_media_segments(
+                    let work_dir = ytdlp_stream::work_dir_for(&orig_dest);
+                    let outcome = ytdlp_stream::download_split_streams(
                         &client,
-                        &current_record.url,
-                        &v_tasks,
+                        &video,
+                        &audio,
                         &work_dir,
-                        "yv",
                         &headers,
                         &control,
                         &limiters,
                         read_timeout,
                         &current_record,
-                        &mut total_dl,
                         &store,
                         &on_progress,
                     )
                     .await?;
-                    let a_files = if !control.stopped() {
-                        download_media_segments(
-                            &client,
-                            &current_record.url,
-                            &a_tasks,
-                            &work_dir,
-                            "ya",
-                            &headers,
-                            &control,
-                            &limiters,
-                            read_timeout,
-                            &current_record,
-                            &mut total_dl,
-                            &store,
-                            &on_progress,
-                        )
-                        .await?
-                    } else {
-                        Vec::new()
-                    };
+                    let total_dl = outcome.downloaded;
                     if control.stopped() {
                         return handle_media_stop(
                             &store,
@@ -1363,6 +1346,8 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         )
                         .await;
                     }
+                    let mut v_files = outcome.files;
+                    let a_files = v_files.split_off(v_files.len().min(1));
                     let custom_ffmpeg = non_empty_path(&settings.custom_ffmpeg_path).map(Path::to_path_buf);
                     let managed = managed_tools_dir();
                     let out_c = output_path.clone();
@@ -1416,6 +1401,11 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         &on_progress,
                     )
                     .await;
+                }
+                // Resolved to a single stream: any earlier split work directory is obsolete.
+                let dest = PathBuf::from(&current_record.dest_path);
+                if ytdlp_stream::is_continuation(&dest, &id, 0) {
+                    ytdlp_stream::remove_work_dir(&dest, &id);
                 }
             }
         }
@@ -3119,7 +3109,8 @@ const MEDIA_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct ResolvedYtDlp {
     url: String,
-    audio_url: Option<String>,
+    /// Video and audio when `yt-dlp` returned them as separate streams.
+    split: Option<(ytdlp_stream::YtStream, ytdlp_stream::YtStream)>,
     filename: Option<String>,
     media_kind: Option<String>,
 }
@@ -3219,6 +3210,20 @@ pub async fn probe_ytdlp_qualities(
     Ok(external::parse_ytdlp_quality_options(&json))
 }
 
+fn ytdlp_stream_from_json(fmt: &serde_json::Value, url: &str) -> ytdlp_stream::YtStream {
+    let size = external::ytdlp_format_size(fmt);
+    ytdlp_stream::YtStream {
+        url: url.to_string(),
+        format_id: fmt
+            .get("format_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        size: size.map(|(bytes, _)| bytes),
+        exact_size: size.is_some_and(|(_, exact)| exact),
+    }
+}
+
 async fn resolve_ytdlp_media(
     record: &DownloadRecord,
     settings: &Settings,
@@ -3312,7 +3317,8 @@ async fn resolve_ytdlp_media(
         .map_err(|e| EngineError::Message(format!("yt-dlp JSON ayrıştırılamadı: {e}")))?;
 
     let mut video_url: Option<String> = None;
-    let mut audio_url: Option<String> = None;
+    let mut audio: Option<ytdlp_stream::YtStream> = None;
+    let mut video = ytdlp_stream::YtStream::default();
     let mut protocol = json
         .get("protocol")
         .and_then(|v| v.as_str())
@@ -3335,16 +3341,18 @@ async fn resolve_ytdlp_media(
             let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
             if vcodec != "none" && video_url.is_none() {
                 video_url = Some(fu.to_string());
+                video = ytdlp_stream_from_json(fmt, fu);
                 if let Some(p) = fmt.get("protocol").and_then(|v| v.as_str()) {
                     protocol = p.to_ascii_lowercase();
                 }
                 if let Some(e) = fmt.get("ext").and_then(|v| v.as_str()) {
                     ext = e.to_string();
                 }
-            } else if acodec != "none" && vcodec == "none" && audio_url.is_none() {
-                audio_url = Some(fu.to_string());
+            } else if acodec != "none" && vcodec == "none" && audio.is_none() {
+                audio = Some(ytdlp_stream_from_json(fmt, fu));
             } else if video_url.is_none() {
                 video_url = Some(fu.to_string());
+                video = ytdlp_stream_from_json(fmt, fu);
             }
         }
     } else if let Some(last_fmt) = json.get("formats").and_then(|f| f.as_array()).and_then(|a| a.last()) {
@@ -3366,8 +3374,8 @@ async fn resolve_ytdlp_media(
             "Güvenlik nedeniyle yt-dlp medya adresi engellendi".into(),
         ));
     }
-    if let Some(ref au) = audio_url {
-        if site::is_ssrf_redirect_blocked(&record.url, au) {
+    if let Some(ref au) = audio {
+        if site::is_ssrf_redirect_blocked(&record.url, &au.url) {
             return Err(EngineError::Message(
                 "Güvenlik nedeniyle yt-dlp ses adresi engellendi".into(),
             ));
@@ -3383,9 +3391,10 @@ async fn resolve_ytdlp_media(
     let title = json.get("title").and_then(|v| v.as_str());
     let filename = title.map(|t| sanitize_filename(&format!("{t}.{ext}")));
 
+    video.url.clone_from(&resolved_url);
     Ok(ResolvedYtDlp {
         url: resolved_url,
-        audio_url,
+        split: audio.map(|audio| (video, audio)),
         filename,
         media_kind,
     })

@@ -79,6 +79,11 @@ pub enum ServerMode {
     },
     /// Redirects HEAD or GET `/head` -> `/real/file`.
     RedirectToReal,
+    /// First response is truncated mid-body; later ones honour `Range` / `If-Range`.
+    CutFirst {
+        etag: String,
+        cut_after: usize,
+    },
     /// Sleeps before answering probe/GET (tests non-blocking enqueue_fast).
     SlowProbe {
         delay: Duration,
@@ -93,6 +98,8 @@ pub struct TestServer {
     pub signed_v1_hits: Arc<AtomicUsize>,
     pub signed_v2_hits: Arc<AtomicUsize>,
     pub saw_if_range: Arc<AtomicBool>,
+    /// Every `Range` header value, in arrival order.
+    pub range_log: Arc<std::sync::Mutex<Vec<String>>>,
     pub shutdown: Arc<AtomicBool>,
 }
 
@@ -184,6 +191,8 @@ pub async fn spawn_test_server(data: Vec<u8>, mode: ServerMode) -> TestServer {
     let signed_v1_hits = Arc::new(AtomicUsize::new(0));
     let signed_v2_hits = Arc::new(AtomicUsize::new(0));
     let saw_if_range = Arc::new(AtomicBool::new(false));
+    let range_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log_c = range_log.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let data_arc = Arc::new(data);
@@ -208,6 +217,7 @@ pub async fn spawn_test_server(data: Vec<u8>, mode: ServerMode) -> TestServer {
             let v1_c = v1_c.clone();
             let v2_c = v2_c.clone();
             let if_range_c = if_range_c.clone();
+            let log_c = log_c.clone();
             let base = base_c.clone();
 
             tokio::spawn(async move {
@@ -236,6 +246,7 @@ pub async fn spawn_test_server(data: Vec<u8>, mode: ServerMode) -> TestServer {
                 let range_hdr = headers.get("range").cloned();
                 if range_hdr.is_some() {
                     range_c.fetch_add(1, Ordering::SeqCst);
+                    log_c.lock().unwrap().extend(range_hdr.clone());
                 }
                 let if_range = headers.get("if-range").cloned();
                 if if_range.is_some() {
@@ -243,6 +254,31 @@ pub async fn spawn_test_server(data: Vec<u8>, mode: ServerMode) -> TestServer {
                 }
 
                 match mode {
+                    ServerMode::CutFirst { etag, cut_after } => {
+                        if idx == 0 {
+                            // Promise the whole body, then drop the connection early.
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&data[..cut_after.min(data.len())]).await;
+                            let _ = socket.flush().await;
+                        } else {
+                            serve_standard(
+                                &mut socket,
+                                method,
+                                &data,
+                                range_hdr.as_deref(),
+                                if_range.as_deref(),
+                                Some(etag.as_str()),
+                                None,
+                                false,
+                                Duration::ZERO,
+                            )
+                            .await;
+                        }
+                    }
                     ServerMode::Standard {
                         etag,
                         last_modified,
@@ -660,6 +696,7 @@ pub async fn spawn_test_server(data: Vec<u8>, mode: ServerMode) -> TestServer {
         signed_v1_hits,
         signed_v2_hits,
         saw_if_range,
+        range_log,
         shutdown,
     }
 }

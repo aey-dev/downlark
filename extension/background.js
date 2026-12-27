@@ -3,7 +3,7 @@
 
 // --- src/shared/constants.js ---
 const HOST = "com.mydownloadmanager.host";
-const EXTENSION_VERSION = "0.3.5";
+const EXTENSION_VERSION = "0.3.6";
 
 const CAPTURE_TIMEOUT_MS = 20000;
 const CAPTURE_DEADLINE_MARGIN_MS = 2000;

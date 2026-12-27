@@ -158,6 +158,20 @@ fn is_safe_format_selector(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'[' | b']' | b'=' | b'<' | b'>' | b'/' | b'+' | b'-' | b'_' | b'.'))
 }
 
+/// Byte size of a `yt-dlp` format and whether it is exact (`filesize` vs `filesize_approx`).
+/// `filesize_approx` is frequently a JSON float.
+pub fn ytdlp_format_size(fmt: &serde_json::Value) -> Option<(u64, bool)> {
+    let read = |key: &str| {
+        let v = fmt.get(key)?;
+        v.as_u64()
+            .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as u64))
+            .filter(|&s| s > 0)
+    };
+    read("filesize")
+        .map(|s| (s, true))
+        .or_else(|| read("filesize_approx").map(|s| (s, false)))
+}
+
 /// Parses a `yt-dlp -J` JSON object into an optional title and deduplicated quality options
 /// (highest video height first, plus an Audio Only M4A option).
 pub fn parse_ytdlp_quality_options(json: &serde_json::Value) -> (Option<String>, Vec<YtDlpQualityOption>) {
@@ -177,11 +191,7 @@ pub fn parse_ytdlp_quality_options(json: &serde_json::Value) -> (Option<String>,
         for fmt in formats {
             let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
             let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
-            let size = fmt
-                .get("filesize")
-                .or_else(|| fmt.get("filesize_approx"))
-                .and_then(|v| v.as_u64())
-                .filter(|&s| s > 0);
+            let size = ytdlp_format_size(fmt).map(|(bytes, _)| bytes);
             let ext = fmt
                 .get("ext")
                 .and_then(|v| v.as_str())

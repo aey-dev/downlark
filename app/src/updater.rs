@@ -227,7 +227,7 @@ fn parse_release_json(v: &serde_json::Value) -> Result<ReleaseInfo, String> {
             };
             if lower == "sha256sums.txt" {
                 sha256sums_url = Some(dl);
-            } else if lower.contains("firefox") && lower.ends_with(".xpi") {
+            } else if lower.contains("firefox") && lower.ends_with("-signed.xpi") {
                 firefox_xpi = Some(asset);
             } else if lower.contains("chromium") && !lower.contains("store") && lower.ends_with(".zip") {
                 chromium_zip = Some(asset);
@@ -629,6 +629,146 @@ fn find_single_root_dir(dir: &Path) -> PathBuf {
     }
 }
 
+/// 60 x 250 ms = 15 s for the old process to exit before the update is abandoned.
+const UPDATE_WAIT_STEPS: u32 = 60;
+
+/// Body of `apply-update.ps1`. Running executables cannot be overwritten but can be renamed,
+/// so each `.exe` is moved aside first (same approach as `scripts/install-app.ps1`).
+const UPDATE_SCRIPT_BODY: &str = r#"$exe = Join-Path $dst $exeName
+$log = Join-Path $PSScriptRoot 'apply-update.log'
+$replaced = New-Object System.Collections.ArrayList
+
+function Write-Log([string]$Message) {
+  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format s) + ' ' + $Message) -Encoding UTF8 } catch {}
+}
+
+function Get-BackupPath([string]$Path) {
+  return $Path + '.' + (Get-Date).ToString('yyyyMMddHHmmssfff') + '.old.exe'
+}
+
+function Install-BinaryWithRename([string]$Source, [string]$Destination) {
+  if (-not (Test-Path -LiteralPath $Destination)) {
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    return
+  }
+  $backup = Get-BackupPath $Destination
+  Move-Item -LiteralPath $Destination -Destination $backup -Force
+  try {
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+  } catch {
+    Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $backup -Destination $Destination -Force -ErrorAction SilentlyContinue
+    throw
+  }
+  [void]$replaced.Add(@{ Path = $Destination; Backup = $backup })
+}
+
+for ($i = 0; $i -lt $waitSteps; $i++) {
+  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 250
+}
+if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {
+  Write-Log "Update skipped: process $pidToWait is still running."
+  exit 1
+}
+
+$ok = $false
+try {
+  foreach ($name in @($exeName, 'mdm-native-host.exe')) {
+    $pattern = '^' + [regex]::Escape($name) + '\.\d{17}\.old\.exe$'
+    Get-ChildItem -LiteralPath $dst -Force -ErrorAction SilentlyContinue |
+      Where-Object { -not $_.PSIsContainer -and $_.Name -match $pattern } |
+      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+  }
+  $root = (Get-Item -LiteralPath $src -Force).FullName.TrimEnd('\')
+  # Executables last: a failure on any other file leaves them untouched.
+  $files = @(Get-ChildItem -LiteralPath $root -Recurse -Force |
+    Where-Object { -not $_.PSIsContainer } |
+    Sort-Object @{ Expression = { $_.Extension -ieq '.exe' } }, FullName)
+  foreach ($file in $files) {
+    $rel = $file.FullName.Substring($root.Length).TrimStart('\')
+    if (@('data', 'mdm.sqlite', 'mdm.sqlite-wal', 'mdm.sqlite-shm') -contains ($rel -split '\\')[0]) { continue }
+    $target = Join-Path $dst $rel
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Path $target -Parent))
+    if ($file.Extension -ieq '.exe') {
+      Install-BinaryWithRename $file.FullName $target
+    } else {
+      Copy-Item -LiteralPath $file.FullName -Destination $target -Force
+    }
+  }
+  $ok = $true
+  foreach ($item in $replaced) {
+    Remove-Item -LiteralPath $item.Backup -Force -ErrorAction SilentlyContinue
+  }
+} catch {
+  Write-Log "Update failed: $_"
+  foreach ($item in $replaced) {
+    try {
+      # Rename rather than delete: the new file may already be running.
+      if (Test-Path -LiteralPath $item.Path) {
+        Move-Item -LiteralPath $item.Path -Destination (Get-BackupPath $item.Path) -Force
+      }
+      Move-Item -LiteralPath $item.Backup -Destination $item.Path -Force
+    } catch {
+      Write-Log "Rollback failed for $($item.Path): $_"
+    }
+  }
+} finally {
+  if (Test-Path -LiteralPath $exe) {
+    try {
+      $start = New-Object System.Diagnostics.ProcessStartInfo
+      $start.FileName = $exe
+      $start.WorkingDirectory = $dst
+      [void][System.Diagnostics.Process]::Start($start)
+    } catch {
+      Write-Log "Restart failed: $_"
+    }
+  }
+}
+if ($ok) {
+  Start-Sleep -Milliseconds 500
+  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+}
+"#;
+
+/// PowerShell single-quoted literal; PowerShell also treats typographic quotes as `'`.
+fn ps_literal(raw: &str) -> String {
+    let mut out = String::from("'");
+    for c in raw.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// Starts with a UTF-8 BOM: Windows PowerShell 5.1 reads BOM-less files as ANSI.
+fn build_update_script(
+    pid: u32,
+    src: &Path,
+    dst: &Path,
+    stage: &Path,
+    exe_name: &str,
+    wait_steps: u32,
+) -> String {
+    let src = ps_literal(&src.to_string_lossy());
+    let dst = ps_literal(&dst.to_string_lossy());
+    let stage = ps_literal(&stage.to_string_lossy());
+    let exe_name = ps_literal(exe_name);
+    format!(
+        "\u{feff}$ErrorActionPreference = 'Stop'\n\
+         $pidToWait = {pid}\n\
+         $waitSteps = {wait_steps}\n\
+         $src = {src}\n\
+         $dst = {dst}\n\
+         $stage = {stage}\n\
+         $exeName = {exe_name}\n\
+         {UPDATE_SCRIPT_BODY}"
+    )
+}
+
 /// Downloads, SHA-256 verifies, extracts, and prepares the self-update PowerShell swap script.
 pub async fn download_and_stage_app_update<F>(
     release: &ReleaseInfo,
@@ -686,33 +826,13 @@ where
         .to_string();
 
     let script_path = updates_dir.join("apply-update.ps1");
-    let pid = std::process::id();
-    let src_s = payload_root.to_string_lossy().replace('\'', "''");
-    let dst_s = target_dir.to_string_lossy().replace('\'', "''");
-    let stage_s = staging_dir.to_string_lossy().replace('\'', "''");
-    let exe_s = exe_name.replace('\'', "''");
-
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         $pidToWait = {pid}\n\
-         $src = '{src_s}'\n\
-         $dst = '{dst_s}'\n\
-         $stage = '{stage_s}'\n\
-         $exe = Join-Path $dst '{exe_s}'\n\
-         for ($i = 0; $i -lt 60; $i++) {{\n\
-           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n\
-           Start-Sleep -Milliseconds 250\n\
-         }}\n\
-         Get-ChildItem -LiteralPath $src -Force | ForEach-Object {{\n\
-           if ($_.Name -ieq 'data' -or $_.Name -ieq 'mdm.sqlite' -or $_.Name -ieq 'mdm.sqlite-wal' -or $_.Name -ieq 'mdm.sqlite-shm') {{ return }}\n\
-           $target = Join-Path $dst $_.Name\n\
-           Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force\n\
-         }}\n\
-         if (Test-Path -LiteralPath $exe) {{\n\
-           Start-Process -FilePath $exe -WorkingDirectory $dst\n\
-         }}\n\
-         Start-Sleep -Milliseconds 500\n\
-         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue\n"
+    let script = build_update_script(
+        std::process::id(),
+        &payload_root,
+        &target_dir,
+        &staging_dir,
+        &exe_name,
+        UPDATE_WAIT_STEPS,
     );
     fs::write(&script_path, script).map_err(|e| e.to_string())?;
     on_progress(1.0, "Ready".into());
@@ -763,6 +883,11 @@ pub fn launch_staged_update_script(staged: &StagedUpdate) -> Result<(), String> 
     }
 }
 
+/// Signed `.xpi` shipped next to the app; unsigned builds are never used (Firefox rejects them).
+fn local_signed_xpi(app_dir: &Path) -> Option<PathBuf> {
+    Some(app_dir.join("extension").join("mdm-extension-firefox-signed.xpi")).filter(|p| p.is_file())
+}
+
 /// Finds a local or downloaded signed Firefox `.xpi`, verifies SHA-256 if downloaded, and returns its path.
 pub async fn prepare_firefox_xpi(
     release_opt: Option<&ReleaseInfo>,
@@ -788,17 +913,8 @@ pub async fn prepare_firefox_xpi(
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidates = [
-                dir.join("extension").join("mdm-extension-firefox-signed.xpi"),
-                dir.join("extension").join("mdm-extension-firefox.xpi"),
-                dir.join("extension").join("dist").join("mdm-extension-firefox.xpi"),
-            ];
-            for c in candidates {
-                if c.is_file() {
-                    return Ok(c);
-                }
-            }
+        if let Some(c) = exe.parent().and_then(local_signed_xpi) {
+            return Ok(c);
         }
     }
     Err("Signed Firefox .xpi not found locally or in latest GitHub release".into())
@@ -1268,5 +1384,236 @@ mod tests {
         assert!(!is_trusted_github_asset_url("http://github.com/a/b.zip"));
         assert!(!is_trusted_github_asset_url("https://evil.example/a.zip"));
         assert!(!is_trusted_github_asset_url("https://github.com.evil.example/a.zip"));
+    }
+
+    fn release_with_assets(names: &[&str]) -> ReleaseInfo {
+        let assets: Vec<_> = names
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "name": n,
+                    "browser_download_url": format!("https://github.com/aey-dev/mdm/releases/download/v1/{n}"),
+                    "size": 1,
+                })
+            })
+            .collect();
+        parse_release_json(&serde_json::json!({ "tag_name": "v1.0.0", "assets": assets })).unwrap()
+    }
+
+    #[test]
+    fn firefox_asset_is_always_the_signed_xpi() {
+        const SIGNED: &str = "mdm-extension-firefox-signed.xpi";
+        const UNSIGNED: &str = "mdm-extension-firefox.xpi";
+        for names in [[SIGNED, UNSIGNED], [UNSIGNED, SIGNED]] {
+            assert_eq!(release_with_assets(&names).firefox_xpi.unwrap().name, SIGNED);
+        }
+        assert!(release_with_assets(&[UNSIGNED]).firefox_xpi.is_none());
+    }
+
+    #[test]
+    fn local_xpi_lookup_ignores_unsigned_builds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ext = tmp.path().join("extension");
+        fs::create_dir_all(ext.join("dist")).unwrap();
+        fs::write(ext.join("mdm-extension-firefox.xpi"), b"u").unwrap();
+        fs::write(ext.join("dist").join("mdm-extension-firefox.xpi"), b"u").unwrap();
+        assert_eq!(local_signed_xpi(tmp.path()), None);
+        let signed = ext.join("mdm-extension-firefox-signed.xpi");
+        fs::write(&signed, b"s").unwrap();
+        assert_eq!(local_signed_xpi(tmp.path()), Some(signed));
+    }
+
+    #[cfg(windows)]
+    mod update_script {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+
+        const HOST: &str = "mdm-native-host.exe";
+        const APP: &str = "my-download-manager.exe";
+
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn system32(rel: &str) -> PathBuf {
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join(rel)
+        }
+
+        fn powershell() -> Command {
+            let mut cmd = Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"));
+            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass"])
+                .env_remove("PSModulePath")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd
+        }
+
+        /// Windowless exe that only writes `restarted.txt` next to itself and exits.
+        fn restart_probe(dir: &Path) -> Vec<u8> {
+            let out = dir.join("probe.exe");
+            let source = "class P { static void Main() { System.IO.File.WriteAllText(\
+                System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory, \
+                \"restarted.txt\"), \"ok\"); } }";
+            let status = powershell()
+                .arg("-Command")
+                .arg("Add-Type -TypeDefinition $env:MDM_PROBE_SRC -OutputType WindowsApplication -OutputAssembly $env:MDM_PROBE_OUT")
+                .env("MDM_PROBE_SRC", source)
+                .env("MDM_PROBE_OUT", &out)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            fs::read(out).unwrap()
+        }
+
+        fn put(root: &Path, rel: &str, data: &[u8]) {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, data).unwrap();
+        }
+
+        struct Dirs {
+            _tmp: tempfile::TempDir,
+            stage: PathBuf,
+            src: PathBuf,
+            dst: PathBuf,
+            script: PathBuf,
+            log: PathBuf,
+        }
+
+        fn dirs() -> Dirs {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().join("Yeni klas\u{f6}r \u{11f}\u{fc}\u{15f}\u{131}\u{f6}\u{e7}");
+            let d = Dirs {
+                stage: base.join("staging"),
+                src: base.join("staging").join("payload"),
+                dst: base.join("dst"),
+                script: base.join("apply-update.ps1"),
+                log: base.join("apply-update.log"),
+                _tmp: tmp,
+            };
+            fs::create_dir_all(&d.src).unwrap();
+            fs::create_dir_all(&d.dst).unwrap();
+            d
+        }
+
+        fn run(d: &Dirs, pid: u32, wait_steps: u32) {
+            let script = build_update_script(pid, &d.src, &d.dst, &d.stage, APP, wait_steps);
+            fs::write(&d.script, script).unwrap();
+            powershell().arg("-File").arg(&d.script).status().unwrap();
+        }
+
+        fn exited_pid() -> u32 {
+            let mut c = Command::new(system32("whoami.exe"))
+                .stdout(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            c.wait().unwrap();
+            c.id()
+        }
+
+        fn wait_restart(dst: &Path) -> bool {
+            (0..50).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                dst.join("restarted.txt").is_file()
+            })
+        }
+
+        #[test]
+        fn replaces_running_host_keeps_user_data_and_restarts() {
+            let d = dirs();
+            let probe = restart_probe(d._tmp.path());
+            put(&d.src, APP, &probe);
+            put(&d.src, HOST, b"new-host");
+            put(&d.src, "extension/dist/a.txt", b"new-ext");
+            put(&d.src, "data/mdm.sqlite", b"payload-db");
+            put(&d.src, "mdm.sqlite", b"payload-db");
+            put(&d.dst, APP, b"old-app");
+            put(&d.dst, "extension/dist/a.txt", b"old-ext");
+            put(&d.dst, "data/mdm.sqlite", b"user-db");
+            put(&d.dst, "mdm.sqlite", b"user-db");
+            let stale = format!("{HOST}.20200101000000000.old.exe");
+            let foreign = "other.exe.20200101000000000.old.exe";
+            put(&d.dst, &stale, b"x");
+            put(&d.dst, foreign, b"x");
+            fs::copy(system32("PING.EXE"), d.dst.join(HOST)).unwrap();
+            let mut host = KillOnDrop(
+                Command::new(d.dst.join(HOST))
+                    .args(["-n", "30", "127.0.0.1"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .unwrap(),
+            );
+
+            run(&d, exited_pid(), UPDATE_WAIT_STEPS);
+
+            assert!(host.0.try_wait().unwrap().is_none(), "old host must still be running");
+            assert!(!d.log.exists(), "{}", fs::read_to_string(&d.log).unwrap_or_default());
+            assert_eq!(fs::read(d.dst.join(HOST)).unwrap(), b"new-host");
+            assert_eq!(fs::read(d.dst.join("extension/dist/a.txt")).unwrap(), b"new-ext");
+            assert!(!d.dst.join("extension/extension").exists());
+            assert!(!d.dst.join("extension/dist/dist").exists());
+            assert_eq!(fs::read(d.dst.join("data/mdm.sqlite")).unwrap(), b"user-db");
+            assert_eq!(fs::read(d.dst.join("mdm.sqlite")).unwrap(), b"user-db");
+            assert!(!d.dst.join(stale).exists());
+            assert!(d.dst.join(foreign).exists());
+            assert!(!d.stage.exists());
+            assert!(wait_restart(&d.dst), "app was not restarted");
+        }
+
+        #[test]
+        fn failure_restores_executables_logs_and_restarts() {
+            let d = dirs();
+            let old_app = restart_probe(d._tmp.path());
+            let mut new_app = old_app.clone();
+            new_app.extend_from_slice(b"NEW");
+            for (name, new, old) in [
+                (APP, new_app.as_slice(), old_app.as_slice()),
+                (HOST, b"new-host", b"old-host"),
+                ("zz-locked.exe", b"new", b"old"),
+            ] {
+                put(&d.src, name, new);
+                put(&d.dst, name, old);
+            }
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(d.dst.join("zz-locked.exe"))
+                .unwrap();
+
+            run(&d, exited_pid(), UPDATE_WAIT_STEPS);
+            drop(lock);
+
+            assert_eq!(fs::read(d.dst.join(APP)).unwrap(), old_app);
+            assert_eq!(fs::read(d.dst.join(HOST)).unwrap(), b"old-host");
+            assert!(fs::read_to_string(&d.log).unwrap().contains("Update failed"));
+            assert!(d.stage.exists());
+            assert!(wait_restart(&d.dst), "app was not restarted");
+        }
+
+        #[test]
+        fn still_running_app_skips_copy_and_restart() {
+            let d = dirs();
+            put(&d.src, APP, b"new-app");
+            put(&d.dst, APP, b"old-app");
+
+            run(&d, std::process::id(), 2);
+
+            assert_eq!(fs::read(d.dst.join(APP)).unwrap(), b"old-app");
+            assert!(fs::read_to_string(&d.log).unwrap().contains("still running"));
+            assert!(d.stage.exists());
+        }
     }
 }
