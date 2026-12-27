@@ -162,8 +162,14 @@ fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     }
 }
 
+/// Windows may hand back the long form of an 8.3 path (`RUNNER~1`), so existing paths are
+/// resolved before the comparison.
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    let key = |path: &Path| {
+        let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        full.to_string_lossy().to_lowercase()
+    };
+    key(a) == key(b)
 }
 
 struct ComGuard;
