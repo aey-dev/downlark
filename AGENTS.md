@@ -42,6 +42,7 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
 - `mdm_proto::CHROMIUM_EXTENSION_ID`, `extension/build.mjs` içindeki sabit RSA-2048 açık anahtarı ve `scripts/*.ps1` içindeki eklenti kimlikleri her zaman birebir eşleşmelidir. Private key asla depoya eklenmez.
 - Firefox eklenti kimliği `my-download-manager@aey-dev.github.io` olarak sabitlenir (`mdm_proto::FIREFOX_EXTENSION_IDS` eski `my-download-manager@local` kimliğini de kabul eder); `data_collection_permissions.required = ["none"]` korunur.
 - `extension/src/**` altında yapılan her değişiklikten sonra `node extension/build.mjs` (CRLF → LF normalizasyonlu, dinamik `Cargo.toml` sürüm okumalı) çalıştırılarak `extension/dist/firefox`, `extension/dist/mdm-extension-firefox.xpi`, `extension/dist/chromium` (`key` ile), `extension/dist/chromium-store` (`key` olmadan) ve kök Firefox aynası güncel tutulur; ardından `node --test extension/tests/extension.test.mjs` geçirilmelidir.
+- **Sürüm Senkronizasyonu (Zorunlu — CI #9 Dersi):** `Cargo.toml` içindeki `[workspace.package].version` her değiştirildiğinde `extension/src/shared/constants.js` içindeki `EXTENSION_VERSION` değeri de **birebir aynı** sürüme güncellenmeli ve `node extension/build.mjs` yeniden çalıştırılmalıdır. Aksi halde `release.yml` dinamik okuduğu için geçse bile `.github/workflows/ci.yml` (`Verify workspace and extension version sync`) ve `extension/build.mjs` fail verir.
 - **AMO Unlisted Otomatik İmzalama:** `WEB_EXT_API_KEY` ve `WEB_EXT_API_SECRET` **yalnızca GitHub Repository Secrets** içinde tutulur; asla repoya veya sohbete yazılmaz. AMO aynı sürüm numarasını (`version`) yalnızca **bir kez** imzalar; her yeni imzalı release için sürüm artırılmalıdır.
 
 ## 6. Derleme, Doğrulama, Release ve Disk Bakımı
@@ -59,11 +60,11 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
 ## 7. Commit, Push ve Release Protokolü
 
 - **Commit/Push Öncesi Zorunlu Güvenlik Kontrolü:** Her `git commit` ve `git push` işleminden **önce** istisnasız:
-  1. `git status` ve `git diff --cached` incelenir; gereksiz, geçici veya makineye özel dosya eklenmediği doğrulanır.
+  1. `git status` ve `git diff --cached` incelenir; gereksiz, geçici veya makineye özel dosya eklenmediği doğrulanır. Sürüm değiştiyse `Cargo.toml` `[workspace.package].version` == `extension/src/shared/constants.js` `EXTENSION_VERSION` ve `node extension/build.mjs` çıktılarının güncel (drift-free) olduğu kontrol edilir.
   2. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-check.ps1` çalıştırılır (staged dosyaları, yasaklı yolları, kişisel yol/e-posta/özel IP/token/private key desenlerini ve `user.email`'in `@users.noreply.github.com` olmasını denetler). Herhangi bir ihlal varsa commit/push **yapılmaz**.
   3. Commit mesajı kısa, anlaşılır ve Conventional Commits biçiminde tutulur (`<= 60` karakter başlık; ör. `fix: handle utf-8 boundary in Content-Range`).
 - **Release Akışı ("release yapalım"):**
-  1. Tüm değişikliklerin zorunlu doğrulama kapısından (Bölüm 6) ve `scripts/security-check.ps1 -All` denetiminden geçtiğinden ve `main` dalına push edildiğinden emin olunur.
+  1. Tüm değişikliklerin zorunlu doğrulama kapısından (Bölüm 6), sürüm senkronizasyonundan (`Cargo.toml` == `extension/src/shared/constants.js` `EXTENSION_VERSION` + `node extension/build.mjs`) ve `scripts/security-check.ps1 -All` denetiminden geçtiğinden ve `main` dalına push edildiğinden emin olunur.
   2. Son tag'den (`git log <last-tag>..HEAD`) düzenli, kategorize edilmiş (**İngilizce**: `Added` / `Fixed` / `Security`) güncelleme notları hazırlanır (repo dili İngilizce olduğu için release notları da İngilizce tutulur).
   3. Beta sürecinde sürüm adı içinde `-beta` kullanılır (ör. `v0.3.0-beta`), ancak GitHub Release **`Pre-release` olarak işaretlenmez** (`Latest` olarak ana sayfada görünmesi için `.github/workflows/release.yml` varsayılanı `is_pre="false"`). Kararlı sürümde düz `vX.Y.Z` kullanılır.
   4. Annotated tag oluşturulup (`git tag -a vX.Y.Z-beta.N -m "..."`) push edilerek (`git push origin vX.Y.Z-beta.N`) GitHub Actions release hattı (`SHA256SUMS.txt` + `attest-build-provenance` + AMO imzalı `.xpi`) tetiklenir.

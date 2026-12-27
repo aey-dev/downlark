@@ -488,7 +488,23 @@ function copyFirefoxToRoot() {
   }
 }
 
+function verifyConstantsVersionSync(expectedVersion) {
+  const constsPath = path.join(SRC_DIR, "shared", "constants.js");
+  const text = fs.readFileSync(constsPath, "utf8");
+  const m = text.match(/EXTENSION_VERSION\s*=\s*"([^"]+)"/);
+  if (!m) {
+    throw new Error("Could not read EXTENSION_VERSION from extension/src/shared/constants.js");
+  }
+  const actual = m[1];
+  if (actual !== expectedVersion) {
+    throw new Error(
+      `Version mismatch: Cargo.toml=${expectedVersion} constants.js=${actual} — update extension/src/shared/constants.js before building.`
+    );
+  }
+}
+
 export function buildAll() {
+  verifyConstantsVersionSync(EXTENSION_VERSION);
   const derivedId = computeChromiumExtensionId(CHROMIUM_PUBLIC_KEY_B64);
   if (derivedId !== EXPECTED_CHROMIUM_EXTENSION_ID) {
     throw new Error(`Chromium extension ID mismatch: derived=${derivedId} expected=${EXPECTED_CHROMIUM_EXTENSION_ID}`);
