@@ -249,7 +249,7 @@ fn run_windows_tray_loop(
 
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("My Download Manager")
+        .with_tooltip("Downlark")
         .with_menu_on_left_click(false);
     if let Some(icon) = load_tray_icon(crate::platform::is_taskbar_light_theme()) {
         builder = builder.with_icon(icon);

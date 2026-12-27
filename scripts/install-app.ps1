@@ -10,7 +10,8 @@ $ErrorActionPreference = "Stop"
 $HostName = "com.mydownloadmanager.host"
 $FirefoxExtIds = @("my-download-manager@aey-dev.github.io", "my-download-manager@local")
 $ChromiumExtId = "clfbglfpfmgfdfkpkdbakicjbbhjpeen"
-$AppAumid = "MyDownloadManager.App"
+$AppAumid = "com.mydownloadmanager.app"
+$LegacyAppAumid = "MyDownloadManager.App"
 
 $root = Split-Path -Parent $PSScriptRoot
 
@@ -117,7 +118,7 @@ if (-not $NoNativeHost) {
 
   $firefoxManifest = [ordered]@{
     name = $HostName
-    description = "My Download Manager native messaging host"
+    description = "Downlark native messaging host"
     path = $hostExe
     type = "stdio"
     allowed_extensions = $FirefoxExtIds
@@ -125,7 +126,7 @@ if (-not $NoNativeHost) {
 
   $chromiumManifest = [ordered]@{
     name = $HostName
-    description = "My Download Manager native messaging host"
+    description = "Downlark native messaging host"
     path = $hostExe
     type = "stdio"
     allowed_origins = @("chrome-extension://$ChromiumExtId/")
@@ -160,15 +161,19 @@ if (-not $NoNativeHost) {
 # Register AUMID for toast notifications
 $aumidKey = "HKCU:\Software\Classes\AppUserModelId\$AppAumid"
 New-Item -Path $aumidKey -Force | Out-Null
-Set-ItemProperty -Path $aumidKey -Name "DisplayName" -Value "My Download Manager"
+Set-ItemProperty -Path $aumidKey -Name "DisplayName" -Value "Downlark"
+$legacyAumidKey = "HKCU:\Software\Classes\AppUserModelId\$LegacyAppAumid"
+if (Test-Path $legacyAumidKey) {
+  Remove-Item -Path $legacyAumidKey -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # Register Add/Remove Programs entry
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager"
 $installedUninstall = Join-Path $installDir "uninstall-app.ps1"
 New-Item -Path $uninstallKey -Force | Out-Null
-Set-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "My Download Manager"
+Set-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "Downlark"
 Set-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value $version
-Set-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "My Download Manager Contributors"
+Set-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "Downlark Contributors"
 Set-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $installDir
 Set-ItemProperty -Path $uninstallKey -Name "DisplayIcon" -Value "$appExe,0"
 $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -178,26 +183,36 @@ Set-ItemProperty -Path $uninstallKey -Name "NoRepair" -Type DWord -Value 1
 
 $shell = New-Object -ComObject WScript.Shell
 
+# Remove a pre-rename shortcut only when it points at this installation
+function Remove-LegacyShortcut([string]$Folder) {
+  $legacy = Join-Path $Folder "My Download Manager.lnk"
+  if ((Test-Path $legacy) -and ($shell.CreateShortcut($legacy).TargetPath -eq $appExe)) {
+    Remove-Item -Path $legacy -Force -ErrorAction SilentlyContinue
+  }
+}
+
 if (-not $NoDesktop) {
   $desktop = [Environment]::GetFolderPath("Desktop")
-  $shortcutPath = Join-Path $desktop "My Download Manager.lnk"
+  Remove-LegacyShortcut $desktop
+  $shortcutPath = Join-Path $desktop "Downlark.lnk"
   $shortcut = $shell.CreateShortcut($shortcutPath)
   $shortcut.TargetPath = $appExe
   $shortcut.WorkingDirectory = $installDir
   $shortcut.WindowStyle = 1
-  $shortcut.Description = "My Download Manager"
+  $shortcut.Description = "Downlark"
   $shortcut.IconLocation = "$appExe,0"
   $shortcut.Save()
 }
 
 if (-not $NoStartMenu) {
   $programsDir = [Environment]::GetFolderPath("Programs")
-  $startShortcutPath = Join-Path $programsDir "My Download Manager.lnk"
+  Remove-LegacyShortcut $programsDir
+  $startShortcutPath = Join-Path $programsDir "Downlark.lnk"
   $startShortcut = $shell.CreateShortcut($startShortcutPath)
   $startShortcut.TargetPath = $appExe
   $startShortcut.WorkingDirectory = $installDir
   $startShortcut.WindowStyle = 1
-  $startShortcut.Description = "My Download Manager"
+  $startShortcut.Description = "Downlark"
   $startShortcut.IconLocation = "$appExe,0"
   $startShortcut.Save()
 }

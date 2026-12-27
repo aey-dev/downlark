@@ -77,8 +77,8 @@ if (Test-Path $extFirefoxSrc) {
 Write-Utf8NoBom -Path (Join-Path $OutDir "portable.txt") -Content "Portable mode enabled. Application data is stored in .\data\`n"
 
 $readme = @'
-My Download Manager - Portable Surum / Portable Edition
-=======================================================
+Downlark - Portable Surum / Portable Edition
+============================================
 
 Kullanim (TR):
 1. Bu klasoru istediginiz konuma (USB bellek dahil) tasiyabilirsiniz.

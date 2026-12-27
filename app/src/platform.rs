@@ -317,7 +317,7 @@ impl TaskbarProgress {
 }
 
 #[cfg(windows)]
-fn wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn wide_null(s: &str) -> Vec<u16> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     OsStr::new(s)

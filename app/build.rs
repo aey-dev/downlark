@@ -8,8 +8,8 @@ fn main() {
         println!("cargo:rerun-if-changed=icons/app.ico");
         let mut res = winresource::WindowsResource::new();
         res.set_icon("icons/app.ico");
-        res.set("ProductName", "My Download Manager");
-        res.set("FileDescription", "My Download Manager — Fast Segmented Download Manager");
+        res.set("ProductName", "Downlark");
+        res.set("FileDescription", "Downlark — Fast Segmented Download Manager");
         res.set("CompanyName", "aey-dev");
         res.set("LegalCopyright", "Copyright (C) 2026 aey-dev (GPL-3.0-or-later)");
         res.set("OriginalFilename", "my-download-manager.exe");

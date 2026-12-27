@@ -1,6 +1,6 @@
 # Browser Extension Store & Signing Guide
 
-My Download Manager builds three ready-to-distribute Manifest V3 bundles via:
+Downlark builds three ready-to-distribute Manifest V3 bundles via:
 
 ```bash
 node extension/build.mjs
@@ -26,7 +26,7 @@ Upload a ZIP of `extension/dist/chromium-store/`. After publishing, copy the sto
 
 ### Permission Justifications
 
-- **`downloads`**: Intercept browser downloads and remove duplicate browser copies after MDM confirms acceptance.
+- **`downloads`**: Intercept browser downloads and remove duplicate browser copies after Downlark confirms acceptance.
 - **`nativeMessaging`**: Communicate locally with `mdm-native-host` over the OS native messaging channel (no HTTP/TCP server).
 - **`cookies`**: Attach scoped cookies only for the matching download origin so authenticated downloads succeed; cross-origin redirects and `ACCOUNT_LOCK_SITES` are strictly excluded.
 - **`webRequest` / `webRequestBlocking` (Firefox)**: Observe headers for media streams and intercept downloads before the browser writes duplicate temp files.
@@ -35,10 +35,10 @@ Upload a ZIP of `extension/dist/chromium-store/`. After publishing, copy the sto
 - **`alarms`**: Periodically probe the native host connection status.
 - **`tabs`**: Resolve active tab URL/incognito context for the popup and per-tab media badge.
 - **`scripting`**: Run `content/collector.js` only when the user clicks "Collect page links".
-- **`contextMenus`**: Provide "Download with MDM" right-click actions for links, media, and selected URLs.
+- **`contextMenus`**: Provide "Download with Downlark" right-click actions for links, media, and selected URLs.
 
 ### Privacy Disclosure
 
 - No analytics, telemetry, ads, or external servers are contacted by the extension.
-- All communication stays strictly between the browser and the local `My Download Manager` desktop app via Native Messaging.
+- All communication stays strictly between the browser and the local `Downlark` desktop app via Native Messaging.
 - Incognito/private window capture is **off by default** and never falls back to the normal cookie store.

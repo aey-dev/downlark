@@ -68,7 +68,7 @@ foreach ($cid in $ExtraChromiumIds) {
 
 $firefoxManifest = [ordered]@{
   name = $HostName
-  description = "My Download Manager native messaging host"
+  description = "Downlark native messaging host"
   path = $hostSrc
   type = "stdio"
   allowed_extensions = $FirefoxExtIds
@@ -76,7 +76,7 @@ $firefoxManifest = [ordered]@{
 
 $chromiumManifest = [ordered]@{
   name = $HostName
-  description = "My Download Manager native messaging host"
+  description = "Downlark native messaging host"
   path = $hostSrc
   type = "stdio"
   allowed_origins = $origins

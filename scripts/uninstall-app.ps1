@@ -6,7 +6,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $HostName = "com.mydownloadmanager.host"
-$AppAumid = "MyDownloadManager.App"
+$AppAumid = "com.mydownloadmanager.app"
+$LegacyAppAumid = "MyDownloadManager.App"
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\MyDownloadManager"
 $manifestDir = Join-Path $env:LOCALAPPDATA "my-download-manager"
 $appDataDir = Join-Path $env:APPDATA "my-download-manager"
@@ -95,9 +96,11 @@ if (Test-Path $approvedKey) {
 }
 
 # Remove AUMID and Add/Remove Programs entries
-$aumidKey = "HKCU:\Software\Classes\AppUserModelId\$AppAumid"
-if (Test-Path $aumidKey) {
-  Remove-Item -Path $aumidKey -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($aumid in @($AppAumid, $LegacyAppAumid)) {
+  $aumidKey = "HKCU:\Software\Classes\AppUserModelId\$aumid"
+  if (Test-Path $aumidKey) {
+    Remove-Item -Path $aumidKey -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager"
 if (Test-Path $uninstallKey) {
@@ -113,9 +116,13 @@ foreach ($manifest in ($firefoxManifests + $chromiumManifests)) {
 }
 
 # Remove Desktop and Start Menu shortcuts
-$desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "My Download Manager.lnk"
-$startShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "My Download Manager.lnk"
-foreach ($lnk in @($desktopShortcut, $startShortcut)) {
+$desktopDir = [Environment]::GetFolderPath("Desktop")
+$programsDir = [Environment]::GetFolderPath("Programs")
+$shortcuts = foreach ($dir in @($desktopDir, $programsDir)) {
+  Join-Path $dir "Downlark.lnk"
+  Join-Path $dir "My Download Manager.lnk"
+}
+foreach ($lnk in $shortcuts) {
   if (Test-Path $lnk) {
     Remove-Item -Path $lnk -Force -ErrorAction SilentlyContinue
     Write-Host "Kisayol silindi: $lnk"

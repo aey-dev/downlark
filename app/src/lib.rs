@@ -2,6 +2,8 @@ pub mod engine;
 pub mod i18n;
 mod ipc;
 mod platform;
+#[cfg(windows)]
+mod rebrand;
 pub(crate) mod ui;
 pub mod updater;
 
@@ -216,7 +218,7 @@ fn wire_platform_hooks(
 
 fn print_help() {
     println!(
-        "My Download Manager {APP_VERSION}\n\
+        "Downlark {APP_VERSION}\n\
          Usage: my-download-manager [OPTIONS]\n\n\
          Options:\n\
            -h, --help              Show this help message\n\
@@ -256,7 +258,7 @@ pub fn run() {
 
     if cli.import_path.is_some() || cli.export_path.is_some() {
         if !instance.is_single() {
-            eprintln!("Cannot run --import/--export while My Download Manager is already running.");
+            eprintln!("Cannot run --import/--export while Downlark is already running.");
             std::process::exit(1);
         }
         let exit_code = run_import_export(&cli);
@@ -308,6 +310,7 @@ pub fn run() {
                 // Refresh exe path in Run key if binary was moved.
                 platform::apply_autostart(true);
             }
+            rebrand::spawn_refresh();
         }
     }
 
@@ -318,7 +321,7 @@ pub fn run() {
         }
     }
 
-    platform::log_info("boot", format!("MDM v{APP_VERSION} starting (portable={})", mdm_proto::portable::is_portable()));
+    platform::log_info("boot", format!("Downlark v{APP_VERSION} starting (portable={})", mdm_proto::portable::is_portable()));
 
     let bridge_slot: Arc<parking_lot::Mutex<Option<Arc<ui::UiBridge>>>> =
         Arc::new(parking_lot::Mutex::new(None));

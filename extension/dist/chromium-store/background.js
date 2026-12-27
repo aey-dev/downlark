@@ -3,7 +3,7 @@
 
 // --- src/shared/constants.js ---
 const HOST = "com.mydownloadmanager.host";
-const EXTENSION_VERSION = "0.3.6";
+const EXTENSION_VERSION = "0.4.0";
 
 const CAPTURE_TIMEOUT_MS = 20000;
 const CAPTURE_DEADLINE_MARGIN_MS = 2000;
@@ -61,7 +61,7 @@ const STRINGS = Object.freeze({
     incognito: "Gizli pencerede yakala",
     incognitoSub: "Varsayılan kapalı; izole çerez deposu kullanır",
     videoOverlay: "Video üstü hover indirme butonu",
-    videoOverlaySub: "Video oynatıcının sağ üstünde hızlı MDM butonu göster",
+    videoOverlaySub: "Video oynatıcının sağ üstünde hızlı Downlark butonu göster",
     activeSite: "Aktif site",
     exclude: "Hariç tut",
     unexclude: "Hariç tutmayı kaldır",
@@ -92,10 +92,10 @@ const STRINGS = Object.freeze({
     catDocument: "Belge",
     catImage: "Görsel",
     catOther: "Diğer",
-    ctxDownloadLink: "MDM ile İndir",
-    ctxDownloadMedia: "Medyayı MDM ile İndir",
-    ctxDownloadSelection: "Seçili Bağlantıyı MDM ile İndir",
-    ctxCollectPage: "Sayfadaki Bağlantıları MDM ile Topla",
+    ctxDownloadLink: "Downlark ile İndir",
+    ctxDownloadMedia: "Medyayı Downlark ile İndir",
+    ctxDownloadSelection: "Seçili Bağlantıyı Downlark ile İndir",
+    ctxCollectPage: "Sayfadaki Bağlantıları Downlark ile Topla",
     settingsSaved: "Ayarlar kaydedildi.",
     settingsSaveError: "Ayarlar kaydedilemedi.",
     mediaSent: "Medya uygulamaya gönderildi.",
@@ -138,7 +138,7 @@ const STRINGS = Object.freeze({
     incognito: "Capture in incognito",
     incognitoSub: "Off by default; uses an isolated cookie store",
     videoOverlay: "On-video hover download button",
-    videoOverlaySub: "Show a quick MDM button on the top-right of video players",
+    videoOverlaySub: "Show a quick Downlark button on the top-right of video players",
     activeSite: "Active site",
     exclude: "Exclude",
     unexclude: "Re-enable",
@@ -169,10 +169,10 @@ const STRINGS = Object.freeze({
     catDocument: "Docs",
     catImage: "Images",
     catOther: "Other",
-    ctxDownloadLink: "Download with MDM",
-    ctxDownloadMedia: "Download Media with MDM",
-    ctxDownloadSelection: "Download Selection with MDM",
-    ctxCollectPage: "Collect Page Links with MDM",
+    ctxDownloadLink: "Download with Downlark",
+    ctxDownloadMedia: "Download Media with Downlark",
+    ctxDownloadSelection: "Download Selection with Downlark",
+    ctxCollectPage: "Collect Page Links with Downlark",
     settingsSaved: "Settings saved.",
     settingsSaveError: "Could not save settings.",
     mediaSent: "Media sent to desktop app.",

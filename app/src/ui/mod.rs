@@ -428,11 +428,11 @@ impl UiBridge {
         let (dl, queued, speed) = self.manager.active_summary();
         let active = dl + queued;
         let next_tip = if active == 0 {
-            "My Download Manager".to_string()
+            "Downlark".to_string()
         } else {
             let lang = crate::i18n::resolve_lang(&self.manager.settings.lock().language);
             format!(
-                "My Download Manager · {active} {} · {}",
+                "Downlark · {active} {} · {}",
                 crate::i18n::t(lang, "aktif", "active"),
                 format::format_speed(speed)
             )
@@ -3602,7 +3602,7 @@ pub fn run_ui(
     };
 
     let mut viewport = ViewportBuilder::default()
-        .with_title("My Download Manager")
+        .with_title("Downlark")
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([920.0, 580.0])
         .with_maximized(init_max && !start_hidden)
@@ -3626,7 +3626,7 @@ pub fn run_ui(
     let clip_for_app = clipboard_enabled;
 
     let _ = eframe::run_native(
-        "My Download Manager",
+        "Downlark",
         options,
         Box::new(move |cc| {
             Ok(Box::new(MdmApp::new(

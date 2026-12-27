@@ -1100,7 +1100,7 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
 pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
     let p = app.palette;
     let lang = app.lang;
-    let title = crate::i18n::t(lang, "İndirme Yakalandı — MDM", "Download Captured — MDM").to_string();
+    let title = crate::i18n::t(lang, "İndirme Yakalandı — Downlark", "Download Captured — Downlark").to_string();
     let vp_id = egui::ViewportId::from_hash_of("mdm_capture_prompt");
     let init_h = if app.capture_prompt.active.as_ref().is_some_and(|i| i.is_ytdlp) {
         396.0

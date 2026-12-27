@@ -1,4 +1,4 @@
-# My Download Manager — Proje Kuralları (AGENTS.md)
+# Downlark — Proje Kuralları (AGENTS.md)
 
 Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler için geçerli kalıcı mimari, güvenlik, veri bütünlüğü, performans ve bakım kurallarını tanımlar.
 
@@ -39,6 +39,7 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
 
 ## 5. Eklenti ve Protokol Eşgüdümü
 
+- Görünen ad **Downlark**'tır; iç kimlikler (exe/crate adları, veri ve kurulum klasörleri, registry anahtarları, host/pipe adı, eklenti kimlikleri) uyumluluk için eski adla kalır.
 - `mdm_proto::CHROMIUM_EXTENSION_ID`, `extension/build.mjs` içindeki sabit RSA-2048 açık anahtarı ve `scripts/*.ps1` içindeki eklenti kimlikleri her zaman birebir eşleşmelidir. Private key asla depoya eklenmez.
 - Firefox eklenti kimliği `my-download-manager@aey-dev.github.io` olarak sabitlenir (`mdm_proto::FIREFOX_EXTENSION_IDS` eski `my-download-manager@local` kimliğini de kabul eder); `data_collection_permissions.required = ["none"]` korunur.
 - `extension/src/**` altında yapılan her değişiklikten sonra `node extension/build.mjs` (CRLF → LF normalizasyonlu, dinamik `Cargo.toml` sürüm okumalı) çalıştırılarak `extension/dist/firefox`, `extension/dist/mdm-extension-firefox.xpi`, `extension/dist/chromium` (`key` ile), `extension/dist/chromium-store` (`key` olmadan) ve kök Firefox aynası güncel tutulur; ardından `node --test extension/tests/extension.test.mjs` geçirilmelidir.

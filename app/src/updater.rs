@@ -187,10 +187,10 @@ fn parse_release_json(v: &serde_json::Value) -> Result<ReleaseInfo, String> {
         return Err("Missing tag_name in release metadata".into());
     }
     let raw_html = v.get("html_url").and_then(|u| u.as_str()).unwrap_or("");
-    let html_url = if raw_html.starts_with("https://github.com/aey-dev/mdm/") {
+    let html_url = if raw_html.starts_with("https://github.com/aey-dev/downlark/") {
         raw_html.to_string()
     } else {
-        "https://github.com/aey-dev/mdm/releases".to_string()
+        "https://github.com/aey-dev/downlark/releases".to_string()
     };
     let notes = v
         .get("body")
@@ -388,13 +388,13 @@ where
 /// Checks GitHub Releases for the latest MDM release (falls back to `/releases?per_page=5` if `/latest` is 404).
 pub async fn fetch_latest_release(proxy_url: &str) -> Result<ReleaseInfo, String> {
     let client = api_client(proxy_url, 15)?;
-    let latest_url = "https://api.github.com/repos/aey-dev/mdm/releases/latest";
+    let latest_url = "https://api.github.com/repos/aey-dev/downlark/releases/latest";
     match fetch_json_bounded(&client, latest_url).await {
         Ok(v) => parse_release_json(&v),
         Err(err) if err == "HTTP 404" => {
             let list = fetch_json_bounded(
                 &client,
-                "https://api.github.com/repos/aey-dev/mdm/releases?per_page=5",
+                "https://api.github.com/repos/aey-dev/downlark/releases?per_page=5",
             )
             .await?;
             let first = list
@@ -629,6 +629,17 @@ fn find_single_root_dir(dir: &Path) -> PathBuf {
     }
 }
 
+/// The portable marker would switch an installed copy to an empty `.\data` folder.
+fn strip_portable_files(payload: &Path) -> Result<(), String> {
+    for name in [mdm_proto::portable::PORTABLE_MARKER, "PORTABLE-README.txt"] {
+        match fs::remove_file(payload.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// 60 x 250 ms = 15 s for the old process to exit before the update is abandoned.
 const UPDATE_WAIT_STEPS: u32 = 60;
 
@@ -814,6 +825,9 @@ where
     let _ = fs::remove_file(&zip_path);
 
     let payload_root = find_single_root_dir(&staging_dir);
+    if !is_portable {
+        strip_portable_files(&payload_root)?;
+    }
     let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let target_dir = cur_exe
         .parent()
@@ -1276,6 +1290,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installed_update_never_receives_the_portable_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["portable.txt", "PORTABLE-README.txt", "my-download-manager.exe"] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        strip_portable_files(dir.path()).unwrap();
+        strip_portable_files(dir.path()).unwrap();
+        assert!(!mdm_proto::portable::is_portable_in(dir.path()));
+        assert!(dir.path().join("my-download-manager.exe").is_file());
+
+        let base = "https://github.com/aey-dev/downlark/releases/download/v0.4.0-beta/";
+        let assets: Vec<_> = ["mdm-portable-windows-x64.zip", "my-download-manager-windows-x64.zip"]
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "browser_download_url": format!("{base}{n}"), "size": 1}))
+            .collect();
+        let release = serde_json::json!({"tag_name": "v0.4.0-beta", "assets": assets});
+        let info = parse_release_json(&release).unwrap();
+        assert_eq!(info.app_asset_for_mode(false).unwrap().name, "my-download-manager-windows-x64.zip");
+        assert_eq!(info.app_asset_for_mode(true).unwrap().name, "mdm-portable-windows-x64.zip");
+    }
+
+    #[test]
     fn semver_ordering_handles_prerelease_and_stable() {
         let v030_beta = SemVer::parse("v0.3.0-beta").unwrap();
         let v030_beta2 = SemVer::parse("0.3.0-beta.2").unwrap();
@@ -1373,7 +1409,7 @@ mod tests {
     #[test]
     fn trusts_only_official_github_https_asset_urls() {
         assert!(is_trusted_github_asset_url(
-            "https://github.com/aey-dev/mdm/releases/download/v0.3.5-beta/mdm.zip"
+            "https://github.com/aey-dev/downlark/releases/download/v0.3.5-beta/mdm.zip"
         ));
         assert!(is_trusted_github_asset_url(
             "https://objects.githubusercontent.com/abc/file.zip"
@@ -1392,7 +1428,7 @@ mod tests {
             .map(|n| {
                 serde_json::json!({
                     "name": n,
-                    "browser_download_url": format!("https://github.com/aey-dev/mdm/releases/download/v1/{n}"),
+                    "browser_download_url": format!("https://github.com/aey-dev/downlark/releases/download/v1/{n}"),
                     "size": 1,
                 })
             })

@@ -179,6 +179,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path "dist\MyDownloadManager-portable\*" -DestinationPath "release-assets\mdm-portable-windows-x64.zip" -Force
 
+          # Installed copies update from this ZIP: portable.txt would move them to an empty data folder.
+          $installedDir = "dist\MyDownloadManager-installed"
+          if (Test-Path $installedDir) { Remove-Item -Path $installedDir -Recurse -Force }
+          Copy-Item -Path "dist\MyDownloadManager-portable" -Destination $installedDir -Recurse -Force
+          Remove-Item -Path "$installedDir\portable.txt", "$installedDir\PORTABLE-README.txt" -Force
+          Copy-Item -Path "scripts\uninstall-app.ps1" -Destination $installedDir -Force
+          Compress-Archive -Path "$installedDir\*" -DestinationPath "release-assets\my-download-manager-windows-x64.zip" -Force
+
           if (Test-Path "extension\dist\mdm-extension-firefox.xpi") {
             Copy-Item -Path "extension\dist\mdm-extension-firefox.xpi" -Destination "release-assets\mdm-extension-firefox.xpi" -Force
           }

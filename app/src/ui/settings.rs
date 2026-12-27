@@ -1549,7 +1549,7 @@ fn tab_about(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
-                    egui::RichText::new("My Download Manager")
+                    egui::RichText::new("Downlark")
                         .font(FontId::new(17.0, bold_family()))
                         .color(p.text_primary),
                 );
@@ -1625,7 +1625,7 @@ fn tab_about(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
                     .latest_release
                     .as_ref()
                     .map(|r| r.html_url.as_str())
-                    .unwrap_or("https://github.com/aey-dev/mdm/releases");
+                    .unwrap_or("https://github.com/aey-dev/downlark/releases");
                 crate::platform::open_http_url(url);
             }
         });

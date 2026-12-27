@@ -62,7 +62,7 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
-                        egui::RichText::new("MDM")
+                        egui::RichText::new("Downlark")
                             .font(FontId::new(14.0, bold_family()))
                             .color(p.text_primary),
                     );

@@ -115,7 +115,6 @@ function cleanDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
-// --- Zero-dependency PNG icon renderer (matches MDM blue rounded-square download badge) ---
 function crc32(buf) {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i += 1) {
@@ -127,102 +126,24 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function pngChunk(type, data) {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, "ascii");
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
-}
-
-function renderBrandIconPng(size) {
-  const raw = Buffer.alloc(size * (1 + size * 4));
-  const r = size * 0.24;
-  const cx = size * 0.5;
-  const cy = size * 0.5;
-
-  for (let y = 0; y < size; y += 1) {
-    const rowOff = y * (1 + size * 4);
-    raw[rowOff] = 0;
-    for (let x = 0; x < size; x += 1) {
-      const px = x + 0.5;
-      const py = y + 0.5;
-      // Signed distance to rounded rect
-      const dx = Math.max(Math.abs(px - cx) - (size * 0.5 - r), 0);
-      const dy = Math.max(Math.abs(py - cy) - (size * 0.5 - r), 0);
-      const dist = Math.hypot(dx, dy) - r;
-      const alpha = Math.max(0, Math.min(1, 0.5 - dist));
-      const off = rowOff + 1 + x * 4;
-      if (alpha <= 0) {
-        raw[off] = 0;
-        raw[off + 1] = 0;
-        raw[off + 2] = 0;
-        raw[off + 3] = 0;
-        continue;
-      }
-      // Subtle vertical blue gradient (#3b82f6 -> #1d4ed8)
-      const t = py / size;
-      let R = Math.round(59 + (29 - 59) * t);
-      let G = Math.round(130 + (78 - 130) * t);
-      let B = Math.round(246 + (216 - 246) * t);
-
-      // White down arrow glyph
-      const nx = (px - cx) / size;
-      const ny = (py - cy) / size;
-      const inStem = Math.abs(nx) <= 0.085 && ny >= -0.28 && ny <= 0.08;
-      const inHead = ny >= 0.0 && ny <= 0.24 && Math.abs(nx) <= (0.25 - (ny - 0.0) * 1.05);
-      const inTray = Math.abs(nx) <= 0.28 && ny >= 0.25 && ny <= 0.33;
-      if (inStem || inHead || inTray) {
-        R = 255;
-        G = 255;
-        B = 255;
-      }
-      raw[off] = R;
-      raw[off + 1] = G;
-      raw[off + 2] = B;
-      raw[off + 3] = Math.round(alpha * 255);
-    }
-  }
-
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(size, 0);
-  ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", zlib.deflateSync(raw)),
-    pngChunk("IEND", Buffer.alloc(0)),
-  ]);
-}
-
+// The app and the extension share the same icon files.
 function writeIcons(outDir) {
-  const sizes = [16, 32, 48, 128];
-  const app32 = path.join(REPO_ROOT, "app", "icons", "32x32.png");
-  for (const s of sizes) {
-    const dst = path.join(outDir, "icons", `icon-${s}.png`);
-    if (s === 32 && fs.existsSync(app32)) {
-      copyFileEnsureDir(app32, dst);
-    } else {
-      writeFileEnsureDir(dst, renderBrandIconPng(s));
-    }
+  for (const s of [16, 32, 48, 128]) {
+    copyFileEnsureDir(
+      path.join(REPO_ROOT, "app", "icons", `${s}x${s}.png`),
+      path.join(outDir, "icons", `icon-${s}.png`),
+    );
   }
 }
 
 function writeLocales(outDir) {
   const en = {
-    extName: { message: "My Download Manager" },
-    extDesc: { message: "Send downloads, media streams, and batch links to My Download Manager." },
+    extName: { message: "Downlark" },
+    extDesc: { message: "Send downloads, media streams, and batch links to Downlark." },
   };
   const tr = {
-    extName: { message: "My Download Manager" },
-    extDesc: { message: "İndirmeleri, medya akışlarını ve toplu bağlantıları My Download Manager uygulamasına aktarır." },
+    extName: { message: "Downlark" },
+    extDesc: { message: "İndirmeleri, medya akışlarını ve toplu bağlantıları Downlark uygulamasına aktarır." },
   };
   writeFileEnsureDir(path.join(outDir, "_locales", "en", "messages.json"), JSON.stringify(en, null, 2) + "\n");
   writeFileEnsureDir(path.join(outDir, "_locales", "tr", "messages.json"), JSON.stringify(tr, null, 2) + "\n");
@@ -295,7 +216,7 @@ function firefoxManifest() {
       extension_pages: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';",
     },
     action: {
-      default_title: "My Download Manager",
+      default_title: "Downlark",
       default_popup: "popup.html",
       default_icon: iconsMap(),
     },
@@ -364,7 +285,7 @@ function chromiumManifest({ includeKey = true } = {}) {
       extension_pages: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';",
     },
     action: {
-      default_title: "My Download Manager",
+      default_title: "Downlark",
       default_popup: "popup.html",
       default_icon: iconsMap(),
     },

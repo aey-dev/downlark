@@ -66,7 +66,7 @@ fn clean_display_path(path: &Path) -> String {
 pub fn firefox_manifest_json(host_exe: &Path) -> String {
     let manifest = FirefoxManifest {
         name: HOST_NAME,
-        description: "My Download Manager native messaging host",
+        description: "Downlark native messaging host",
         path: clean_display_path(host_exe),
         host_type: "stdio",
         allowed_extensions: FIREFOX_EXTENSION_IDS,
@@ -81,7 +81,7 @@ pub fn chromium_manifest_json(host_exe: &Path) -> String {
 pub fn chromium_manifest_json_with_ids(host_exe: &Path, extra_ids: &[String]) -> String {
     let manifest = ChromiumManifest {
         name: HOST_NAME,
-        description: "My Download Manager native messaging host",
+        description: "Downlark native messaging host",
         path: clean_display_path(host_exe),
         host_type: "stdio",
         allowed_origins: chromium_origins(extra_ids),

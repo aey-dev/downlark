@@ -202,7 +202,7 @@
     const dot = document.createElement("span");
     dot.className = "dot";
     const label = document.createElement("span");
-    label.textContent = "MDM";
+    label.textContent = "Downlark";
     pillBtn.append(dot, label);
 
     menuEl = document.createElement("div");
@@ -257,7 +257,7 @@
       return;
     }
     const top = Math.max(8, rect.top + 10);
-    const left = Math.max(8, Math.min(window.innerWidth - 96, rect.right - 84));
+    const left = Math.max(8, Math.min(window.innerWidth - 120, rect.right - 108));
     activeHostEl.style.top = `${Math.round(top)}px`;
     activeHostEl.style.left = `${Math.round(left)}px`;
   }
@@ -298,10 +298,10 @@
 
   async function sendCaptureWithFeedback(payload) {
     const tr = isTr();
-    showMenuNotice(tr ? "MDM'e gönderiliyor…" : "Sending to MDM…", false);
+    showMenuNotice(tr ? "Downlark'a gönderiliyor…" : "Sending to Downlark…", false);
     const res = await sendMsg(payload);
     if (res && res.ok) {
-      showMenuNotice(tr ? "MDM'e gönderildi ✓" : "Sent to MDM ✓", false);
+      showMenuNotice(tr ? "Downlark'a gönderildi ✓" : "Sent to Downlark ✓", false);
       setTimeout(() => closeMenu(), 900);
     } else {
       const reason = res && res.error ? String(res.error) : "";
@@ -309,7 +309,7 @@
         ? (tr ? "Gizli sekme yakalaması kapalı." : "Incognito capture is disabled.")
         : reason
           ? (tr ? `Gönderilemedi: ${reason}` : `Failed: ${reason}`)
-          : (tr ? "MDM uygulamasına ulaşılamadı." : "Could not reach MDM desktop app.");
+          : (tr ? "Downlark uygulamasına ulaşılamadı." : "Could not reach Downlark desktop app.");
       showMenuNotice(msg, true);
       setTimeout(() => {
         if (menuOpen) closeMenu();
@@ -326,7 +326,7 @@
     const tr = isTr();
     const head = document.createElement("div");
     head.className = "head";
-    head.textContent = tr ? "MDM ile İndir" : "Download with MDM";
+    head.textContent = tr ? "Downlark ile İndir" : "Download with Downlark";
     menuEl.appendChild(head);
 
     let added = 0;
