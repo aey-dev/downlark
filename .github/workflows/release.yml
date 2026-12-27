@@ -253,6 +253,9 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$is_pre" >> "$GITHUB_OUTPUT"
+          # actions/checkout replaces the annotated tag with its commit; restore the tag object.
+          git fetch --force --no-tags origin "refs/tags/$tag:refs/tags/$tag" \
+            || echo "::warning::Could not fetch tag $tag; release notes may be wrong."
           git tag -l --format='%(contents)' "$tag" > release-notes.md || true
           if [ ! -s release-notes.md ]; then
             echo "Release $tag" > release-notes.md
