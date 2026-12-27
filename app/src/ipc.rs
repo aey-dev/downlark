@@ -297,9 +297,16 @@ fn capture_to_request(payload: CapturePayload, playlists: &PlaylistTextCache) ->
     let manifest_body = payload
         .manifest_body
         .or_else(|| playlists.get(payload.tab_id, &payload.url));
+    let filename = payload
+        .filename
+        .map(|f| {
+            let repaired = crate::engine::filename::repair_filename_encoding(&f);
+            crate::engine::filename::sanitize_filename(&repaired)
+        })
+        .filter(|f| !f.trim().is_empty());
     DownloadRequest {
         url: payload.url,
-        filename: payload.filename,
+        filename,
         cookies: payload.cookies,
         referrer: payload.referrer,
         user_agent: payload.user_agent,
@@ -322,15 +329,19 @@ fn capture_to_request(payload: CapturePayload, playlists: &PlaylistTextCache) ->
     }
 }
 
+pub type CapturePromptCallback = Arc<dyn Fn(DownloadRequest) + Send + Sync>;
+
 pub fn spawn_pipe_server(
     manager: Arc<QueueManager>,
     runtime: tokio::runtime::Handle,
     on_show: Arc<dyn Fn() + Send + Sync>,
+    on_capture_prompt: Option<CapturePromptCallback>,
 ) {
     spawn_pipe_server_with_cache(
         manager,
         runtime,
         on_show,
+        on_capture_prompt,
         Arc::new(PlaylistTextCache::new()),
     );
 }
@@ -339,11 +350,12 @@ pub fn spawn_pipe_server_with_cache(
     manager: Arc<QueueManager>,
     runtime: tokio::runtime::Handle,
     on_show: Arc<dyn Fn() + Send + Sync>,
+    on_capture_prompt: Option<CapturePromptCallback>,
     playlists: Arc<PlaylistTextCache>,
 ) {
     let state = Arc::new(IpcState::new(playlists));
     runtime.spawn(async move {
-        if let Err(err) = run_pipe_server(manager, on_show, state).await {
+        if let Err(err) = run_pipe_server(manager, on_show, on_capture_prompt, state).await {
             eprintln!("pipe server stopped: {err}");
         }
     });
@@ -473,6 +485,7 @@ fn create_pipe_instance(
 async fn run_pipe_server(
     manager: Arc<QueueManager>,
     on_show: Arc<dyn Fn() + Send + Sync>,
+    on_capture_prompt: Option<CapturePromptCallback>,
     state: Arc<IpcState>,
 ) -> io::Result<()> {
     const MAX_CONCURRENT_PIPE_CLIENTS: usize = 64;
@@ -489,10 +502,13 @@ async fn run_pipe_server(
         };
         let manager = manager.clone();
         let on_show = on_show.clone();
+        let on_capture_prompt = on_capture_prompt.clone();
         let state = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) = handle_client(current, manager, on_show, state).await {
+            if let Err(err) =
+                handle_client(current, manager, on_show, on_capture_prompt, state).await
+            {
                 eprintln!("pipe client error: {err}");
             }
         });
@@ -503,6 +519,7 @@ async fn run_pipe_server(
 async fn run_pipe_server(
     _manager: Arc<QueueManager>,
     _on_show: Arc<dyn Fn() + Send + Sync>,
+    _on_capture_prompt: Option<CapturePromptCallback>,
     _state: Arc<IpcState>,
 ) -> io::Result<()> {
     Ok(())
@@ -513,6 +530,7 @@ async fn handle_client(
     mut server: tokio::net::windows::named_pipe::NamedPipeServer,
     manager: Arc<QueueManager>,
     on_show: Arc<dyn Fn() + Send + Sync>,
+    on_capture_prompt: Option<CapturePromptCallback>,
     state: Arc<IpcState>,
 ) -> io::Result<()> {
     const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -523,7 +541,7 @@ async fn handle_client(
         .ok()
         .and_then(|v| v.get("requestId").and_then(Value::as_str).map(str::to_string));
 
-    let reply = process_payload(&manager, &payload, &on_show, &state).await;
+    let reply = process_payload(&manager, &payload, &on_show, &on_capture_prompt, &state).await;
     let mut reply_val = serde_json::to_value(&reply)
         .unwrap_or_else(|_| serde_json::json!({ "ok": false, "accepted": false }));
     if let (Some(id), Some(obj)) = (req_id, reply_val.as_object_mut()) {
@@ -544,6 +562,7 @@ async fn process_payload(
     manager: &Arc<QueueManager>,
     payload: &[u8],
     on_show: &Arc<dyn Fn() + Send + Sync>,
+    on_capture_prompt: &Option<CapturePromptCallback>,
     state: &Arc<IpcState>,
 ) -> IpcReply {
     let request = match parse_request(payload) {
@@ -712,18 +731,27 @@ async fn process_payload(
                 return IpcReply::rejected(reason, msg);
             }
 
+            let confirm_capture = manager.settings.lock().confirm_browser_capture;
             if !state
                 .deduper
                 .lock()
                 .check_and_record_url_at(&capture.url, now_inst)
             {
-                on_show();
+                if !confirm_capture {
+                    on_show();
+                }
                 return IpcReply::rejected(RejectReason::Duplicate, "Aynı indirme zaten eklendi");
             }
 
             let mut req = capture_to_request(capture, &state.playlists);
             // Browser captures must obey app download/category rules rather than caller-supplied paths.
             req.dest_dir = None;
+            if confirm_capture {
+                if let Some(cb) = on_capture_prompt.as_ref() {
+                    cb(req);
+                    return IpcReply::ok_accepted(None);
+                }
+            }
             match manager.enqueue_fast(req).await {
                 Ok(view) => IpcReply::ok_accepted(Some(view.id)),
                 Err(err) => IpcReply::err(err.to_string()),

@@ -42,7 +42,7 @@ use checksum::{verify_file_streaming, verify_overlap_64k, ChecksumOutcome, Expec
 use encoding::{decode_file_if_needed, DecodeOutcome};
 use errors::{describe_error_text, ErrorAction};
 use external::{
-    build_ffmpeg_remux_args, build_ytdlp_resolve_args, ffmpeg_concat_escape_line, find_tool,
+    build_ffmpeg_remux_args, ffmpeg_concat_escape_line, find_tool,
     run_defender_scan, CommandRule, ScanResult, ToolKind,
 };
 use limiter::{acquire_chain, is_any_limited, GcraLimiter};
@@ -289,6 +289,8 @@ pub struct Settings {
     pub extra_chromium_ids: Vec<String>,
     #[serde(default)]
     pub check_updates_on_start: bool,
+    #[serde(default = "default_true")]
+    pub confirm_browser_capture: bool,
     #[serde(default)]
     pub window_state_json: String,
 }
@@ -334,6 +336,7 @@ impl Default for Settings {
             custom_deno_path: String::new(),
             extra_chromium_ids: Vec::new(),
             check_updates_on_start: false,
+            confirm_browser_capture: true,
             window_state_json: String::new(),
         }
     }
@@ -463,6 +466,7 @@ impl Settings {
                     }
                 }
                 "check_updates_on_start" => s.check_updates_on_start = parse_flag(value),
+                "confirm_browser_capture" => s.confirm_browser_capture = parse_flag(value),
                 "window_state_json" => s.window_state_json = value.clone(),
                 _ => {}
             }
@@ -521,6 +525,10 @@ impl Settings {
             (
                 "check_updates_on_start",
                 flag_text(self.check_updates_on_start).into(),
+            ),
+            (
+                "confirm_browser_capture",
+                flag_text(self.confirm_browser_capture).into(),
             ),
             ("window_state_json", self.window_state_json.clone()),
         ]
@@ -672,6 +680,112 @@ pub fn http_client() -> Result<Client, EngineError> {
     http_client_with_opts(true, None, Duration::from_secs(30))
 }
 
+const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1,[::1]";
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host_str() {
+        Some(host) => {
+            let h = host.trim_matches(&['[', ']'][..]).to_ascii_lowercase();
+            h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("127.")
+        }
+        None => false,
+    }
+}
+
+fn env_proxy_url(scheme: &str) -> Option<String> {
+    let keys: &[&str] = match scheme {
+        "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+        _ => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+    };
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(norm) = normalize_proxy_url(&val) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_system_proxy_url(scheme: &str) -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut fallback: Option<String> = None;
+        for part in trimmed.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                let k = k.trim().to_ascii_lowercase();
+                let v = v.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                let candidate = if v.contains("://") {
+                    v.to_string()
+                } else {
+                    format!("http://{v}")
+                };
+                if k == scheme {
+                    return normalize_proxy_url(&candidate);
+                }
+                if k == "http" || fallback.is_none() {
+                    fallback = normalize_proxy_url(&candidate);
+                }
+            }
+        }
+        fallback
+    } else {
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("http://{trimmed}")
+        };
+        normalize_proxy_url(&candidate)
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_system_proxy_url(_scheme: &str) -> Option<String> {
+    None
+}
+
+pub fn should_bypass_proxy_for_url(url: &url::Url) -> bool {
+    if is_loopback_host(url) {
+        return true;
+    }
+    if let Some(np) = std::env::var("NO_PROXY")
+        .ok()
+        .or_else(|| std::env::var("no_proxy").ok())
+    {
+        if let Some(host) = url.host_str() {
+            let h = host.trim_matches(&['[', ']'][..]).to_ascii_lowercase();
+            for entry in np.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if entry == "*" {
+                    return true;
+                }
+                let pat = entry.trim_start_matches('.').to_ascii_lowercase();
+                if h == pat || h.ends_with(&format!(".{pat}")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn http_client_with_opts(
     http1_only: bool,
     proxy_url: Option<&str>,
@@ -708,10 +822,20 @@ pub fn http_client_with_opts(
 
     if let Some(proxy_str) = proxy_url.and_then(normalize_proxy_url) {
         let proxy = reqwest::Proxy::all(&proxy_str)
-            .map_err(|e| EngineError::Message(format!("Geçersiz proxy adresi: {e}")))?;
+            .map_err(|e| EngineError::Message(format!("Geçersiz proxy adresi: {e}")))?
+            .no_proxy(reqwest::NoProxy::from_string(LOOPBACK_NO_PROXY));
         builder = builder.proxy(proxy);
+    } else {
+        // Exempt loopback addresses (127.0.0.1, localhost, ::1) from env/system proxies automatically.
+        let proxy = reqwest::Proxy::custom(|url| {
+            if should_bypass_proxy_for_url(url) {
+                return None;
+            }
+            let scheme = url.scheme();
+            env_proxy_url(scheme).or_else(|| windows_system_proxy_url(scheme))
+        });
+        builder = builder.no_proxy().proxy(proxy);
     }
-    // When proxy_url is empty, allow reqwest/Windows system & env proxies to work naturally.
 
     builder.build().map_err(EngineError::from)
 }
@@ -3016,6 +3140,85 @@ fn non_empty_path(s: &str) -> Option<&Path> {
     }
 }
 
+/// Runs `yt-dlp -J --no-playlist` to fetch title and selectable quality options for a video page URL.
+pub async fn probe_ytdlp_qualities(
+    url: &str,
+    cookies: Option<&str>,
+    ua: Option<&str>,
+    settings: &Settings,
+) -> Result<(Option<String>, Vec<external::YtDlpQualityOption>), String> {
+    let custom_ytdlp = non_empty_path(&settings.custom_ytdlp_path).map(Path::to_path_buf);
+    let custom_deno = non_empty_path(&settings.custom_deno_path).map(Path::to_path_buf);
+    let proxy_opt = {
+        let p = settings.proxy_url.trim();
+        (!p.is_empty()).then(|| p.to_string())
+    };
+    let managed = managed_tools_dir();
+    let Some(ytdlp) = find_tool(
+        ToolKind::YtDlp,
+        custom_ytdlp.as_deref(),
+        managed.as_deref(),
+        &[],
+    ) else {
+        return Err("yt-dlp kurulu değil".into());
+    };
+    let deno = find_tool(ToolKind::Deno, custom_deno.as_deref(), managed.as_deref(), &[]);
+
+    let cookie_file = if let Some(ck) = cookies.filter(|c| !c.trim().is_empty()) {
+        let p = std::env::temp_dir().join(format!("mdm-probe-ck-{}.txt", uuid::Uuid::new_v4()));
+        if external::write_netscape_cookies_file(&p, url, ck).is_ok() {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    struct ProbeCookieGuard(Option<PathBuf>);
+    impl Drop for ProbeCookieGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _guard = ProbeCookieGuard(cookie_file.clone());
+
+    let args = external::build_ytdlp_resolve_args_with_format(
+        url,
+        deno.as_ref().map(|t| t.path.as_path()),
+        cookie_file.as_deref(),
+        proxy_opt.as_deref(),
+        ua,
+        None,
+    );
+    let mut cmd = tokio::process::Command::new(&ytdlp.path);
+    cmd.args(&args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(MEDIA_CREATE_NO_WINDOW);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+        .await
+        .map_err(|_| "yt-dlp zaman aşımına uğradı".to_string())?
+        .map_err(|e| format!("yt-dlp çalıştırılamadı: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("yt-dlp başarısız oldu (kod: {:?})", output.status.code())
+        } else {
+            msg.chars().take(180).collect()
+        });
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("JSON ayrıştırılamadı: {e}"))?;
+    Ok(external::parse_ytdlp_quality_options(&json))
+}
+
 async fn resolve_ytdlp_media(
     record: &DownloadRecord,
     settings: &Settings,
@@ -3068,16 +3271,26 @@ async fn resolve_ytdlp_media(
     }
     let _cookie_guard = CookieFileGuard(cookie_file.clone());
 
-    let args = build_ytdlp_resolve_args(
+    let format_selector = record
+        .media_meta_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| v.get("ytdlpFormat").and_then(|f| f.as_str()).map(String::from));
+
+    let args = external::build_ytdlp_resolve_args_with_format(
         &url,
         deno.as_ref().map(|t| t.path.as_path()),
         cookie_file.as_deref(),
         proxy_opt.as_deref(),
         ua.as_deref(),
+        format_selector.as_deref(),
     );
 
     let mut cmd = tokio::process::Command::new(&ytdlp.path);
-    cmd.args(&args).kill_on_drop(true);
+    cmd.args(&args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(MEDIA_CREATE_NO_WINDOW);

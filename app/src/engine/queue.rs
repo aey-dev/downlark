@@ -52,6 +52,22 @@ type IdleHook = Arc<dyn Fn() -> bool + Send + Sync>;
 type PowerHook = Arc<dyn Fn(&str, bool) + Send + Sync>;
 type MediaHintMap = HashMap<String, (Option<String>, Option<String>)>;
 
+/// Resolves a category/request folder against `base_dir` (`download_dir`).
+/// Empty folders return `base_dir`; absolute paths are preserved; relative paths
+/// like `"Videos"` are joined cleanly under `base_dir`.
+pub fn resolve_folder_against(base_dir: &str, folder: &str) -> String {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return base_dir.to_string();
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        trimmed.to_string()
+    } else {
+        Path::new(base_dir).join(p).to_string_lossy().into_owned()
+    }
+}
+
 pub struct QueueManager {
     pub store: Arc<Mutex<Store>>,
     pub settings: Arc<Mutex<Settings>>,
@@ -663,7 +679,10 @@ impl QueueManager {
         filename_opt: Option<&str>,
     ) -> (Option<String>, String) {
         if let Some(explicit) = request.dest_dir.as_deref().filter(|d| !d.trim().is_empty()) {
-            return (request.category_id.clone(), explicit.to_string());
+            return (
+                request.category_id.clone(),
+                resolve_folder_against(&settings.download_dir, explicit),
+            );
         }
         let store_c = self.store.clone();
         let cats = tokio::task::spawn_blocking(move || store_c.lock().list_categories())
@@ -696,17 +715,8 @@ impl QueueManager {
             .collect();
         let fname = filename_opt.unwrap_or("");
         if let Some(rule) = pick_category(&rules, &request.url, fname) {
-            if !rule.folder.trim().is_empty() {
-                let base = Path::new(&settings.download_dir);
-                let p = Path::new(&rule.folder);
-                let dir = if p.is_absolute() {
-                    rule.folder.clone()
-                } else {
-                    base.join(p).to_string_lossy().into_owned()
-                };
-                return (Some(rule.id.clone()), dir);
-            }
-            return (Some(rule.id.clone()), settings.download_dir.clone());
+            let dir = resolve_folder_against(&settings.download_dir, &rule.folder);
+            return (Some(rule.id.clone()), dir);
         }
         (request.category_id.clone(), settings.download_dir.clone())
     }
@@ -2309,5 +2319,17 @@ mod tests {
         assert_eq!(dest_path.parent(), Some(archives_dir.as_path()));
         assert_ne!(dest_path, existing_file.as_path());
         assert_eq!(std::fs::read(&existing_file).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn resolve_folder_against_joins_relative_and_preserves_absolute() {
+        let base = r"C:\Users\Test\Downloads";
+        assert_eq!(resolve_folder_against(base, ""), base);
+        assert_eq!(
+            resolve_folder_against(base, "Videos"),
+            Path::new(base).join("Videos").to_string_lossy()
+        );
+        let abs = r"D:\CustomVideos";
+        assert_eq!(resolve_folder_against(base, abs), abs);
     }
 }

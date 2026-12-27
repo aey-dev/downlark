@@ -312,6 +312,26 @@ function unquoteParamValue(raw) {
   return trimmed;
 }
 
+function repairMojibake(input) {
+  const s = String(input || "");
+  if (!s) return s;
+  let hasHigh = false;
+  const bytes = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i += 1) {
+    const cp = s.charCodeAt(i);
+    if (cp > 0xff) return s;
+    if (cp >= 0x80) hasHigh = true;
+    bytes[i] = cp;
+  }
+  if (!hasHigh) return s;
+  try {
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return decoded && decoded !== s ? decoded : s;
+  } catch {
+    return s;
+  }
+}
+
 function filenameFromDisposition(disposition) {
   if (!disposition) return null;
   const parts = splitContentDisposition(disposition);
@@ -334,13 +354,24 @@ function filenameFromDisposition(disposition) {
   }
 
   if (starValue !== null) {
-    const decoded = sanitizeFilename(decodeRfc5987(starValue));
+    const decoded = sanitizeFilename(repairMojibake(decodeRfc5987(starValue)));
     if (decoded) return decoded;
   }
   if (plainValue !== null) {
     const unquoted = unquoteParamValue(plainValue);
-    const decoded = sanitizeFilename(decodeRfc2047(unquoted));
-    if (decoded) return decoded;
+    let decoded = repairMojibake(decodeRfc2047(unquoted));
+    if (/%[0-9a-fA-F]{2}/.test(decoded)) {
+      try {
+        const pct = decodeURIComponent(decoded);
+        if (pct !== decoded && (/[^\x00-\x7f]/.test(pct) || /%20|%28|%29/i.test(decoded))) {
+          decoded = repairMojibake(pct);
+        }
+      } catch {
+        // Leave as-is if not valid UTF-8 percent encoding; native side handles CP1254 fallback.
+      }
+    }
+    const clean = sanitizeFilename(decoded);
+    if (clean) return clean;
   }
   return null;
 }
@@ -352,9 +383,9 @@ function rawFilenameFromUrl(url) {
     const last = segments.pop();
     if (!last) return null;
     try {
-      return sanitizeFilename(decodeURIComponent(last));
+      return sanitizeFilename(repairMojibake(decodeURIComponent(last)));
     } catch {
-      return sanitizeFilename(last);
+      return sanitizeFilename(repairMojibake(last));
     }
   } catch {
     return null;

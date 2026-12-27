@@ -211,11 +211,15 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let settings_w = (ui.available_width() - 38.0).max(80.0);
                     let settings_active = matches!(app.nav, NavSection::Settings);
+                    let has_update = app
+                        .latest_release
+                        .as_ref()
+                        .is_some_and(|r| r.is_newer_than_current());
                     if nav_item_sized(
                         ui,
                         icons::GEAR,
                         crate::i18n::t(app.lang, "Ayarlar", "Settings"),
-                        0,
+                        usize::from(has_update),
                         false,
                         settings_active,
                         settings_w,

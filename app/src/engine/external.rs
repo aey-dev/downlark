@@ -141,6 +141,130 @@ fn system_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtDlpQualityOption {
+    pub label: String,
+    pub format_selector: String,
+    pub ext: String,
+    pub approx_size: Option<u64>,
+    pub audio_only: bool,
+}
+
+fn is_safe_format_selector(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'[' | b']' | b'=' | b'<' | b'>' | b'/' | b'+' | b'-' | b'_' | b'.'))
+}
+
+/// Parses a `yt-dlp -J` JSON object into an optional title and deduplicated quality options
+/// (highest video height first, plus an Audio Only M4A option).
+pub fn parse_ytdlp_quality_options(json: &serde_json::Value) -> (Option<String>, Vec<YtDlpQualityOption>) {
+    let title = json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut best_audio_size: Option<u64> = None;
+    let mut best_audio_ext = "m4a".to_string();
+    let mut by_height: std::collections::BTreeMap<u32, (Option<u64>, String, f64)> =
+        std::collections::BTreeMap::new();
+
+    if let Some(formats) = json.get("formats").and_then(|f| f.as_array()) {
+        for fmt in formats {
+            let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let size = fmt
+                .get("filesize")
+                .or_else(|| fmt.get("filesize_approx"))
+                .and_then(|v| v.as_u64())
+                .filter(|&s| s > 0);
+            let ext = fmt
+                .get("ext")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mp4")
+                .to_ascii_lowercase();
+
+            if vcodec == "none" && acodec != "none" {
+                let better = match (best_audio_size, size) {
+                    (None, Some(_)) => true,
+                    (Some(cur), Some(cand)) => cand > cur,
+                    _ => false,
+                };
+                if better || (ext == "m4a" && best_audio_ext != "m4a") {
+                    if let Some(s) = size {
+                        best_audio_size = Some(best_audio_size.map_or(s, |c| c.max(s)));
+                    }
+                    if ext == "m4a" {
+                        best_audio_ext = "m4a".to_string();
+                    }
+                }
+                continue;
+            }
+
+            if vcodec != "none" {
+                let Some(height) = fmt.get("height").and_then(|v| v.as_u64()).and_then(|h| u32::try_from(h).ok()) else {
+                    continue;
+                };
+                if height == 0 {
+                    continue;
+                }
+                let fps = fmt.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let has_audio = acodec != "none";
+                let replace = match by_height.get(&height) {
+                    None => true,
+                    Some((cur_sz, cur_ext, cur_fps)) => {
+                        (ext == "mp4" && cur_ext != "mp4")
+                            || (ext == *cur_ext && fps > *cur_fps)
+                            || (ext == *cur_ext && (fps - *cur_fps).abs() < 0.1 && size > *cur_sz)
+                    }
+                };
+                if replace {
+                    let approx = if has_audio {
+                        size
+                    } else {
+                        size.map(|s| s.saturating_add(best_audio_size.unwrap_or(0)))
+                    };
+                    by_height.insert(height, (approx, if ext == "webm" { "webm".into() } else { "mp4".into() }, fps));
+                }
+            }
+        }
+    }
+
+    let mut options = Vec::new();
+    for (height, (approx_size, ext, fps)) in by_height.into_iter().rev() {
+        let fps_tag = if fps >= 50.0 { format!("{}fps", fps.round() as u32) } else { String::new() };
+        let label = if fps_tag.is_empty() {
+            format!("{height}p · {}", ext.to_ascii_uppercase())
+        } else {
+            format!("{height}p {fps_tag} · {}", ext.to_ascii_uppercase())
+        };
+        let format_selector = format!(
+            "bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
+        );
+        options.push(YtDlpQualityOption {
+            label,
+            format_selector,
+            ext: "mp4".to_string(),
+            approx_size,
+            audio_only: false,
+        });
+    }
+
+    options.push(YtDlpQualityOption {
+        label: "Audio Only · M4A".to_string(),
+        format_selector: "bestaudio[ext=m4a]/bestaudio".to_string(),
+        ext: best_audio_ext,
+        approx_size: best_audio_size,
+        audio_only: true,
+    });
+
+    (title, options)
+}
+
 /// Builds hardened `yt-dlp` JSON-resolution arguments, always placing `--` before the URL.
 /// Cookies are passed via a temporary Netscape cookie file (`--cookies`) instead of argv headers.
 pub fn build_ytdlp_resolve_args(
@@ -150,11 +274,28 @@ pub fn build_ytdlp_resolve_args(
     proxy_url: Option<&str>,
     user_agent: Option<&str>,
 ) -> Vec<String> {
+    build_ytdlp_resolve_args_with_format(url, deno_path, cookies_file, proxy_url, user_agent, None)
+}
+
+pub fn build_ytdlp_resolve_args_with_format(
+    url: &str,
+    deno_path: Option<&Path>,
+    cookies_file: Option<&Path>,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+    format_selector: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "-J".to_string(),
         "--ignore-config".to_string(),
         "--no-progress".to_string(),
+        "--no-playlist".to_string(),
     ];
+
+    if let Some(fmt) = format_selector.filter(|f| is_safe_format_selector(f)) {
+        args.push("-f".to_string());
+        args.push(fmt.to_string());
+    }
 
     if let Some(deno) = deno_path.filter(|p| !p.as_os_str().is_empty()) {
         args.push("--js-runtimes".to_string());
@@ -515,6 +656,35 @@ mod tests {
         assert_eq!(args[len - 1], "-evil-flag-looking-url");
         assert!(args.contains(&"--ignore-config".to_string()));
         assert!(args.contains(&"-J".to_string()));
+    }
+
+    #[test]
+    fn parse_ytdlp_qualities_deduplicates_heights_and_adds_audio() {
+        let json = serde_json::json!({
+            "title": "Örnek Video",
+            "formats": [
+                { "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "filesize": 2_000_000u64 },
+                { "vcodec": "avc1", "acodec": "none", "ext": "mp4", "height": 720u64, "fps": 30.0, "filesize": 15_000_000u64 },
+                { "vcodec": "avc1", "acodec": "none", "ext": "mp4", "height": 1080u64, "fps": 60.0, "filesize": 40_000_000u64 },
+                { "vcodec": "vp9", "acodec": "none", "ext": "webm", "height": 1080u64, "fps": 30.0, "filesize": 30_000_000u64 }
+            ]
+        });
+        let (title, opts) = parse_ytdlp_quality_options(&json);
+        assert_eq!(title.as_deref(), Some("Örnek Video"));
+        assert_eq!(opts.len(), 3);
+        assert!(opts[0].label.starts_with("1080p 60fps"));
+        assert!(opts[1].label.starts_with("720p"));
+        assert!(opts[2].audio_only);
+        let args = build_ytdlp_resolve_args_with_format(
+            "https://www.youtube.com/watch?v=abc",
+            None,
+            None,
+            None,
+            None,
+            Some(&opts[0].format_selector),
+        );
+        assert!(args.contains(&"-f".to_string()));
+        assert!(args.contains(&"--no-playlist".to_string()));
     }
 
     #[test]

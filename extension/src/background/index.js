@@ -98,6 +98,10 @@ function sanitizeSettings(raw) {
     allowIncognito: input.allowIncognito === true,
     holdToCapture: input.holdToCapture === true,
     language,
+    showVideoOverlay: input.showVideoOverlay !== false,
+    overlayHiddenSites: Array.isArray(input.overlayHiddenSites)
+      ? Array.from(new Set(input.overlayHiddenSites.map((s) => normalizeHost(s)).filter(Boolean)))
+      : [],
   };
 }
 
@@ -684,6 +688,101 @@ async function handleMessage(msg, sender) {
     return { ok: stored };
   }
 
+  // Strictly scoped content-script overlay handlers (always trust sender.tab, never msg.tabId/msg.host).
+  const isContentTabSender = Boolean(
+    sender &&
+      sender.id === api.runtime.id &&
+      sender.tab &&
+      typeof sender.tab.id === "number" &&
+      sender.tab.id >= 0
+  );
+  if (isContentTabSender) {
+    const tabId = sender.tab.id;
+    const incognito = Boolean(sender.tab.incognito);
+
+    if (msg.type === "mdm:registerPageVideo") {
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!isHttpUrl(url)) return { ok: false };
+      if (incognito && !settings.allowIncognito) return { ok: false };
+      mediaSniffer.recordPageVideo(tabId, {
+        url,
+        title: typeof msg.title === "string" ? msg.title : "",
+        site: typeof msg.site === "string" ? msg.site : "video",
+        incognito,
+      });
+      return { ok: true };
+    }
+
+    if (msg.type === "mdm:listTabMedia") {
+      const listed = mediaSniffer.listTabMedia(tabId);
+      return { ok: true, ...listed };
+    }
+
+    if (msg.type === "mdm:capturePageVideo") {
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
+      const tabCtx = await resolveTabContext(tabId);
+      if (tabCtx.incognito && !settings.allowIncognito) return { ok: false, error: "incognito_blocked" };
+      const cleanTitle = String(msg.title || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").trim().slice(0, 140) || "video";
+      const filename = cleanTitle.toLowerCase().endsWith(".mp4") ? cleanTitle : `${cleanTitle}.mp4`;
+      const accepted = await sendCapture({
+        url,
+        filename,
+        referrer: url,
+        initiatorUrl: url,
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+        mediaKind: "ytdlp",
+      });
+      return { ok: accepted, accepted };
+    }
+
+    if (msg.type === "mdm:captureMedia") {
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
+      const tabCtx = await resolveTabContext(tabId);
+      if (tabCtx.incognito && !settings.allowIncognito) {
+        return { ok: false, error: "incognito_blocked" };
+      }
+      const extras = mediaSniffer.getCaptureExtras(tabId, url);
+      const cached = requestCache.getByUrl(url, Date.now(), {
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+      });
+      const accepted = await sendCapture({
+        url,
+        filename: msg.filename || filenameFromUrl(url),
+        referrer: extras.referrer || (cached && cached.referer) || tabCtx.url || "",
+        origin: (cached && cached.origin) || "",
+        authorization: (cached && cached.authorization) || "",
+        sentCookieHeader: (cached && cached.cookie) || "",
+        initiatorUrl: tabCtx.url || extras.referrer || "",
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+        mediaKind: msg.mediaKind || extras.mediaKind,
+        manifestBody: extras.manifestBody,
+        subtitles: extras.subtitles,
+      });
+      return { ok: accepted, accepted };
+    }
+
+    if (msg.type === "mdm:hideOverlaySite") {
+      const host = normalizeHost((sender.tab && sender.tab.url) || "");
+      if (host) {
+        const nextList = Array.from(new Set([...(settings.overlayHiddenSites || []), host]));
+        await saveSettings({ overlayHiddenSites: nextList }, { pushNative: false });
+      }
+      return { ok: true };
+    }
+
+    if (msg.type === "mdm:disableOverlay") {
+      await saveSettings({ showVideoOverlay: false }, { pushNative: false });
+      return { ok: true };
+    }
+  }
+
   // Remaining messages are restricted to popup / extension pages.
   if (!isExtensionSender(sender)) {
     return { ok: false, error: "forbidden" };
@@ -760,7 +859,7 @@ async function handleMessage(msg, sender) {
   }
 
   if (msg.type === "mdm:captureMedia") {
-    const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+    const tabId = typeof msg.tabId === "number" ? msg.tabId : (sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1);
     const url = typeof msg.url === "string" ? msg.url : "";
     if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
     const tabCtx = await resolveTabContext(tabId);

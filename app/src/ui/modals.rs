@@ -1096,3 +1096,405 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
         app.category_modal.open = false;
     }
 }
+
+pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
+    let p = app.palette;
+    let lang = app.lang;
+    let title = crate::i18n::t(lang, "İndirme Yakalandı — MDM", "Download Captured — MDM").to_string();
+    let vp_id = egui::ViewportId::from_hash_of("mdm_capture_prompt");
+    let init_h = if app.capture_prompt.active.as_ref().is_some_and(|i| i.is_ytdlp) {
+        396.0
+    } else {
+        336.0
+    };
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([500.0, init_h])
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_always_on_top()
+        .with_visible(true)
+        .with_minimize_button(false)
+        .with_maximize_button(false);
+
+    let mut action_download = false;
+    let mut action_queue = false;
+    let mut action_cancel = false;
+    let mut action_browse = false;
+    let mut action_install_tools = false;
+    let mut pending_cat_change: Option<usize> = None;
+
+    let cats = app.categories.clone();
+    let default_dir = app.manager.settings.lock().download_dir.clone();
+    let logo_id = app.logo_texture.as_ref().map(|t| t.id());
+    let queued_more = app.capture_prompt.queue.len();
+    let tool_busy = !app.tool_install_progress.is_empty();
+
+    ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
+        if ui.input(|i| i.viewport().close_requested()) {
+            action_cancel = true;
+        }
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(p.canvas)
+                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ui, |ui| {
+                let Some(item) = app.capture_prompt.active.as_mut() else {
+                    return;
+                };
+                ui.spacing_mut().item_spacing.y = 10.0;
+
+                // Frameless draggable header with integrated close button
+                let header_resp = ui.horizontal(|ui| {
+                    if let Some(tid) = logo_id {
+                        ui.add(
+                            egui::Image::new((tid, egui::Vec2::splat(30.0)))
+                                .corner_radius(CornerRadius::same(7)),
+                        );
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let heading = if queued_more > 0 {
+                            if lang.is_en() {
+                                format!("Download Captured (+{queued_more} waiting)")
+                            } else {
+                                format!("İndirme Yakalandı (+{queued_more} bekliyor)")
+                            }
+                        } else {
+                            crate::i18n::t(lang, "İndirme Yakalandı", "Download Captured").into()
+                        };
+                        ui.label(
+                            egui::RichText::new(heading)
+                                .font(FontId::new(15.0, bold_family()))
+                                .color(p.text_primary),
+                        );
+                        let host = url::Url::parse(&item.request.url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                            .unwrap_or_else(|| item.request.url.clone());
+                        ui.label(
+                            egui::RichText::new(host)
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if icon_button(
+                            ui,
+                            icons::X,
+                            crate::i18n::t(lang, "Kapat", "Close"),
+                            false,
+                            26.0,
+                            &p,
+                        )
+                        .clicked()
+                        {
+                            action_cancel = true;
+                        }
+                        let badge_txt = if item.probing {
+                            crate::i18n::t(lang, "Boyut alınıyor…", "Probing…").to_string()
+                        } else if let Some(sz) = item.total_size {
+                            super::format::format_bytes(Some(sz))
+                        } else {
+                            crate::i18n::t(lang, "Boyut bilinmiyor", "Unknown size").to_string()
+                        };
+                        Frame::new()
+                            .fill(p.accent_soft)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(badge_txt)
+                                        .font(FontId::new(11.5, semibold_family()))
+                                        .color(p.accent),
+                                );
+                            });
+                    });
+                });
+                let drag_rect = egui::Rect::from_min_max(
+                    header_resp.response.rect.min,
+                    egui::pos2(header_resp.response.rect.right() - 34.0, header_resp.response.rect.bottom()),
+                );
+                let drag = ui.interact(
+                    drag_rect,
+                    Id::unique("mdm_capture_prompt_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                // Filename
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        egui::RichText::new(crate::i18n::t(lang, "Dosya Adı", "Filename"))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut item.filename)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+
+                // Quality selector for YouTube / yt-dlp video pages
+                if item.is_ytdlp {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            egui::RichText::new(crate::i18n::t(lang, "Kalite / Biçim", "Quality / Format"))
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        );
+                        if item.probing && item.quality_options.is_empty() {
+                            ui.label(
+                                egui::RichText::new(crate::i18n::t(
+                                    lang,
+                                    "Kaliteler yt-dlp ile alınıyor…",
+                                    "Fetching qualities via yt-dlp…",
+                                ))
+                                .size(11.5)
+                                .color(p.accent),
+                            );
+                        } else {
+                            let cur_q_label = if item.selected_quality == 0 {
+                                crate::i18n::t(lang, "En İyi Kalite (Otomatik)", "Best Quality (Auto)").to_string()
+                            } else {
+                                item.quality_options
+                                    .get(item.selected_quality - 1)
+                                    .map(|o| match o.approx_size {
+                                        Some(sz) => format!("{} (~{})", o.label, super::format::format_bytes(Some(sz))),
+                                        None => o.label.clone(),
+                                    })
+                                    .unwrap_or_else(|| crate::i18n::t(lang, "Otomatik", "Auto").into())
+                            };
+                            let mut new_q: Option<usize> = None;
+                            egui::ComboBox::from_id_salt("capture_prompt_quality_cb")
+                                .width(ui.available_width())
+                                .selected_text(cur_q_label)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            item.selected_quality == 0,
+                                            crate::i18n::t(lang, "En İyi Kalite (Otomatik)", "Best Quality (Auto)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        new_q = Some(0);
+                                    }
+                                    for (qi, opt) in item.quality_options.iter().enumerate() {
+                                        let lbl = match opt.approx_size {
+                                            Some(sz) => format!("{} (~{})", opt.label, super::format::format_bytes(Some(sz))),
+                                            None => opt.label.clone(),
+                                        };
+                                        if ui.selectable_label(item.selected_quality == qi + 1, lbl).clicked() {
+                                            new_q = Some(qi + 1);
+                                        }
+                                    }
+                                });
+                            if let Some(qidx) = new_q {
+                                item.selected_quality = qidx;
+                                if qidx > 0 {
+                                    if let Some(opt) = item.quality_options.get(qidx - 1) {
+                                        item.total_size = opt.approx_size;
+                                        let (stem, _) = crate::engine::filename::split_compound_ext(&item.filename);
+                                        let target_ext = if opt.audio_only { opt.ext.as_str() } else { "mp4" };
+                                        item.filename = format!("{stem}.{target_ext}");
+                                    }
+                                }
+                            }
+                            if let Some(ref err) = item.quality_error {
+                                ui.label(egui::RichText::new(err).size(10.5).color(p.warning));
+                            }
+                        }
+                    });
+                }
+
+                // Category dropdown
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        egui::RichText::new(crate::i18n::t(lang, "Kategori", "Category"))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    let cur_label = if item.category_index == 0 {
+                        crate::i18n::t(lang, "Genel (Varsayılan)", "General (Default)").to_string()
+                    } else {
+                        cats.get(item.category_index - 1)
+                            .map(|c| crate::i18n::category_display_name(lang, &c.id, &c.name))
+                            .unwrap_or_else(|| crate::i18n::t(lang, "Genel", "General").into())
+                    };
+                    egui::ComboBox::from_id_salt("capture_prompt_cat_cb")
+                        .width(ui.available_width())
+                        .selected_text(cur_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    item.category_index == 0,
+                                    crate::i18n::t(lang, "Genel (Varsayılan)", "General (Default)"),
+                                )
+                                .clicked()
+                            {
+                                pending_cat_change = Some(0);
+                            }
+                            for (i, c) in cats.iter().enumerate() {
+                                let lbl = crate::i18n::category_display_name(lang, &c.id, &c.name);
+                                if ui
+                                    .selectable_label(item.category_index == i + 1, lbl)
+                                    .clicked()
+                                {
+                                    pending_cat_change = Some(i + 1);
+                                }
+                            }
+                        });
+                });
+
+                // Save folder
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        egui::RichText::new(crate::i18n::t(lang, "Kayıt Klasörü", "Save Folder"))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 88.0).max(160.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut item.dest_dir)
+                                .desired_width(w),
+                        );
+                        if secondary_button(
+                            ui,
+                            Some(icons::FOLDER),
+                            crate::i18n::t(lang, "Seç", "Browse"),
+                            &p,
+                        )
+                        .clicked()
+                        {
+                            action_browse = true;
+                        }
+                    });
+                });
+
+                // Optional missing media tools notice
+                if item.needs_media_tools {
+                    Frame::new()
+                        .fill(p.warning_bg)
+                        .stroke(Stroke::new(1.0, p.warning))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(icon_rich(icons::INFO, 14.0, p.warning));
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::t(
+                                        lang,
+                                        "Bu akış için yt-dlp/ffmpeg önerilir.",
+                                        "yt-dlp/ffmpeg recommended for this stream.",
+                                    ))
+                                    .size(11.5)
+                                    .color(p.text_primary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    let btn_lbl = if tool_busy {
+                                        crate::i18n::t(lang, "Kuruluyor…", "Installing…")
+                                    } else {
+                                        crate::i18n::t(lang, "Kur", "Install")
+                                    };
+                                    if !tool_busy
+                                        && secondary_button(ui, Some(icons::DOWNLOAD_SIMPLE), btn_lbl, &p).clicked()
+                                    {
+                                        action_install_tools = true;
+                                    } else if tool_busy {
+                                        ui.label(egui::RichText::new(btn_lbl).size(11.0).color(p.accent));
+                                    }
+                                });
+                            });
+                        });
+                }
+
+                if item.probing || tool_busy {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+
+                // Footer
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut item.dont_ask_again,
+                        egui::RichText::new(crate::i18n::t(
+                            lang,
+                            "Sormadan otomatik başlat",
+                            "Auto-start without asking",
+                        ))
+                        .size(11.5)
+                        .color(p.text_secondary),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if secondary_button(
+                        ui,
+                        None,
+                        crate::i18n::t(lang, "İptal", "Cancel"),
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        action_cancel = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(
+                            ui,
+                            Some(icons::DOWNLOAD_SIMPLE),
+                            crate::i18n::t(lang, "Şimdi İndir", "Download Now"),
+                            &p,
+                        )
+                        .clicked()
+                        {
+                            action_download = true;
+                        }
+                        if secondary_button(
+                            ui,
+                            Some(icons::QUEUE),
+                            crate::i18n::t(lang, "Kuyruğa Ekle", "Queue"),
+                            &p,
+                        )
+                        .clicked()
+                        {
+                            action_queue = true;
+                        }
+                    });
+                });
+            });
+    });
+
+    if let Some(new_idx) = pending_cat_change {
+        if let Some(ref mut item) = app.capture_prompt.active {
+            item.category_index = new_idx;
+            if new_idx == 0 {
+                item.dest_dir = default_dir;
+            } else if let Some(cat) = cats.get(new_idx - 1) {
+                item.dest_dir = crate::engine::queue::resolve_folder_against(&default_dir, &cat.folder);
+            }
+        }
+    }
+    if action_browse {
+        app.pick_capture_folder();
+    }
+    if action_install_tools {
+        app.install_all_missing_tools_async();
+    }
+    if action_download {
+        app.accept_capture_prompt(true);
+    } else if action_queue {
+        app.accept_capture_prompt(false);
+    } else if action_cancel {
+        app.dismiss_capture_prompt();
+    }
+}

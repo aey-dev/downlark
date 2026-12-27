@@ -210,35 +210,150 @@ pub fn repair_mojibake(s: &str) -> String {
     }
 }
 
-/// Decodes raw HTTP header bytes preferring UTF-8, falling back to ISO-8859-1,
-/// and applying [`repair_mojibake`] for double-decoded Latin-1 UTF-8 bytes.
+/// Decodes raw HTTP header bytes preferring UTF-8, repairing double-decoded
+/// Latin-1 mojibake, and recognizing Turkish `windows-1254` / `iso-8859-9`
+/// bytes before falling back to ISO-8859-1.
 pub fn header_text(val: &[u8]) -> String {
     match std::str::from_utf8(val) {
         Ok(s) => repair_mojibake(s),
         Err(_) => {
-            let latin1: String = val.iter().map(|&b| b as char).collect();
-            repair_mojibake(&latin1)
+            if looks_like_windows_1254(val) {
+                decode_windows_1254(val)
+            } else {
+                let latin1: String = val.iter().map(|&b| b as char).collect();
+                repair_mojibake(&latin1)
+            }
         }
     }
 }
 
-/// Percent-decodes `%XX` sequences while preserving literal `+` characters.
-pub fn percent_decode_preserve_plus(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
+fn looks_like_windows_1254(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| matches!(b, 0x80..=0x9F | 0xD0 | 0xDD | 0xDE | 0xF0 | 0xFD | 0xFE))
+}
+
+fn decode_win1252_ctrl(b: u8) -> char {
+    match b {
+        0x80 => '€',
+        0x82 => '‚',
+        0x83 => 'ƒ',
+        0x84 => '„',
+        0x85 => '…',
+        0x86 => '†',
+        0x87 => '‡',
+        0x88 => 'ˆ',
+        0x89 => '‰',
+        0x8A => 'Š',
+        0x8B => '‹',
+        0x8C => 'Œ',
+        0x8E => 'Ž',
+        0x91 => '‘',
+        0x92 => '’',
+        0x93 => '“',
+        0x94 => '”',
+        0x95 => '•',
+        0x96 => '–',
+        0x97 => '—',
+        0x98 => '˜',
+        0x99 => '™',
+        0x9A => 'š',
+        0x9B => '›',
+        0x9C => 'œ',
+        0x9E => 'ž',
+        0x9F => 'Ÿ',
+        other => other as char,
+    }
+}
+
+/// Decodes Windows-1252 (Western European) single-byte text.
+pub fn decode_windows_1252(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if matches!(b, 0x80..=0x9F) {
+                decode_win1252_ctrl(b)
+            } else {
+                b as char
             }
+        })
+        .collect()
+}
+
+/// Decodes Windows-1254 / ISO-8859-9 (Turkish) single-byte text.
+pub fn decode_windows_1254(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0xD0 => 'Ğ',
+            0xDD => 'İ',
+            0xDE => 'Ş',
+            0xF0 => 'ğ',
+            0xFD => 'ı',
+            0xFE => 'ş',
+            0x80..=0x9F => decode_win1252_ctrl(b),
+            other => other as char,
+        })
+        .collect()
+}
+
+/// Repairs RFC 2047 encoded words, Latin-1 mojibake, and stray percent-encoded
+/// UTF-8 / Windows-1254 filename sequences (common on ASP.NET / Turkish portals).
+pub fn repair_filename_encoding(raw: &str) -> String {
+    let decoded = repair_mojibake(&decode_rfc2047(raw.trim()));
+    if contains_percent_hex(&decoded) {
+        let pct_bytes = percent_decode_bytes_preserve_plus(&decoded);
+        let pct_text = match String::from_utf8(pct_bytes) {
+            Ok(s) => repair_mojibake(&s),
+            Err(err) => {
+                let raw_bytes = err.into_bytes();
+                if looks_like_windows_1254(&raw_bytes) {
+                    decode_windows_1254(&raw_bytes)
+                } else {
+                    String::from_utf8_lossy(&raw_bytes).into_owned()
+                }
+            }
+        };
+        if pct_text != decoded
+            && (!pct_text.is_ascii()
+                || decoded.contains("%20")
+                || decoded.contains("%28")
+                || decoded.contains("%29"))
+        {
+            return pct_text;
         }
-        out.push(bytes[i]);
+    }
+    decoded
+}
+
+fn contains_percent_hex(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i] == b'%' && hex_val(b[i + 1]).is_some() && hex_val(b[i + 2]).is_some() {
+            return true;
+        }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    false
+}
+
+/// Percent-decodes `%XX` sequences while preserving literal `+` characters.
+/// Prefers UTF-8 and falls back to Turkish `windows-1254` instead of replacing
+/// single-byte Turkish characters like `%FD` (`ı`) with U+FFFD.
+pub fn percent_decode_preserve_plus(input: &str) -> String {
+    let out = percent_decode_bytes_preserve_plus(input);
+    match String::from_utf8(out) {
+        Ok(s) => repair_mojibake(&s),
+        Err(err) => {
+            let raw = err.into_bytes();
+            if looks_like_windows_1254(&raw) {
+                decode_windows_1254(&raw)
+            } else {
+                String::from_utf8_lossy(&raw).into_owned()
+            }
+        }
+    }
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -252,11 +367,20 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn decode_charset_bytes(bytes: &[u8], charset: &str) -> String {
     let cs = charset.trim().to_ascii_lowercase();
-    if cs == "iso-8859-1" || cs == "latin1" || cs == "latin-1" || cs == "us-ascii" || cs == "ascii"
-    {
-        return bytes.iter().map(|&b| b as char).collect();
+    match cs.as_str() {
+        "windows-1254" | "cp1254" | "iso-8859-9" | "latin5" | "latin-5" | "csisolatin5" => {
+            decode_windows_1254(bytes)
+        }
+        "windows-1252" | "cp1252" => decode_windows_1252(bytes),
+        "iso-8859-1" | "latin1" | "latin-1" | "us-ascii" | "ascii" => {
+            bytes.iter().map(|&b| b as char).collect()
+        }
+        _ => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) if looks_like_windows_1254(bytes) => decode_windows_1254(bytes),
+            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        },
     }
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Decodes RFC 2047 encoded-word tokens (`=?charset?B?...?=` and `=?charset?Q?...?=`).
@@ -356,7 +480,7 @@ pub fn filename_from_disposition(value: &str) -> Option<String> {
                 }
             }
         } else if key == "filename" && plain_name.is_none() {
-            let decoded = repair_mojibake(&decode_rfc2047(raw_val.trim()));
+            let decoded = repair_filename_encoding(raw_val.trim());
             if !decoded.trim().is_empty() {
                 plain_name = Some(sanitize_filename(&decoded));
             }
@@ -940,5 +1064,46 @@ mod tests {
         assert!(long_path(&unc)
             .to_string_lossy()
             .starts_with(r"\\?\UNC\server\share\"));
+    }
+
+    #[test]
+    fn preserves_turkish_unicode_cp1254_mojibake_and_percent_encoding() {
+        assert_eq!(sanitize_filename("kış_raporu.pdf"), "kış_raporu.pdf");
+        assert_eq!(
+            sanitize_filename("İğne_Şeker_Üzüm_Çay_Öğrenci.zip"),
+            "İğne_Şeker_Üzüm_Çay_Öğrenci.zip"
+        );
+        // UTF-8 "kış_raporu.pdf" mistakenly decoded as Latin-1 -> "kÄ±ÅŸ_raporu.pdf"
+        let tr_utf8_bytes = "kış_raporu.pdf".as_bytes();
+        let mojibake: String = tr_utf8_bytes.iter().map(|&b| b as char).collect();
+        assert_eq!(repair_mojibake(&mojibake), "kış_raporu.pdf");
+        assert_eq!(repair_filename_encoding(&mojibake), "kış_raporu.pdf");
+
+        // RFC 5987 windows-1254 & iso-8859-9
+        assert_eq!(
+            filename_from_disposition("attachment; filename*=windows-1254''k%FD%FE_raporu.pdf"),
+            Some("kış_raporu.pdf".into())
+        );
+        assert_eq!(
+            filename_from_disposition("attachment; filename*=iso-8859-9''%DD%F0ne.zip"),
+            Some("İğne.zip".into())
+        );
+
+        // Raw non-UTF-8 windows-1254 header bytes
+        let raw_hdr = b"attachment; filename=\"k\xfd\xfe.pdf\"";
+        assert_eq!(
+            filename_from_disposition(&header_text(raw_hdr)),
+            Some("kış.pdf".into())
+        );
+
+        // Percent-encoded plain filename= (ASP.NET / Turkish portals)
+        assert_eq!(
+            filename_from_disposition(r#"attachment; filename="k%C4%B1%C5%9F.pdf""#),
+            Some("kış.pdf".into())
+        );
+        assert_eq!(
+            percent_decode_preserve_plus("k%FD%FE_raporu.pdf"),
+            "kış_raporu.pdf"
+        );
     }
 }

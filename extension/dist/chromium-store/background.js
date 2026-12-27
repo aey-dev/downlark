@@ -3,7 +3,7 @@
 
 // --- src/shared/constants.js ---
 const HOST = "com.mydownloadmanager.host";
-const EXTENSION_VERSION = "0.3.1";
+const EXTENSION_VERSION = "0.3.5";
 
 const CAPTURE_TIMEOUT_MS = 20000;
 const CAPTURE_DEADLINE_MARGIN_MS = 2000;
@@ -40,6 +40,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   allowIncognito: false,
   holdToCapture: false,
   language: "system",
+  showVideoOverlay: true,
+  overlayHiddenSites: [],
 });
 
 // --- src/shared/i18n.js ---
@@ -58,6 +60,8 @@ const STRINGS = Object.freeze({
     holdAltSub: "Kapalıyken Alt basılı tutmak tarayıcıya bırakır",
     incognito: "Gizli pencerede yakala",
     incognitoSub: "Varsayılan kapalı; izole çerez deposu kullanır",
+    videoOverlay: "Video üstü hover indirme butonu",
+    videoOverlaySub: "Video oynatıcının sağ üstünde hızlı MDM butonu göster",
     activeSite: "Aktif site",
     exclude: "Hariç tut",
     unexclude: "Hariç tutmayı kaldır",
@@ -133,6 +137,8 @@ const STRINGS = Object.freeze({
     holdAltSub: "When off, holding Alt lets the browser handle it",
     incognito: "Capture in incognito",
     incognitoSub: "Off by default; uses an isolated cookie store",
+    videoOverlay: "On-video hover download button",
+    videoOverlaySub: "Show a quick MDM button on the top-right of video players",
     activeSite: "Active site",
     exclude: "Exclude",
     unexclude: "Re-enable",
@@ -525,6 +531,26 @@ function unquoteParamValue(raw) {
   return trimmed;
 }
 
+function repairMojibake(input) {
+  const s = String(input || "");
+  if (!s) return s;
+  let hasHigh = false;
+  const bytes = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i += 1) {
+    const cp = s.charCodeAt(i);
+    if (cp > 0xff) return s;
+    if (cp >= 0x80) hasHigh = true;
+    bytes[i] = cp;
+  }
+  if (!hasHigh) return s;
+  try {
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return decoded && decoded !== s ? decoded : s;
+  } catch {
+    return s;
+  }
+}
+
 function filenameFromDisposition(disposition) {
   if (!disposition) return null;
   const parts = splitContentDisposition(disposition);
@@ -547,13 +573,24 @@ function filenameFromDisposition(disposition) {
   }
 
   if (starValue !== null) {
-    const decoded = sanitizeFilename(decodeRfc5987(starValue));
+    const decoded = sanitizeFilename(repairMojibake(decodeRfc5987(starValue)));
     if (decoded) return decoded;
   }
   if (plainValue !== null) {
     const unquoted = unquoteParamValue(plainValue);
-    const decoded = sanitizeFilename(decodeRfc2047(unquoted));
-    if (decoded) return decoded;
+    let decoded = repairMojibake(decodeRfc2047(unquoted));
+    if (/%[0-9a-fA-F]{2}/.test(decoded)) {
+      try {
+        const pct = decodeURIComponent(decoded);
+        if (pct !== decoded && (/[^\x00-\x7f]/.test(pct) || /%20|%28|%29/i.test(decoded))) {
+          decoded = repairMojibake(pct);
+        }
+      } catch {
+        // Leave as-is if not valid UTF-8 percent encoding; native side handles CP1254 fallback.
+      }
+    }
+    const clean = sanitizeFilename(decoded);
+    if (clean) return clean;
   }
   return null;
 }
@@ -565,9 +602,9 @@ function rawFilenameFromUrl(url) {
     const last = segments.pop();
     if (!last) return null;
     try {
-      return sanitizeFilename(decodeURIComponent(last));
+      return sanitizeFilename(repairMojibake(decodeURIComponent(last)));
     } catch {
-      return sanitizeFilename(last);
+      return sanitizeFilename(repairMojibake(last));
     }
   } catch {
     return null;
@@ -1707,6 +1744,40 @@ class MediaSniffer {
     return true;
   }
 
+  recordPageVideo(tabId, { url, title = "", site = "video", incognito = false } = {}) {
+    if (typeof tabId !== "number" || tabId < 0 || !url) return false;
+    const bucket = this.ensureTab(tabId, Boolean(incognito));
+    const safeTitle = String(title || site || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").trim().slice(0, 140) || "video";
+    const filename = safeTitle.toLowerCase().endsWith(".mp4") ? safeTitle : `${safeTitle}.mp4`;
+    const prev = bucket.media.get(url);
+    const now = Date.now();
+    if (prev) {
+      prev.filename = filename;
+      prev.qualityLabel = site.toUpperCase();
+      prev.updatedAt = now;
+      return true;
+    }
+    bucket.media.set(url, {
+      url,
+      filename,
+      mediaKind: "ytdlp",
+      contentType: "text/html",
+      fileSize: null,
+      qualityLabel: site.toUpperCase(),
+      hasManifest: false,
+      manifestBody: null,
+      referrer: url,
+      detectedAt: now,
+      updatedAt: now,
+    });
+    if (bucket.media.size > 100) {
+      const oldest = bucket.media.keys().next().value;
+      bucket.media.delete(oldest);
+    }
+    this.notifyChange(tabId);
+    return true;
+  }
+
   recordSubtitle(tabId, track) {
     if (typeof tabId !== "number" || tabId < 0 || !track) return false;
     const bucket = this.ensureTab(tabId);
@@ -2562,6 +2633,10 @@ function sanitizeSettings(raw) {
     allowIncognito: input.allowIncognito === true,
     holdToCapture: input.holdToCapture === true,
     language,
+    showVideoOverlay: input.showVideoOverlay !== false,
+    overlayHiddenSites: Array.isArray(input.overlayHiddenSites)
+      ? Array.from(new Set(input.overlayHiddenSites.map((s) => normalizeHost(s)).filter(Boolean)))
+      : [],
   };
 }
 
@@ -3148,6 +3223,101 @@ async function handleMessage(msg, sender) {
     return { ok: stored };
   }
 
+  // Strictly scoped content-script overlay handlers (always trust sender.tab, never msg.tabId/msg.host).
+  const isContentTabSender = Boolean(
+    sender &&
+      sender.id === api.runtime.id &&
+      sender.tab &&
+      typeof sender.tab.id === "number" &&
+      sender.tab.id >= 0
+  );
+  if (isContentTabSender) {
+    const tabId = sender.tab.id;
+    const incognito = Boolean(sender.tab.incognito);
+
+    if (msg.type === "mdm:registerPageVideo") {
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!isHttpUrl(url)) return { ok: false };
+      if (incognito && !settings.allowIncognito) return { ok: false };
+      mediaSniffer.recordPageVideo(tabId, {
+        url,
+        title: typeof msg.title === "string" ? msg.title : "",
+        site: typeof msg.site === "string" ? msg.site : "video",
+        incognito,
+      });
+      return { ok: true };
+    }
+
+    if (msg.type === "mdm:listTabMedia") {
+      const listed = mediaSniffer.listTabMedia(tabId);
+      return { ok: true, ...listed };
+    }
+
+    if (msg.type === "mdm:capturePageVideo") {
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
+      const tabCtx = await resolveTabContext(tabId);
+      if (tabCtx.incognito && !settings.allowIncognito) return { ok: false, error: "incognito_blocked" };
+      const cleanTitle = String(msg.title || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").trim().slice(0, 140) || "video";
+      const filename = cleanTitle.toLowerCase().endsWith(".mp4") ? cleanTitle : `${cleanTitle}.mp4`;
+      const accepted = await sendCapture({
+        url,
+        filename,
+        referrer: url,
+        initiatorUrl: url,
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+        mediaKind: "ytdlp",
+      });
+      return { ok: accepted, accepted };
+    }
+
+    if (msg.type === "mdm:captureMedia") {
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
+      const tabCtx = await resolveTabContext(tabId);
+      if (tabCtx.incognito && !settings.allowIncognito) {
+        return { ok: false, error: "incognito_blocked" };
+      }
+      const extras = mediaSniffer.getCaptureExtras(tabId, url);
+      const cached = requestCache.getByUrl(url, Date.now(), {
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+      });
+      const accepted = await sendCapture({
+        url,
+        filename: msg.filename || filenameFromUrl(url),
+        referrer: extras.referrer || (cached && cached.referer) || tabCtx.url || "",
+        origin: (cached && cached.origin) || "",
+        authorization: (cached && cached.authorization) || "",
+        sentCookieHeader: (cached && cached.cookie) || "",
+        initiatorUrl: tabCtx.url || extras.referrer || "",
+        tabId,
+        incognito: tabCtx.incognito,
+        cookieStoreId: tabCtx.cookieStoreId,
+        mediaKind: msg.mediaKind || extras.mediaKind,
+        manifestBody: extras.manifestBody,
+        subtitles: extras.subtitles,
+      });
+      return { ok: accepted, accepted };
+    }
+
+    if (msg.type === "mdm:hideOverlaySite") {
+      const host = normalizeHost((sender.tab && sender.tab.url) || "");
+      if (host) {
+        const nextList = Array.from(new Set([...(settings.overlayHiddenSites || []), host]));
+        await saveSettings({ overlayHiddenSites: nextList }, { pushNative: false });
+      }
+      return { ok: true };
+    }
+
+    if (msg.type === "mdm:disableOverlay") {
+      await saveSettings({ showVideoOverlay: false }, { pushNative: false });
+      return { ok: true };
+    }
+  }
+
   // Remaining messages are restricted to popup / extension pages.
   if (!isExtensionSender(sender)) {
     return { ok: false, error: "forbidden" };
@@ -3224,7 +3394,7 @@ async function handleMessage(msg, sender) {
   }
 
   if (msg.type === "mdm:captureMedia") {
-    const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+    const tabId = typeof msg.tabId === "number" ? msg.tabId : (sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1);
     const url = typeof msg.url === "string" ? msg.url : "";
     if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
     const tabCtx = await resolveTabContext(tabId);

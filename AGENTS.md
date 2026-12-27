@@ -69,16 +69,15 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
   3. Beta sürecinde sürüm adı içinde `-beta` kullanılır (ör. `v0.3.0-beta`), ancak GitHub Release **`Pre-release` olarak işaretlenmez** (`Latest` olarak ana sayfada görünmesi için `.github/workflows/release.yml` varsayılanı `is_pre="false"`). Kararlı sürümde düz `vX.Y.Z` kullanılır.
   4. Annotated tag oluşturulup (`git tag -a vX.Y.Z-beta.N -m "..."`) push edilerek (`git push origin vX.Y.Z-beta.N`) GitHub Actions release hattı (`SHA256SUMS.txt` + `attest-build-provenance` + AMO imzalı `.xpi`) tetiklenir.
 
-## 8. Güncel Durum (`v0.3.0-beta`) ve İleriye Dönük Kurallar
+## 8. Güncel Durum (`v0.3.5-beta`) ve İleriye Dönük Kurallar
 
-- **Son durum (`v0.3.0-beta` yayında):**
-  - Masaüstü: Çift dil (`TR / EN`), `ITaskbarList3`, adaptif tepsi simgesi, `window_state_json`, sanallaştırılmış liste, güvenli silme/çıkış onayları, gelişmiş Inspector (satır içi düzenleme + SHA-256/SHA-1/MD5), Zamanlayıcı gün çipleri + düzenleme, Uygulama İçi Eklenti Merkezi, Araçlar/Tanılama/Log Görüntüleyici, isteğe bağlı güncelleme kontrolü.
-  - Motor & Güvenlik: SQLite v5, Windows DPAPI (çerez + `proxy_url`), sistem/ortam proxy uyumluluğu, HTTP 401/407 Basic/Digest Auth, `remove()` vs `delete_from_disk()`, bounded `200`-vs-`206` koruması, HLS `METHOD=AES-128` (Windows CNG), DASH süre tabanlı `<SegmentTemplate>` / `<SegmentBase>`, `yt-dlp` muxing + Deno + `--proxy`, kalite seçici modalı, 144 Rust testi yeşil (`v030_regressions.rs` dahil), 4 yeni fuzz hedefi.
-  - Eklenti & CI: 4 sekmeli popup, `contextMenus`, medya rozeti, `storage.session`, `mdm-extension-firefox-signed.xpi` (AMO Unlisted otomatik imzalı ve yayında), `mdm-extension-chromium.zip` (sideload kalıcı), `mdm-extension-chromium-store.zip` (mağaza hazır, `key` yok), GitHub Actions `checkout@v5` / `setup-node@v5`.
+- **Son durum (`v0.3.5-beta`):**
+  - Masaüstü: Çift dil (`TR / EN`), tam Türkçe/Unicode dosya adı onarımı (`windows-1254`/`iso-8859-9`/mojibake/`PYTHONUTF8=1`), ayrı **Klasörler & Kategoriler** sekmesi, ortalanmış arama çubuğu, ana pencereyi kaldırmadan açılan IDM tarzı küçük **İndirme Yakalandı** ikincil native penceresi (`show_viewport_immediate`), `ITaskbarList3`, adaptif tepsi simgesi, `window_state_json`, sanallaştırılmış liste, gelişmiş Inspector, Zamanlayıcı v2, **Akıllı Eklenti Merkezi** (Firefox `.xpi` + Chromium yerinde güncelleme), sadeleştirilmiş **Araçlar & Veri** kartları + tek tıkla yönetilen `yt-dlp`/`ffmpeg`/`deno` kurulumu, **SemVer** + `SHA256SUMS.txt` doğrulamalı **uygulama içi otomatik güncelleyici** (`app/src/updater.rs`).
+  - Motor & Güvenlik: SQLite v5, Windows DPAPI (çerez + `proxy_url`), loopback proxy muafiyeti (`127.0.0.1`/`localhost`/`::1`), HTTP 401/407 Basic/Digest Auth, `remove()` vs `delete_from_disk()`, bounded `200`-vs-`206` koruması, HLS `METHOD=AES-128` (Windows CNG), DASH süre tabanlı `<SegmentTemplate>` / `<SegmentBase>`, `yt-dlp` muxing + Deno + `--proxy`, kalite seçici modalı, güncelleyici/araç indirmelerinde resmi GitHub HTTPS köken kısıtlaması (`is_trusted_github_asset_url`) ve SHA-256 doğrulama, saf Rust ZIP çıkarıcı (Zip-Slip & boyut sınırlı).
+  - Eklenti & CI: 4 sekmeli popup, `contextMenus`, medya rozeti, `storage.session`, `repairMojibake` + percent-decode onarımı, YouTube/Vimeo/Twitch/Dailymotion sayfa videosu algılama (`recordPageVideo`), kapalı Shadow DOM **video üstü hover indirme butonu** (`video-overlay.js`, sıfır `backdrop-filter`/`filter` RTX VSR/HDR uyumlu, site bazlı/global kapatılabilir), 42 Node testi yeşil.
 - **İlerisi için yapılacaklar:**
-  - `http_client_with_opts` içinde loopback adreslerini (`127.0.0.1`, `localhost`, `::1`) sistem/ortam proxy'sinden otomatik muaf tutmak.
   - `release.yml` içindeki AMO `web-ext sign` adımına (ilk manuel inceleme sonrası timeout riski varsa) dayanıklılık/uyarı stratejisi eklemek.
-  - Gerçek ortam beta saha testleri: Firefox (imzalı `.xpi`, Private / Containers), Chromium MV3, `ffmpeg` / `yt-dlp` / `deno`.
+  - Gerçek ortam beta saha testleri: Firefox (imzalı `.xpi`, Private / Containers), Chromium MV3, YouTube hover rozeti ve tek tık `ffmpeg` / `yt-dlp` / `deno` kurulumu.
   - Planlanan özellikler: `MirrorPool` arayüzü, `mdm://` protokol işleyicisi, isteğe bağlı Edge Add-ons (ücretsiz) / Chrome Web Store / AMO Listed yayını.
 - **Kesinlikle yapılmayacaklar:**
   - WebView2, Electron, Tauri, OpenSSL, `rustls`/`aws-lc-rs`, boşta TCP/HTTP sunucusu veya `backdrop-filter:`/`filter:` (eklenti popup CSS) **eklenmez**.

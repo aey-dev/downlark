@@ -17,6 +17,8 @@ const STRINGS = Object.freeze({
     holdAltSub: "Kapalıyken Alt basılı tutmak tarayıcıya bırakır",
     incognito: "Gizli pencerede yakala",
     incognitoSub: "Varsayılan kapalı; izole çerez deposu kullanır",
+    videoOverlay: "Video üstü hover indirme butonu",
+    videoOverlaySub: "Video oynatıcının sağ üstünde hızlı MDM butonu göster",
     activeSite: "Aktif site",
     exclude: "Hariç tut",
     unexclude: "Hariç tutmayı kaldır",
@@ -92,6 +94,8 @@ const STRINGS = Object.freeze({
     holdAltSub: "When off, holding Alt lets the browser handle it",
     incognito: "Capture in incognito",
     incognitoSub: "Off by default; uses an isolated cookie store",
+    videoOverlay: "On-video hover download button",
+    videoOverlaySub: "Show a quick MDM button on the top-right of video players",
     activeSite: "Active site",
     exclude: "Exclude",
     unexclude: "Re-enable",
@@ -196,6 +200,7 @@ const batchList = document.getElementById("batchList");
 const enabledToggle = document.getElementById("enabledToggle");
 const holdToggle = document.getElementById("holdToggle");
 const incognitoToggle = document.getElementById("incognitoToggle");
+const overlayToggle = document.getElementById("overlayToggle");
 const langSelect = document.getElementById("langSelect");
 const activeHostEl = document.getElementById("activeHost");
 const excludeSiteBtn = document.getElementById("excludeSiteBtn");
@@ -285,6 +290,8 @@ function applyLocale() {
   document.getElementById("lblHoldAltSub").textContent = s.holdAltSub;
   document.getElementById("lblIncognito").textContent = s.incognito;
   document.getElementById("lblIncognitoSub").textContent = s.incognitoSub;
+  document.getElementById("lblVideoOverlay").textContent = s.videoOverlay;
+  document.getElementById("lblVideoOverlaySub").textContent = s.videoOverlaySub;
   document.getElementById("lblLanguage").textContent = s.language;
   document.getElementById("optLangSystem").textContent = s.langSystem;
   document.getElementById("lblMinSize").textContent = s.minSizeKb;
@@ -377,6 +384,7 @@ function renderSettings(settings) {
   enabledToggle.checked = currentSettings.enabled !== false;
   holdToggle.checked = currentSettings.holdToCapture === true;
   incognitoToggle.checked = currentSettings.allowIncognito === true;
+  if (overlayToggle) overlayToggle.checked = currentSettings.showVideoOverlay !== false;
   langSelect.value = currentSettings.language || "system";
   minSizeInput.value = String(Number(currentSettings.minSizeKb) || 0);
 
@@ -694,6 +702,7 @@ async function savePatch(patch) {
 enabledToggle.addEventListener("change", () => savePatch({ enabled: enabledToggle.checked }));
 holdToggle.addEventListener("change", () => savePatch({ holdToCapture: holdToggle.checked }));
 incognitoToggle.addEventListener("change", () => savePatch({ allowIncognito: incognitoToggle.checked }));
+if (overlayToggle) overlayToggle.addEventListener("change", () => savePatch({ showVideoOverlay: overlayToggle.checked }));
 langSelect.addEventListener("change", () => savePatch({ language: langSelect.value }));
 
 sizeForm.addEventListener("submit", (event) => {

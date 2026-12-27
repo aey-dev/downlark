@@ -704,6 +704,21 @@ pub fn post_close_hwnd(hwnd_raw: isize) {
     }
 }
 
+pub fn wake_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub fn is_hwnd_visible_and_not_minimized(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;
@@ -855,78 +870,108 @@ fn system32_exe(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(root).join("System32").join(name)
 }
 
+fn normalize_shell_path(raw: &str) -> String {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw).trim();
+    if stripped.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(stripped);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let s = abs.to_string_lossy().into_owned();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
 pub fn open_path(path: &str) {
-    if path.is_empty() {
+    let normalized = normalize_shell_path(path);
+    if normalized.is_empty() {
         return;
     }
     #[cfg(windows)]
     {
-        use windows::core::{w, PCWSTR};
-        use windows::Win32::UI::Shell::{
-            ILCreateFromPathW, ILFree, ShellExecuteExW, SEE_MASK_IDLIST, SEE_MASK_NOASYNC,
-            SHELLEXECUTEINFOW,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let _com = ComGuard::apartment();
-        let wide = wide_null(path);
-        unsafe {
-            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
-            let mut info = SHELLEXECUTEINFOW {
-                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                lpVerb: w!("open"),
-                nShow: SW_SHOWNORMAL.0,
-                ..Default::default()
+        std::thread::spawn(move || {
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::UI::Shell::{
+                ILCreateFromPathW, ILFree, ShellExecuteExW, SEE_MASK_IDLIST, SEE_MASK_NOASYNC,
+                SHELLEXECUTEINFOW,
             };
-            if !pidl.is_null() {
-                info.fMask = SEE_MASK_NOASYNC | SEE_MASK_IDLIST;
-                info.lpIDList = pidl as *mut core::ffi::c_void;
-            } else {
-                info.fMask = SEE_MASK_NOASYNC;
-                info.lpFile = PCWSTR(wide.as_ptr());
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let _com = ComGuard::apartment();
+            let wide = wide_null(&normalized);
+            unsafe {
+                let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                let mut info = SHELLEXECUTEINFOW {
+                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                    lpVerb: w!("open"),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                if !pidl.is_null() {
+                    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_IDLIST;
+                    info.lpIDList = pidl as *mut core::ffi::c_void;
+                } else {
+                    info.fMask = SEE_MASK_NOASYNC;
+                    info.lpFile = PCWSTR(wide.as_ptr());
+                }
+                let _ = ShellExecuteExW(&mut info);
+                if !pidl.is_null() {
+                    ILFree(Some(pidl));
+                }
             }
-            let _ = ShellExecuteExW(&mut info);
-            if !pidl.is_null() {
-                ILFree(Some(pidl));
-            }
-        }
+        });
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = normalized;
     }
 }
 
 pub fn reveal_path(path: &str) {
-    if path.is_empty() {
+    let normalized = normalize_shell_path(path);
+    if normalized.is_empty() {
         return;
     }
     #[cfg(windows)]
     {
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        std::thread::spawn(move || {
+            use windows::core::PCWSTR;
+            use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
-        let target = Path::new(path);
-        if !target.exists() {
-            if let Some(parent) = target.parent().filter(|p| p.exists()) {
-                open_path(&parent.to_string_lossy());
+            let target = Path::new(&normalized);
+            if !target.exists() {
+                if let Some(parent) = target.parent().filter(|p| p.exists()) {
+                    let parent_s = parent.to_string_lossy().into_owned();
+                    let _ = std::process::Command::new("explorer.exe").arg(parent_s).spawn();
+                }
+                return;
             }
-            return;
-        }
 
-        let _com = ComGuard::apartment();
-        let wide = wide_null(path);
-        unsafe {
-            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
-            if !pidl.is_null() {
-                let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
-                ILFree(Some(pidl));
+            let _com = ComGuard::apartment();
+            let wide = wide_null(&normalized);
+            let mut ok = false;
+            unsafe {
+                let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                if !pidl.is_null() {
+                    ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                    ILFree(Some(pidl));
+                }
             }
-        }
+            if !ok {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{normalized}"))
+                    .spawn();
+            }
+        });
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = normalized;
     }
 }
 

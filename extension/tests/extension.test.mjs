@@ -737,4 +737,35 @@ describe("v0.3.0 helpers: i18n, 206 MP4 rule, link classification, cross-origin 
     assert.equal(sniffer.recordPlaylistBody(1, "https://evil.example/forged.m3u8", "#EXTM3U\nhttp://127.0.0.1/\n", { requireObserved: true }), false);
     assert.equal(sniffer.recordSubtitle(1, { label: "bad", lang: "en", url: "javascript:alert(1)" }), false);
   });
+
+  it("repairs Turkish mojibake and percent-encoded filenames and registers page videos", () => {
+    const trBytes = Buffer.from("kış_raporu.pdf", "utf8");
+    const mojibake = Array.from(trBytes, (b) => String.fromCharCode(b)).join("");
+    assert.equal(
+      filenameFromDisposition(`attachment; filename="${mojibake}"`),
+      "kış_raporu.pdf"
+    );
+    assert.equal(
+      filenameFromDisposition(`attachment; filename="k%C4%B1%C5%9F_raporu.pdf"`),
+      "kış_raporu.pdf"
+    );
+
+    const sniffer = new MediaSniffer();
+    assert.equal(
+      sniffer.recordPageVideo(7, {
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title: "Türkçe Video Başlığı: Örnek!",
+        site: "youtube",
+      }),
+      true
+    );
+    const listed = sniffer.listTabMedia(7);
+    assert.equal(listed.media.length, 1);
+    assert.equal(listed.media[0].mediaKind, "ytdlp");
+    assert.equal(listed.media[0].filename, "Türkçe Video Başlığı_ Örnek!.mp4");
+
+    const overlayCss = fs.readFileSync(path.join(EXT_DIR, "src", "content", "video-overlay.js"), "utf8");
+    assert.equal(/backdrop-filter\s*:/i.test(overlayCss), false);
+    assert.equal(/\bfilter\s*:/i.test(overlayCss), false);
+  });
 });

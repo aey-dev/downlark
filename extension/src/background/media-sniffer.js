@@ -299,6 +299,40 @@ export class MediaSniffer {
     return true;
   }
 
+  recordPageVideo(tabId, { url, title = "", site = "video", incognito = false } = {}) {
+    if (typeof tabId !== "number" || tabId < 0 || !url) return false;
+    const bucket = this.ensureTab(tabId, Boolean(incognito));
+    const safeTitle = String(title || site || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").trim().slice(0, 140) || "video";
+    const filename = safeTitle.toLowerCase().endsWith(".mp4") ? safeTitle : `${safeTitle}.mp4`;
+    const prev = bucket.media.get(url);
+    const now = Date.now();
+    if (prev) {
+      prev.filename = filename;
+      prev.qualityLabel = site.toUpperCase();
+      prev.updatedAt = now;
+      return true;
+    }
+    bucket.media.set(url, {
+      url,
+      filename,
+      mediaKind: "ytdlp",
+      contentType: "text/html",
+      fileSize: null,
+      qualityLabel: site.toUpperCase(),
+      hasManifest: false,
+      manifestBody: null,
+      referrer: url,
+      detectedAt: now,
+      updatedAt: now,
+    });
+    if (bucket.media.size > 100) {
+      const oldest = bucket.media.keys().next().value;
+      bucket.media.delete(oldest);
+    }
+    this.notifyChange(tabId);
+    return true;
+  }
+
   recordSubtitle(tabId, track) {
     if (typeof tabId !== "number" || tabId < 0 || !track) return false;
     const bucket = this.ensureTab(tabId);

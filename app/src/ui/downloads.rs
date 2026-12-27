@@ -199,46 +199,50 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                     }
 
                     // Left-to-right search pill (explicitly overrides parent right_to_left!)
-                    let search_w = (ui.available_width() - 16.0).clamp(160.0, 240.0);
-                    let search_frame = Frame::new()
-                        .fill(p.input_bg)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 0));
-                    search_frame.show(ui, |ui| {
-                        let inner_w = (search_w - 20.0).max(120.0);
-                        ui.set_width(inner_w);
-                        ui.set_height(30.0);
-                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            ui.label(icon_rich(icons::MAGNIFYING_GLASS, 13.5, p.text_muted));
-                            let clear_reserve = if app.search.is_empty() { 4.0 } else { 24.0 };
-                            let edit_w = (ui.available_width() - clear_reserve).max(60.0);
-                            let edit = egui::TextEdit::singleline(&mut app.search)
-                                .frame(egui::Frame::NONE)
-                                .desired_width(edit_w)
-                                .hint_text(crate::i18n::t(lang, "Ara (Ctrl+F)", "Search (Ctrl+F)"));
-                            let resp = ui.add(edit);
-                            app.search_input_id = Some(resp.id);
-                            if app.request_search_focus {
-                                resp.request_focus();
-                                app.request_search_focus = false;
-                            }
-                            if !app.search.is_empty()
-                                && icon_button(
-                                    ui,
-                                    icons::X,
-                                    crate::i18n::t(lang, "Temizle", "Clear"),
-                                    false,
-                                    18.0,
-                                    &p,
-                                )
-                                .clicked()
-                            {
-                                app.search.clear();
-                            }
+                    if ui.available_width() >= 120.0 {
+                        let search_w = (ui.available_width() - 12.0).clamp(110.0, 220.0);
+                        let search_frame = Frame::new()
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 0));
+                        search_frame.show(ui, |ui| {
+                            let inner_w = (search_w - 20.0).max(80.0);
+                            ui.set_width(inner_w);
+                            ui.set_height(30.0);
+                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                ui.label(icon_rich(icons::MAGNIFYING_GLASS, 13.5, p.text_muted));
+                                let clear_reserve = if app.search.is_empty() { 4.0 } else { 24.0 };
+                                let edit_w = (ui.available_width() - clear_reserve).max(40.0);
+                                let edit = egui::TextEdit::singleline(&mut app.search)
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(edit_w)
+                                    .align(Align2::LEFT_CENTER)
+                                    .min_size(Vec2::new(edit_w, 28.0))
+                                    .hint_text(crate::i18n::t(lang, "Ara (Ctrl+F)", "Search (Ctrl+F)"));
+                                let resp = ui.add(edit);
+                                app.search_input_id = Some(resp.id);
+                                if app.request_search_focus {
+                                    resp.request_focus();
+                                    app.request_search_focus = false;
+                                }
+                                if !app.search.is_empty()
+                                    && icon_button(
+                                        ui,
+                                        icons::X,
+                                        crate::i18n::t(lang, "Temizle", "Clear"),
+                                        false,
+                                        18.0,
+                                        &p,
+                                    )
+                                    .clicked()
+                                {
+                                    app.search.clear();
+                                }
+                            });
                         });
-                    });
+                    }
                 });
             });
 

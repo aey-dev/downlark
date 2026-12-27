@@ -3,6 +3,7 @@ pub mod i18n;
 mod ipc;
 mod platform;
 pub(crate) mod ui;
+pub mod updater;
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -426,7 +427,13 @@ pub fn run() {
             bridge.request_refresh();
         }
     });
-    ipc::spawn_pipe_server(manager.clone(), handle.clone(), on_show);
+    let capture_slot = bridge_slot.clone();
+    let on_capture_prompt = Arc::new(move |req: DownloadRequest| {
+        if let Some(bridge) = capture_slot.lock().as_ref() {
+            bridge.post_capture_prompt(req);
+        }
+    });
+    ipc::spawn_pipe_server(manager.clone(), handle.clone(), on_show, Some(on_capture_prompt));
 
     if let Some(url) = cli.add_url {
         let mgr = manager.clone();

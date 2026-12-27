@@ -284,6 +284,12 @@ function firefoxManifest() {
         run_at: "document_idle",
         all_frames: true,
       },
+      {
+        matches: ["http://*/*", "https://*/*"],
+        js: ["content/video-overlay.js"],
+        run_at: "document_idle",
+        all_frames: false,
+      },
     ],
     content_security_policy: {
       extension_pages: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';",
@@ -347,6 +353,12 @@ function chromiumManifest({ includeKey = true } = {}) {
         run_at: "document_idle",
         all_frames: true,
       },
+      {
+        matches: ["http://*/*", "https://*/*"],
+        js: ["content/video-overlay.js"],
+        run_at: "document_idle",
+        all_frames: false,
+      },
     ],
     content_security_policy: {
       extension_pages: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';",
@@ -389,6 +401,7 @@ function buildTarget(target, outDir, manifest) {
 
   copyFileEnsureDir(path.join(SRC_DIR, "content", "bypass.js"), path.join(outDir, "content", "bypass.js"));
   copyFileEnsureDir(path.join(SRC_DIR, "content", "track-watcher.js"), path.join(outDir, "content", "track-watcher.js"));
+  copyFileEnsureDir(path.join(SRC_DIR, "content", "video-overlay.js"), path.join(outDir, "content", "video-overlay.js"));
 
   if (target === "chromium") {
     copyFileEnsureDir(path.join(SRC_DIR, "content", "hls-hook.js"), path.join(outDir, "content", "hls-hook.js"));

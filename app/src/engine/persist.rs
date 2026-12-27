@@ -1635,6 +1635,7 @@ fn is_safe_import_setting_key(key: &str) -> bool {
             | "language"
             | "user_agent"
             | "check_updates_on_start"
+            | "confirm_browser_capture"
             | "window_state_json"
     )
 }

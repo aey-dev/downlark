@@ -44,9 +44,24 @@ pub enum UiEvent {
     ClipboardSuggestion(String),
     PickedDownloadDir(String),
     PickedNewDestDir(String),
+    PickedCategoryDir(String, String),
+    PickedCaptureDir(String),
     PickedFfmpegPath(String),
     PickedYtdlpPath(String),
     PickedDenoPath(String),
+    CapturePrompt(Box<DownloadRequest>),
+    CapturePreProbeDone {
+        probe_id: u64,
+        filename: Option<String>,
+        size: Option<u64>,
+        accept_ranges: bool,
+    },
+    CaptureQualitiesReady {
+        probe_id: u64,
+        title: Option<String>,
+        options: Vec<crate::engine::external::YtDlpQualityOption>,
+        error: Option<String>,
+    },
     DuplicateWarning(String),
     SystemThemeChanged(bool),
     RefreshNeeded,
@@ -59,7 +74,19 @@ pub enum UiEvent {
     ToolsStatusReady(Vec<(String, Option<crate::engine::external::ToolInfo>)>),
     HostLimitsReady(Vec<crate::engine::persist::HostLimitRecord>),
     BrowsersReady(Vec<mdm_proto::registration::BrowserRegistrationStatus>),
-    UpdateCheckResult(Result<(String, String), String>),
+    UpdateCheckResult(Result<Box<crate::updater::ReleaseInfo>, String>),
+    AppUpdateProgress(f32, String),
+    AppUpdateReady(Result<crate::updater::StagedUpdate, String>),
+    ToolInstallProgress {
+        tool: String,
+        progress: f32,
+        label: String,
+    },
+    ToolInstallDone {
+        tool: String,
+        result: Result<String, String>,
+    },
+    ExtensionActionDone(Result<String, String>),
     MediaInspected(crate::engine::media::MediaInspection),
 }
 
@@ -285,6 +312,39 @@ pub struct SettingsDraft {
     pub user_agent: String,
     pub extra_chromium_ids: String,
     pub check_updates_on_start: bool,
+    pub confirm_browser_capture: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CategoryDraft {
+    pub name: String,
+    pub folder: String,
+    pub extensions: String,
+    pub url_patterns: String,
+}
+
+pub struct CapturePromptItem {
+    pub request: DownloadRequest,
+    pub filename: String,
+    pub category_index: usize, // 0 = Default/None, 1.. = app.categories[i-1]
+    pub dest_dir: String,
+    pub total_size: Option<u64>,
+    pub accept_ranges: Option<bool>,
+    pub probing: bool,
+    pub dont_ask_again: bool,
+    pub needs_media_tools: bool,
+    pub is_ytdlp: bool,
+    pub quality_options: Vec<crate::engine::external::YtDlpQualityOption>,
+    pub selected_quality: usize, // 0 = Best Auto, 1.. = quality_options[i-1]
+    pub quality_error: Option<String>,
+    pub probe_id: u64,
+}
+
+#[derive(Default)]
+pub struct CapturePromptState {
+    pub queue: VecDeque<DownloadRequest>,
+    pub active: Option<CapturePromptItem>,
+    pub next_probe_id: u64,
 }
 
 impl SettingsDraft {
@@ -335,6 +395,7 @@ impl SettingsDraft {
             user_agent: s.user_agent.clone(),
             extra_chromium_ids: s.extra_chromium_ids.join(", "),
             check_updates_on_start: s.check_updates_on_start,
+            confirm_browser_capture: s.confirm_browser_capture,
         }
     }
 }
@@ -489,6 +550,15 @@ impl UiBridge {
         }
     }
 
+    pub fn post_capture_prompt(&self, req: DownloadRequest) {
+        let _ = self.event_tx.send(UiEvent::CapturePrompt(Box::new(req)));
+        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
+            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::from_hash_of("mdm_capture_prompt"));
+        }
+        platform::wake_hwnd(self.hwnd.load(Ordering::SeqCst));
+    }
+
     fn take_snapshot_dirty(&self) -> bool {
         self.snapshot_dirty.swap(false, Ordering::AcqRel)
     }
@@ -522,6 +592,12 @@ pub struct MdmApp {
     pub host_limits_list: Vec<crate::engine::persist::HostLimitRecord>,
     pub browsers_status: Vec<mdm_proto::registration::BrowserRegistrationStatus>,
     pub update_status: Option<String>,
+    pub latest_release: Option<crate::updater::ReleaseInfo>,
+    pub app_update_progress: Option<(f32, String)>,
+    pub tool_install_progress: HashMap<String, (f32, String)>,
+    pub extension_action_busy: bool,
+    pub capture_prompt: CapturePromptState,
+    pub category_drafts: HashMap<String, CategoryDraft>,
     pub error_banner_target_id: Option<String>,
     pub inspector_edit_checksum: String,
     pub inspector_edit_speed_kbps: String,
@@ -681,6 +757,12 @@ impl MdmApp {
             host_limits_list,
             browsers_status,
             update_status: None,
+            latest_release: None,
+            app_update_progress: None,
+            tool_install_progress: HashMap::new(),
+            extension_action_busy: false,
+            capture_prompt: CapturePromptState::default(),
+            category_drafts: HashMap::new(),
             error_banner_target_id: None,
             inspector_edit_checksum: String::new(),
             inspector_edit_speed_kbps: String::new(),
@@ -858,64 +940,446 @@ impl MdmApp {
         self.update_status = Some(crate::i18n::t(self.lang, "Kontrol ediliyor…", "Checking…").into());
         let tx = self.event_tx.clone();
         let proxy_url = self.manager.resolve_settings_proxy();
+        let ctx_opt = self.bridge.egui_ctx.lock().clone();
         self.manager.clone().spawn(async move {
-            use futures_util::StreamExt;
-            const MAX_UPDATE_BYTES: usize = 256 * 1024;
-            let mut builder = reqwest::Client::builder()
-                .user_agent(format!("MyDownloadManager/{}", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(10));
-            if let Some(proxy_str) = crate::engine::normalize_proxy_url(&proxy_url) {
-                if let Ok(proxy) = reqwest::Proxy::all(&proxy_str) {
-                    builder = builder.proxy(proxy);
+            let res = crate::updater::fetch_latest_release(&proxy_url).await.map(Box::new);
+            let _ = tx.send(UiEvent::UpdateCheckResult(res));
+            if let Some(ctx) = ctx_opt {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn start_app_update_async(&mut self) {
+        let Some(release) = self.latest_release.clone() else {
+            return;
+        };
+        if self.app_update_progress.is_some() {
+            return;
+        }
+        self.app_update_progress = Some((0.02, crate::i18n::t(self.lang, "Hazırlanıyor…", "Preparing…").into()));
+        let tx = self.event_tx.clone();
+        let proxy_url = self.manager.resolve_settings_proxy();
+        let is_portable = mdm_proto::portable::is_portable();
+        let ctx_opt = self.bridge.egui_ctx.lock().clone();
+        self.manager.clone().spawn(async move {
+            let tx_p = tx.clone();
+            let ctx_p = ctx_opt.clone();
+            let res = crate::updater::download_and_stage_app_update(
+                &release,
+                is_portable,
+                &proxy_url,
+                move |pct, label| {
+                    let _ = tx_p.send(UiEvent::AppUpdateProgress(pct, label));
+                    if let Some(ref ctx) = ctx_p {
+                        ctx.request_repaint();
+                    }
+                },
+            )
+            .await;
+            let _ = tx.send(UiEvent::AppUpdateReady(res));
+            if let Some(ctx) = ctx_opt {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn install_firefox_ext_async(&mut self) {
+        if self.extension_action_busy {
+            return;
+        }
+        self.extension_action_busy = true;
+        self.register_native_host_now();
+        let release = self.latest_release.clone();
+        let proxy_url = self.manager.resolve_settings_proxy();
+        let tx = self.event_tx.clone();
+        let lang = self.lang;
+        let ctx_opt = self.bridge.egui_ctx.lock().clone();
+        self.manager.clone().spawn(async move {
+            let res = match crate::updater::prepare_firefox_xpi(release.as_ref(), &proxy_url).await {
+                Ok(xpi) => crate::updater::launch_xpi_in_firefox(&xpi).map(|()| {
+                    crate::i18n::t(
+                        lang,
+                        "Firefox eklenti kurulum/güncelleme penceresi açıldı.",
+                        "Firefox extension install/update dialog opened.",
+                    )
+                    .to_string()
+                }),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(UiEvent::ExtensionActionDone(res));
+            if let Some(ctx) = ctx_opt {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn install_chromium_ext_async(&mut self) {
+        if self.extension_action_busy {
+            return;
+        }
+        self.extension_action_busy = true;
+        self.register_native_host_now();
+        let release = self.latest_release.clone();
+        let proxy_url = self.manager.resolve_settings_proxy();
+        let tx = self.event_tx.clone();
+        let lang = self.lang;
+        let ctx_opt = self.bridge.egui_ctx.lock().clone();
+        self.manager.clone().spawn(async move {
+            let res = match crate::updater::prepare_chromium_extension_dir(release.as_ref(), &proxy_url).await {
+                Ok(dir) => {
+                    platform::open_path(&dir.to_string_lossy());
+                    Ok(if lang.is_en() {
+                        format!("Chromium extension updated in {}. Reload it on chrome://extensions.", dir.display())
+                    } else {
+                        format!("Chromium eklentisi {} konumunda güncellendi. Tarayıcıda chrome://extensions üzerinden Yenile veya Paketsiz Yükle seçin.", dir.display())
+                    })
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(UiEvent::ExtensionActionDone(res));
+            if let Some(ctx) = ctx_opt {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn install_tool_async(&mut self, kind: crate::engine::external::ToolKind) {
+        let name = match kind {
+            crate::engine::external::ToolKind::Ffmpeg => "ffmpeg",
+            crate::engine::external::ToolKind::YtDlp => "yt-dlp",
+            crate::engine::external::ToolKind::Deno => "deno",
+        }
+        .to_string();
+        if self.tool_install_progress.contains_key(&name) {
+            return;
+        }
+        self.tool_install_progress
+            .insert(name.clone(), (0.02, format!("{name}…")));
+        let tx = self.event_tx.clone();
+        let proxy_url = self.manager.resolve_settings_proxy();
+        let lang = self.lang;
+        let ctx_opt = self.bridge.egui_ctx.lock().clone();
+        self.manager.clone().spawn(async move {
+            let tx_p = tx.clone();
+            let name_p = name.clone();
+            let ctx_p = ctx_opt.clone();
+            let res = crate::updater::install_managed_tool(kind, &proxy_url, move |pct, label| {
+                let _ = tx_p.send(UiEvent::ToolInstallProgress {
+                    tool: name_p.clone(),
+                    progress: pct,
+                    label,
+                });
+                if let Some(ref ctx) = ctx_p {
+                    ctx.request_repaint();
+                }
+            })
+            .await
+            .map(|_| {
+                if lang.is_en() {
+                    format!("{name} installed successfully.")
+                } else {
+                    format!("{name} başarıyla kuruldu.")
+                }
+            });
+            let _ = tx.send(UiEvent::ToolInstallDone { tool: name, result: res });
+            if let Some(ctx) = ctx_opt {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn install_all_missing_tools_async(&mut self) {
+        use crate::engine::external::ToolKind;
+        for kind in [ToolKind::YtDlp, ToolKind::Ffmpeg, ToolKind::Deno] {
+            let name = match kind {
+                ToolKind::Ffmpeg => "ffmpeg",
+                ToolKind::YtDlp => "yt-dlp",
+                ToolKind::Deno => "deno",
+            };
+            let installed = self
+                .tools_status
+                .iter()
+                .any(|(n, info)| n == name && info.is_some());
+            if !installed {
+                self.install_tool_async(kind);
+            }
+        }
+    }
+
+    pub fn pick_category_folder(&self, category_id: String) {
+        let tx = self.event_tx.clone();
+        let bridge = self.bridge.clone();
+        std::thread::spawn(move || {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                let _ = tx.send(UiEvent::PickedCategoryDir(
+                    category_id,
+                    dir.to_string_lossy().into_owned(),
+                ));
+                bridge.request_refresh();
+            }
+        });
+    }
+
+    pub fn pick_capture_folder(&self) {
+        let tx = self.event_tx.clone();
+        let ctx_opt = self.bridge.egui_ctx.lock().clone();
+        std::thread::spawn(move || {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                let _ = tx.send(UiEvent::PickedCaptureDir(dir.to_string_lossy().into_owned()));
+                if let Some(ctx) = ctx_opt {
+                    ctx.request_repaint();
                 }
             }
-            let client = builder.build();
-            let res = match client {
-                Ok(c) => match c.get("https://api.github.com/repos/aey-dev/mdm/releases/latest").send().await {
-                    Ok(r) if r.status().is_success() => {
-                        let mut bytes = Vec::new();
-                        let mut stream = r.bytes_stream();
-                        let mut err_msg: Option<String> = None;
-                        while let Some(chunk_res) = stream.next().await {
-                            match chunk_res {
-                                Ok(chunk) => {
-                                    if bytes.len().saturating_add(chunk.len()) > MAX_UPDATE_BYTES {
-                                        err_msg = Some("Response too large".to_string());
-                                        break;
-                                    }
-                                    bytes.extend_from_slice(&chunk);
-                                }
-                                Err(e) => {
-                                    err_msg = Some(e.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(e) = err_msg {
-                            Err(e)
-                        } else {
-                            match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                                Ok(v) => {
-                                    let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
-                                    let raw_html = v.get("html_url").and_then(|u| u.as_str()).unwrap_or("");
-                                    let html = if raw_html.starts_with("https://github.com/aey-dev/mdm/") {
-                                        raw_html.to_string()
-                                    } else {
-                                        "https://github.com/aey-dev/mdm/releases".to_string()
-                                    };
-                                    Ok((tag, html))
-                                }
-                                Err(e) => Err(e.to_string()),
-                            }
-                        }
-                    }
-                    Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
-                    Err(e) => Err(e.to_string()),
-                },
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = tx.send(UiEvent::UpdateCheckResult(res));
         });
+    }
+
+    pub fn enqueue_next_capture_prompt(&mut self) {
+        if self.capture_prompt.active.is_some() {
+            return;
+        }
+        let Some(req) = self.capture_prompt.queue.pop_front() else {
+            return;
+        };
+        let default_dir = self.manager.settings.lock().download_dir.clone();
+        let raw_name = req
+            .filename
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::engine::filename::filename_from_url(&req.url));
+        let filename = crate::engine::filename::sanitize_filename(
+            &crate::engine::filename::repair_filename_encoding(&raw_name),
+        );
+        let lower_ext = crate::engine::filename::split_compound_ext(&filename)
+            .1
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .unwrap_or_default();
+        let lower_url = req.url.to_ascii_lowercase();
+        let mut cat_idx = 0usize;
+        let mut dest_dir = default_dir.clone();
+        for (i, c) in self.categories.iter().enumerate() {
+            let ext_match = !lower_ext.is_empty()
+                && c.extensions
+                    .split(',')
+                    .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .any(|e| e == lower_ext);
+            let url_match = c
+                .url_patterns
+                .split(',')
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .any(|p| lower_url.contains(&p));
+            if ext_match || url_match {
+                cat_idx = i + 1;
+                dest_dir = crate::engine::queue::resolve_folder_against(&default_dir, &c.folder);
+                break;
+            }
+        }
+        let is_ytdlp = matches!(
+            req.media_kind.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("ytdlp" | "yt-dlp")
+        );
+        let is_media = is_ytdlp
+            || matches!(
+                req.media_kind.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+                Some("hls" | "dash")
+            );
+        let s_snap = self.manager.settings.lock().clone();
+        let managed = crate::engine::managed_tools_dir();
+        let ytdlp_ok = if is_ytdlp {
+            crate::engine::external::find_tool(
+                crate::engine::external::ToolKind::YtDlp,
+                (!s_snap.custom_ytdlp_path.trim().is_empty()).then(|| Path::new(s_snap.custom_ytdlp_path.trim())),
+                managed.as_deref(),
+                &[],
+            )
+            .is_some()
+        } else {
+            true
+        };
+        let ff_ok = if is_media {
+            crate::engine::external::find_tool(
+                crate::engine::external::ToolKind::Ffmpeg,
+                (!s_snap.custom_ffmpeg_path.trim().is_empty()).then(|| Path::new(s_snap.custom_ffmpeg_path.trim())),
+                managed.as_deref(),
+                &[],
+            )
+            .is_some()
+        } else {
+            true
+        };
+        let needs_media_tools = is_media && (!ytdlp_ok || !ff_ok);
+
+        self.capture_prompt.next_probe_id = self.capture_prompt.next_probe_id.wrapping_add(1);
+        let probe_id = self.capture_prompt.next_probe_id;
+        let initial_size = req.file_size_hint;
+        let should_probe = !is_media && (req.url.starts_with("http://") || req.url.starts_with("https://"));
+        let should_probe_ytdlp = is_ytdlp && ytdlp_ok;
+
+        if should_probe_ytdlp {
+            let url = req.url.clone();
+            let cookies = req.cookies.clone();
+            let ua = req.user_agent.clone();
+            let settings_c = s_snap.clone();
+            let tx = self.event_tx.clone();
+            let ctx_opt = self.bridge.egui_ctx.lock().clone();
+            self.manager.clone().spawn(async move {
+                let res = crate::engine::probe_ytdlp_qualities(
+                    &url,
+                    cookies.as_deref(),
+                    ua.as_deref(),
+                    &settings_c,
+                )
+                .await;
+                match res {
+                    Ok((title, options)) => {
+                        let _ = tx.send(UiEvent::CaptureQualitiesReady {
+                            probe_id,
+                            title,
+                            options,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UiEvent::CaptureQualitiesReady {
+                            probe_id,
+                            title: None,
+                            options: Vec::new(),
+                            error: Some(err),
+                        });
+                    }
+                }
+                if let Some(ctx) = ctx_opt {
+                    ctx.request_repaint();
+                    ctx.request_repaint_of(egui::ViewportId::from_hash_of("mdm_capture_prompt"));
+                }
+            });
+        } else if should_probe {
+            let url = req.url.clone();
+            let headers = crate::engine::build_headers(&req);
+            let proxy_url = self.manager.resolve_settings_proxy();
+            let http1_only = self.manager.settings.lock().http1_only;
+            let tx = self.event_tx.clone();
+            let ctx_opt = self.bridge.egui_ctx.lock().clone();
+            self.manager.clone().spawn(async move {
+                let proxy_opt = (!proxy_url.trim().is_empty()).then_some(proxy_url.trim());
+                if let Ok(client) = crate::engine::http_client_with_opts(
+                    http1_only,
+                    proxy_opt,
+                    Duration::from_secs(8),
+                ) {
+                    if let Ok(res) = crate::engine::probe::probe(&client, &url, &headers).await {
+                        let clean_name = res.filename.map(|f| {
+                            crate::engine::filename::sanitize_filename(
+                                &crate::engine::filename::repair_filename_encoding(&f),
+                            )
+                        });
+                        let _ = tx.send(UiEvent::CapturePreProbeDone {
+                            probe_id,
+                            filename: clean_name,
+                            size: res.size,
+                            accept_ranges: res.accept_ranges,
+                        });
+                        if let Some(ctx) = ctx_opt {
+                            ctx.request_repaint();
+                        }
+                        return;
+                    }
+                }
+                let _ = tx.send(UiEvent::CapturePreProbeDone {
+                    probe_id,
+                    filename: None,
+                    size: None,
+                    accept_ranges: false,
+                });
+                if let Some(ctx) = ctx_opt {
+                    ctx.request_repaint();
+                }
+            });
+        }
+
+        self.capture_prompt.active = Some(CapturePromptItem {
+            request: req,
+            filename,
+            category_index: cat_idx,
+            dest_dir,
+            total_size: initial_size,
+            accept_ranges: None,
+            probing: should_probe || should_probe_ytdlp,
+            dont_ask_again: false,
+            needs_media_tools,
+            is_ytdlp,
+            quality_options: Vec::new(),
+            selected_quality: 0,
+            quality_error: None,
+            probe_id,
+        });
+    }
+
+    pub fn accept_capture_prompt(&mut self, start_now: bool) {
+        let Some(item) = self.capture_prompt.active.take() else {
+            return;
+        };
+        if item.dont_ask_again {
+            self.settings_draft.confirm_browser_capture = false;
+            self.save_instant_settings(|s| s.confirm_browser_capture = false);
+        }
+        let mut req = item.request;
+        let clean_name = crate::engine::filename::sanitize_filename(item.filename.trim());
+        if !clean_name.is_empty() {
+            req.filename = Some(clean_name);
+        }
+        let trimmed_dir = item.dest_dir.trim();
+        if !trimmed_dir.is_empty() {
+            req.dest_dir = Some(trimmed_dir.to_string());
+        }
+        if item.category_index > 0 {
+            if let Some(cat) = self.categories.get(item.category_index - 1) {
+                req.category_id = Some(cat.id.clone());
+            }
+        }
+        if item.is_ytdlp {
+            let mut meta = serde_json::json!({ "mediaKind": "ytdlp" });
+            if item.selected_quality > 0 {
+                if let Some(opt) = item.quality_options.get(item.selected_quality - 1) {
+                    meta["ytdlpFormat"] = serde_json::Value::String(opt.format_selector.clone());
+                }
+            }
+            req.media_meta_json = Some(meta.to_string());
+        }
+        let mgr = self.manager.clone();
+        let tx = self.event_tx.clone();
+        let lang = self.lang;
+        mgr.clone().spawn(async move {
+            match mgr.enqueue_fast(req).await {
+                Ok(v) => {
+                    if !start_now {
+                        let _ = mgr.pause(&v.id).await;
+                    }
+                    let msg = if lang.is_en() {
+                        if start_now {
+                            format!("Started: {}", v.filename)
+                        } else {
+                            format!("Queued: {}", v.filename)
+                        }
+                    } else if start_now {
+                        format!("Başlatıldı: {}", v.filename)
+                    } else {
+                        format!("Kuyruğa eklendi: {}", v.filename)
+                    };
+                    let _ = tx.send(UiEvent::Toast(ToastKind::Success, msg));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Toast(ToastKind::Error, err.to_string()));
+                }
+            }
+        });
+        self.enqueue_next_capture_prompt();
+    }
+
+    pub fn dismiss_capture_prompt(&mut self) {
+        self.capture_prompt.active = None;
+        self.enqueue_next_capture_prompt();
     }
 
     pub fn retry_all_failed(&mut self) {
@@ -1149,6 +1613,7 @@ impl MdmApp {
                 .filter(|s| mdm_proto::is_valid_chromium_id(s))
                 .collect(),
             check_updates_on_start: self.settings_draft.check_updates_on_start,
+            confirm_browser_capture: self.settings_draft.confirm_browser_capture,
             window_state_json: self.manager.settings.lock().window_state_json.clone(),
         };
 
@@ -2304,6 +2769,79 @@ impl MdmApp {
                 UiEvent::PickedNewDestDir(dir) => {
                     self.new_dialog.dest_dir = dir;
                 }
+                UiEvent::PickedCategoryDir(cat_id, dir) => {
+                    if let Some(draft) = self.category_drafts.get_mut(&cat_id) {
+                        draft.folder = dir;
+                    } else if let Some(cat) = self.categories.iter().find(|c| c.id == cat_id) {
+                        self.category_drafts.insert(
+                            cat_id,
+                            CategoryDraft {
+                                name: cat.name.clone(),
+                                folder: dir,
+                                extensions: cat.extensions.clone(),
+                                url_patterns: cat.url_patterns.clone(),
+                            },
+                        );
+                    }
+                }
+                UiEvent::PickedCaptureDir(dir) => {
+                    if let Some(ref mut item) = self.capture_prompt.active {
+                        item.dest_dir = dir;
+                    }
+                }
+                UiEvent::CapturePrompt(req) => {
+                    self.capture_prompt.queue.push_back(*req);
+                    self.enqueue_next_capture_prompt();
+                }
+                UiEvent::CapturePreProbeDone {
+                    probe_id,
+                    filename,
+                    size,
+                    accept_ranges,
+                } => {
+                    if let Some(ref mut item) = self.capture_prompt.active {
+                        if item.probe_id == probe_id {
+                            item.probing = false;
+                            if size.is_some() {
+                                item.total_size = size;
+                            }
+                            item.accept_ranges = Some(accept_ranges);
+                            if let Some(name) = filename {
+                                if !name.trim().is_empty() {
+                                    item.filename = name;
+                                }
+                            }
+                        }
+                    }
+                }
+                UiEvent::CaptureQualitiesReady {
+                    probe_id,
+                    title,
+                    options,
+                    error,
+                } => {
+                    if let Some(ref mut item) = self.capture_prompt.active {
+                        if item.probe_id == probe_id {
+                            item.probing = false;
+                            item.quality_error = error;
+                            if let Some(t) = title {
+                                let clean = crate::engine::filename::sanitize_filename(&t);
+                                if !clean.is_empty() {
+                                    item.filename = if clean.to_ascii_lowercase().ends_with(".mp4") {
+                                        clean
+                                    } else {
+                                        format!("{clean}.mp4")
+                                    };
+                                }
+                            }
+                            if let Some(first) = options.first() {
+                                item.total_size = first.approx_size;
+                            }
+                            item.quality_options = options;
+                            item.selected_quality = usize::from(!item.quality_options.is_empty());
+                        }
+                    }
+                }
                 UiEvent::PickedFfmpegPath(path) => {
                     self.settings_draft.custom_ffmpeg_path = path;
                     self.settings_draft.dirty = true;
@@ -2345,15 +2883,16 @@ impl MdmApp {
                 UiEvent::HostLimitsReady(list) => self.host_limits_list = list,
                 UiEvent::BrowsersReady(list) => self.browsers_status = list,
                 UiEvent::UpdateCheckResult(res) => match res {
-                    Ok((tag, _url)) => {
-                        let cur = format!("v{}", env!("CARGO_PKG_VERSION"));
-                        self.update_status = Some(if tag.trim_start_matches('v') == cur.trim_start_matches('v') || tag.is_empty() {
+                    Ok(info) => {
+                        let is_newer = info.is_newer_than_current();
+                        self.update_status = Some(if !is_newer {
                             crate::i18n::t(self.lang, "Güncel sürümü kullanıyorsunuz.", "You are up to date.").into()
                         } else if self.lang.is_en() {
-                            format!("New release available: {tag}")
+                            format!("New release available: {}", info.tag)
                         } else {
-                            format!("Yeni sürüm mevcut: {tag}")
+                            format!("Yeni sürüm mevcut: {}", info.tag)
                         });
+                        self.latest_release = Some(*info);
                     }
                     Err(err) => {
                         self.update_status = Some(if self.lang.is_en() {
@@ -2363,6 +2902,113 @@ impl MdmApp {
                         });
                     }
                 },
+                UiEvent::AppUpdateProgress(pct, label) => {
+                    self.app_update_progress = Some((pct, label));
+                }
+                UiEvent::AppUpdateReady(res) => {
+                    self.app_update_progress = None;
+                    match res {
+                        Ok(staged) => {
+                            if let Err(err) = crate::updater::launch_staged_update_script(&staged) {
+                                self.push_toast(ToastKind::Error, err);
+                            } else {
+                                self.quitting = true;
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        }
+                        Err(err) => {
+                            self.push_toast(ToastKind::Error, err);
+                        }
+                    }
+                }
+                UiEvent::ToolInstallProgress {
+                    tool,
+                    progress,
+                    label,
+                } => {
+                    self.tool_install_progress.insert(tool, (progress, label));
+                }
+                UiEvent::ToolInstallDone { tool, result } => {
+                    self.tool_install_progress.remove(&tool);
+                    match result {
+                        Ok(msg) => {
+                            self.push_toast(ToastKind::Success, msg);
+                            self.refresh_diagnostics_async();
+                            if let Some(ref mut item) = self.capture_prompt.active {
+                                let managed = crate::engine::managed_tools_dir();
+                                let s = self.manager.settings.lock().clone();
+                                let ff_ok = crate::engine::external::find_tool(
+                                    crate::engine::external::ToolKind::Ffmpeg,
+                                    (!s.custom_ffmpeg_path.trim().is_empty()).then(|| Path::new(s.custom_ffmpeg_path.trim())),
+                                    managed.as_deref(),
+                                    &[],
+                                )
+                                .is_some();
+                                let yt_ok = crate::engine::external::find_tool(
+                                    crate::engine::external::ToolKind::YtDlp,
+                                    (!s.custom_ytdlp_path.trim().is_empty()).then(|| Path::new(s.custom_ytdlp_path.trim())),
+                                    managed.as_deref(),
+                                    &[],
+                                )
+                                .is_some();
+                                if ff_ok && yt_ok {
+                                    item.needs_media_tools = false;
+                                }
+                                if yt_ok && item.is_ytdlp && item.quality_options.is_empty() && !item.probing {
+                                    item.probing = true;
+                                    item.quality_error = None;
+                                    let pid = item.probe_id;
+                                    let url = item.request.url.clone();
+                                    let cookies = item.request.cookies.clone();
+                                    let ua = item.request.user_agent.clone();
+                                    let settings_c = s.clone();
+                                    let tx_q = self.event_tx.clone();
+                                    let ctx_q = self.bridge.egui_ctx.lock().clone();
+                                    self.manager.clone().spawn(async move {
+                                        match crate::engine::probe_ytdlp_qualities(
+                                            &url,
+                                            cookies.as_deref(),
+                                            ua.as_deref(),
+                                            &settings_c,
+                                        )
+                                        .await
+                                        {
+                                            Ok((title, options)) => {
+                                                let _ = tx_q.send(UiEvent::CaptureQualitiesReady {
+                                                    probe_id: pid,
+                                                    title,
+                                                    options,
+                                                    error: None,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                let _ = tx_q.send(UiEvent::CaptureQualitiesReady {
+                                                    probe_id: pid,
+                                                    title: None,
+                                                    options: Vec::new(),
+                                                    error: Some(err),
+                                                });
+                                            }
+                                        }
+                                        if let Some(ctx) = ctx_q {
+                                            ctx.request_repaint();
+                                            ctx.request_repaint_of(egui::ViewportId::from_hash_of("mdm_capture_prompt"));
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => self.push_toast(ToastKind::Error, err),
+                    }
+                }
+                UiEvent::ExtensionActionDone(res) => {
+                    self.extension_action_busy = false;
+                    match res {
+                        Ok(msg) => self.push_toast(ToastKind::Success, msg),
+                        Err(err) => self.push_toast(ToastKind::Error, err),
+                    }
+                    self.refresh_diagnostics_async();
+                }
                 UiEvent::MediaInspected(info) => {
                     self.media_picker = Some(info);
                 }
@@ -2685,6 +3331,9 @@ impl eframe::App for MdmApp {
         }
 
         if !self.bridge.is_visible_live() {
+            if self.capture_prompt.active.is_some() {
+                modals::show_capture_prompt_viewport(&ctx, self);
+            }
             return;
         }
 
@@ -2795,8 +3444,11 @@ impl eframe::App for MdmApp {
             self.bridge.hide_window();
         }
 
-        // Modals & floating toasts
+        // Modals, secondary capture viewport & floating toasts
         modals::show_modals(&ctx, self);
+        if self.capture_prompt.active.is_some() {
+            modals::show_capture_prompt_viewport(&ctx, self);
+        }
         widgets::draw_toasts(&ctx, &mut self.toasts, self.lang, &p);
 
         // Only schedule timed repaints when actually animating/downloading/counting down.
