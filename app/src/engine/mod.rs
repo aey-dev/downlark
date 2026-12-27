@@ -1044,8 +1044,11 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     };
     let mut headers = build_headers(&request);
     if let Some(pa) = ram_proxy_auth.as_deref() {
-        if let Ok(v) = HeaderValue::from_str(pa) {
-            headers.insert(reqwest::header::PROXY_AUTHORIZATION, v);
+        if record.final_url.trim_start().get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            if let Ok(v) = HeaderValue::from_str(pa) {
+                headers.insert(reqwest::header::PROXY_AUTHORIZATION, v);
+            }
         }
     }
     if site::is_account_lock_site(&record.final_url) {
@@ -1711,9 +1714,19 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
 
                 let mut req_headers = headers_w.clone();
                 if let Some(pa) = sens_w.get_proxy_auth(&id_w) {
-                    if let Ok(v) = HeaderValue::from_str(&pa) {
-                        req_headers.insert(reqwest::header::PROXY_AUTHORIZATION, v);
+                    if target_url
+                        .trim_start()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                    {
+                        if let Ok(v) = HeaderValue::from_str(&pa) {
+                            req_headers.insert(reqwest::header::PROXY_AUTHORIZATION, v);
+                        }
+                    } else {
+                        req_headers.remove(reqwest::header::PROXY_AUTHORIZATION);
                     }
+                } else {
+                    req_headers.remove(reqwest::header::PROXY_AUTHORIZATION);
                 }
                 if !site::cookies_may_go(&orig_url, &target_url) {
                     req_headers.remove(COOKIE);
@@ -2382,9 +2395,13 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
 
     let final_size = tokio::task::spawn_blocking(move || -> Result<u64, EngineError> {
         let target_long = filename::long_path(&final_path);
+        let mut motw_targets = vec![final_path.clone()];
         if let Ok(f) = OpenOptions::new().read(true).write(true).open(&target_long) {
             if is_delete_pending(&f) {
-                let _ = rescue_deleted_file(&f, &final_path)?;
+                let rescued = rescue_deleted_file(&f, &final_path)?;
+                if rescued != final_path {
+                    motw_targets.push(rescued);
+                }
             }
         }
 
@@ -2479,7 +2496,9 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
             }
         }
 
-        let _ = write_zone_identifier(&final_path, &final_url, referrer.as_deref());
+        for target in &motw_targets {
+            let _ = write_zone_identifier(target, &final_url, referrer.as_deref());
+        }
 
         if run_defender {
             if let Ok(ScanResult::ThreatDetected) = run_defender_scan(&final_path) {
@@ -3129,6 +3148,18 @@ async fn resolve_ytdlp_media(
 
     let resolved_url = video_url
         .ok_or_else(|| EngineError::Message("yt-dlp geçerli medya bağlantısı döndürmedi".into()))?;
+    if site::is_ssrf_redirect_blocked(&record.url, &resolved_url) {
+        return Err(EngineError::Message(
+            "Güvenlik nedeniyle yt-dlp medya adresi engellendi".into(),
+        ));
+    }
+    if let Some(ref au) = audio_url {
+        if site::is_ssrf_redirect_blocked(&record.url, au) {
+            return Err(EngineError::Message(
+                "Güvenlik nedeniyle yt-dlp ses adresi engellendi".into(),
+            ));
+        }
+    }
     let media_kind = if protocol.contains("m3u8") {
         Some("hls".to_string())
     } else if protocol.contains("dash") {
@@ -3157,6 +3188,11 @@ async fn fetch_manifest_text(
 ) -> Result<String, EngineError> {
     if control.stopped() {
         return Ok(String::new());
+    }
+    if site::is_ssrf_redirect_blocked(origin_url, url) {
+        return Err(EngineError::Message(
+            "Güvenlik nedeniyle medya bildirimi adresi engellendi".into(),
+        ));
     }
     let mut headers = base_headers.clone();
     if !site::cookies_may_go(origin_url, url) {
@@ -3234,15 +3270,29 @@ async fn fetch_hls_aes128_key(
             resp.status().as_u16()
         )));
     }
-    let bytes = resp.bytes().await?;
-    if bytes.len() != 16 {
+    let mut key_buf = Vec::with_capacity(32);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = tokio::time::timeout(read_timeout, stream.next())
+        .await
+        .map_err(|_| EngineError::Message("HLS AES-128 anahtar okuma zaman aşımına uğradı".into()))?
+    {
+        let chunk = chunk_res?;
+        if key_buf.len().saturating_add(chunk.len()) > 64 {
+            return Err(EngineError::Message("Geçersiz HLS AES-128 anahtar uzunluğu".into()));
+        }
+        key_buf.extend_from_slice(&chunk);
+    }
+    if key_buf.len() != 16 {
         return Err(EngineError::Message("Geçersiz HLS AES-128 anahtar uzunluğu".into()));
     }
     let mut key = [0u8; 16];
-    key.copy_from_slice(&bytes);
+    key.copy_from_slice(&key_buf);
     key_cache.insert(key_url.to_string(), key);
     Ok(key)
 }
+
+const MAX_ENCRYPTED_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SUBTITLE_BYTES: usize = 4 * 1024 * 1024;
 
 #[allow(clippy::too_many_arguments)]
 async fn download_media_segments(
@@ -3306,8 +3356,20 @@ async fn download_media_segments(
             continue;
         }
 
+        if site::is_ssrf_redirect_blocked(origin_url, &seg.url) {
+            return Err(EngineError::Message(
+                "Güvenlik nedeniyle medya segment adresi engellendi".into(),
+            ));
+        }
+
+        let is_aes128 = seg
+            .hls_key
+            .as_ref()
+            .is_some_and(|k| k.method.eq_ignore_ascii_case("AES-128"));
+        let tmp_part = PathBuf::from(format!("{}.part", seg_path.to_string_lossy()));
+
         let mut seg_retry = RetryPolicy::new();
-        let buf = loop {
+        let encrypted_buf: Option<Vec<u8>> = loop {
             let mut req_headers = base_headers.clone();
             if !site::cookies_may_go(origin_url, &seg.url) {
                 req_headers.remove(COOKIE);
@@ -3360,14 +3422,29 @@ async fn download_media_segments(
             }
 
             let mut seg_buf = Vec::new();
+            let mut part_file = if !is_aes128 {
+                Some(
+                    tokio::fs::File::create(filename::long_path(&tmp_part))
+                        .await
+                        .map_err(EngineError::from)?,
+                )
+            } else {
+                None
+            };
             let mut stream = resp.bytes_stream();
             let mut failed_stream = None;
             loop {
                 if control.stopped() {
+                    drop(part_file);
+                    let _ = std::fs::remove_file(filename::long_path(&tmp_part));
                     return Ok(out_paths);
                 }
                 let next = tokio::select! {
-                    _ = control.notify.notified() => return Ok(out_paths),
+                    _ = control.notify.notified() => {
+                        drop(part_file);
+                        let _ = std::fs::remove_file(filename::long_path(&tmp_part));
+                        return Ok(out_paths);
+                    },
                     item = tokio::time::timeout(read_timeout, stream.next()) => item
                 };
                 match next {
@@ -3376,7 +3453,20 @@ async fn download_media_segments(
                             acquire_chain(limiters, chunk.len()).await;
                         }
                         let len = chunk.len() as u64;
-                        seg_buf.extend_from_slice(&chunk);
+                        if let Some(ref mut pf) = part_file {
+                            use tokio::io::AsyncWriteExt;
+                            if let Err(e) = pf.write_all(&chunk).await {
+                                failed_stream = Some(EngineError::from(e));
+                                break;
+                            }
+                        } else {
+                            if seg_buf.len().saturating_add(chunk.len()) > MAX_ENCRYPTED_SEGMENT_BYTES {
+                                return Err(EngineError::Message(
+                                    "Şifreli HLS segment boyutu sınırı aşıldı".into(),
+                                ));
+                            }
+                            seg_buf.extend_from_slice(&chunk);
+                        }
                         *total_downloaded = total_downloaded.saturating_add(len);
                         speed_meter.record(len);
 
@@ -3413,7 +3503,17 @@ async fn download_media_segments(
                     }
                 }
             }
+            if let Some(ref mut pf) = part_file {
+                use tokio::io::AsyncWriteExt;
+                if failed_stream.is_none() {
+                    if let Err(e) = pf.flush().await {
+                        failed_stream = Some(EngineError::from(e));
+                    }
+                }
+                drop(part_file);
+            }
             if let Some(err) = failed_stream {
+                let _ = std::fs::remove_file(filename::long_path(&tmp_part));
                 if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, None) {
                     tokio::select! {
                         _ = control.notify.notified() => return Ok(out_paths),
@@ -3422,45 +3522,47 @@ async fn download_media_segments(
                 }
                 return Err(err);
             }
-            break seg_buf;
+            break if is_aes128 { Some(seg_buf) } else { None };
         };
 
-        // Decrypt HLS METHOD=AES-128 segment via Windows CNG if encrypted.
-        let final_buf = if let Some(ref key_info) = seg.hls_key {
-            if key_info.method.eq_ignore_ascii_case("AES-128") {
-                if let Some(ref key_url) = key_info.uri {
-                    let key_bytes = fetch_hls_aes128_key(
-                        client,
-                        origin_url,
-                        key_url,
-                        base_headers,
-                        read_timeout,
-                        &mut key_cache,
-                    )
-                    .await?;
-                    let iv = media::resolve_hls_aes128_iv(key_info.iv.as_deref(), seg.media_seq, 0);
-                    media::decrypt_hls_aes128_segment(&key_bytes, &iv, &buf)
-                        .map_err(|e| EngineError::Message(format!("HLS AES-128 şifre çözme hatası: {e}")))?
-                } else {
-                    return Err(EngineError::Message("HLS AES-128 anahtar URI eksik".into()));
-                }
+        // Decrypt HLS METHOD=AES-128 segment via Windows CNG if encrypted, then atomically rename .part.
+        if let Some(buf) = encrypted_buf {
+            let key_info = seg.hls_key.as_ref().unwrap();
+            let final_buf = if let Some(ref key_url) = key_info.uri {
+                let key_bytes = fetch_hls_aes128_key(
+                    client,
+                    origin_url,
+                    key_url,
+                    base_headers,
+                    read_timeout,
+                    &mut key_cache,
+                )
+                .await?;
+                let iv = media::resolve_hls_aes128_iv(key_info.iv.as_deref(), seg.media_seq, 0);
+                media::decrypt_hls_aes128_segment(&key_bytes, &iv, &buf)
+                    .map_err(|e| EngineError::Message(format!("HLS AES-128 şifre çözme hatası: {e}")))?
             } else {
-                buf
-            }
+                return Err(EngineError::Message("HLS AES-128 anahtar URI eksik".into()));
+            };
+            let p_c = seg_path.clone();
+            let tmp_c = tmp_part.clone();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                std::fs::write(filename::long_path(&tmp_c), &final_buf)?;
+                std::fs::rename(filename::long_path(&tmp_c), filename::long_path(&p_c))?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| EngineError::Message(e.to_string()))??;
         } else {
-            buf
-        };
-
-        // Write via temp file + rename so an interrupted write is never treated as complete on resume.
-        let p_c = seg_path.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let tmp = PathBuf::from(format!("{}.part", p_c.to_string_lossy()));
-            std::fs::write(filename::long_path(&tmp), &final_buf)?;
-            std::fs::rename(filename::long_path(&tmp), filename::long_path(&p_c))?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| EngineError::Message(e.to_string()))??;
+            let p_c = seg_path.clone();
+            let tmp_c = tmp_part.clone();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                std::fs::rename(filename::long_path(&tmp_c), filename::long_path(&p_c))?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| EngineError::Message(e.to_string()))??;
+        }
         out_paths.push(seg_path);
     }
 
@@ -3509,16 +3611,39 @@ async fn save_attached_subtitles(
                 continue;
             }
         } else if let Some(ref sub_url) = sub.url {
+            if site::is_ssrf_redirect_blocked(origin_url, sub_url) {
+                continue;
+            }
             let mut hdrs = base_headers.clone();
             if !site::cookies_may_go(origin_url, sub_url) {
                 hdrs.remove(COOKIE);
                 hdrs.remove(reqwest::header::AUTHORIZATION);
             }
             match tokio::time::timeout(read_timeout, client.get(sub_url).headers(hdrs).send()).await {
-                Ok(Ok(r)) if r.status().is_success() => match r.text().await {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                },
+                Ok(Ok(r)) if r.status().is_success() => {
+                    let mut buf = Vec::new();
+                    let mut stream = r.bytes_stream();
+                    let mut ok = true;
+                    while let Ok(Some(chunk_res)) = tokio::time::timeout(read_timeout, stream.next()).await {
+                        match chunk_res {
+                            Ok(chunk) => {
+                                if buf.len().saturating_add(chunk.len()) > MAX_SUBTITLE_BYTES {
+                                    ok = false;
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                }
                 _ => continue,
             }
         } else {
@@ -4009,7 +4134,6 @@ async fn run_hls_download(
     .await
     .map_err(|e| EngineError::Message(e.to_string()))??;
 
-    save_attached_subtitles(&client, &manifest_url, &headers, &record, &final_path, read_timeout).await;
     save_attached_subtitles(&client, &manifest_url, &headers, &record, &final_path, read_timeout).await;
     finalize_media_completion(
         &store,

@@ -3,7 +3,7 @@
 
 // --- src/shared/constants.js ---
 const HOST = "com.mydownloadmanager.host";
-const EXTENSION_VERSION = "0.3.0";
+const EXTENSION_VERSION = "0.3.1";
 
 const CAPTURE_TIMEOUT_MS = 20000;
 const CAPTURE_DEADLINE_MARGIN_MS = 2000;
@@ -873,6 +873,7 @@ class BypassTracker {
     this.events.push({
       url: evt.url ? String(evt.url) : "",
       normUrl: normalizeClickUrl(evt.url),
+      tabId: typeof evt.tabId === "number" ? evt.tabId : -1,
       altKey: Boolean(evt.altKey),
       shiftKey: Boolean(evt.shiftKey),
       ctrlKey: Boolean(evt.ctrlKey),
@@ -883,36 +884,37 @@ class BypassTracker {
     this.prune(at);
   }
 
-  findMatch(url, now = Date.now()) {
+  findMatch(url, now = Date.now(), tabId = -1) {
     this.prune(now);
     const norm = normalizeClickUrl(url);
+    const tabMatches = (entry) => tabId < 0 || entry.tabId < 0 || entry.tabId === tabId;
     if (norm) {
       for (let i = this.events.length - 1; i >= 0; i -= 1) {
         const entry = this.events[i];
-        if (entry.normUrl && entry.normUrl === norm && now - entry.at <= this.urlWindowMs) {
+        if (tabMatches(entry) && entry.normUrl && entry.normUrl === norm && now - entry.at <= this.urlWindowMs) {
           return entry;
         }
       }
     }
     for (let i = this.events.length - 1; i >= 0; i -= 1) {
       const entry = this.events[i];
-      if (now - entry.at <= this.generalWindowMs) {
+      if (tabMatches(entry) && now - entry.at <= this.generalWindowMs) {
         return entry;
       }
     }
     return null;
   }
 
-  shouldBypass(url, now = Date.now()) {
-    const match = this.findMatch(url, now);
+  shouldBypass(url, now = Date.now(), tabId = -1) {
+    const match = this.findMatch(url, now, tabId);
     return Boolean(match && match.altKey);
   }
 
-  shouldAllowCapture(url, { holdToCapture = false, now = Date.now() } = {}) {
+  shouldAllowCapture(url, { holdToCapture = false, now = Date.now(), tabId = -1 } = {}) {
     if (!holdToCapture) {
-      return !this.shouldBypass(url, now);
+      return !this.shouldBypass(url, now, tabId);
     }
-    const match = this.findMatch(url, now);
+    const match = this.findMatch(url, now, tabId);
     return Boolean(match && match.altKey);
   }
 }
@@ -1284,7 +1286,7 @@ function buildPartitionKey(initiatorUrl) {
   }
 }
 
-async function readStoreCookies(cookiesApi, url, { storeId, partitionKey }) {
+async function readStoreCookies(cookiesApi, url, { storeId, partitionKey, initiatorUrl = "" }) {
   if (!cookiesApi || typeof cookiesApi.getAll !== "function" || !url) return [];
   const baseQuery = { url };
   if (storeId) baseQuery.storeId = storeId;
@@ -1309,7 +1311,15 @@ async function readStoreCookies(cookiesApi, url, { storeId, partitionKey }) {
   try {
     return await attempt(baseQuery);
   } catch {
-    // Firefox First-Party Isolation requires firstPartyDomain: null fallback.
+    // Firefox First-Party Isolation requires firstPartyDomain; scope to initiator registrable site first.
+    const fpd = initiatorUrl ? getRegistrableSite(initiatorUrl) : null;
+    if (fpd) {
+      try {
+        return await attempt({ ...baseQuery, firstPartyDomain: fpd });
+      } catch {
+        // Fall through only if browser rejects scoped domain.
+      }
+    }
     try {
       return await attempt({ ...baseQuery, firstPartyDomain: null });
     } catch {
@@ -1347,7 +1357,7 @@ async function gatherCookiesForDownload({
   }
 
   const partitionKey = buildPartitionKey(initiatorUrl);
-  const primaryStore = await readStoreCookies(cookiesApi, url, { storeId, partitionKey });
+  const primaryStore = await readStoreCookies(cookiesApi, url, { storeId, partitionKey, initiatorUrl });
   const primaryFiltered = storeCookiesToAdd(primaryStore, {
     sentHeader,
     initiatorUrl,
@@ -1368,7 +1378,7 @@ async function gatherCookiesForDownload({
         originB = "";
       }
       if (originA && originB && originA !== originB) {
-        const finalStore = await readStoreCookies(cookiesApi, finalUrl, { storeId, partitionKey });
+        const finalStore = await readStoreCookies(cookiesApi, finalUrl, { storeId, partitionKey, initiatorUrl: initiatorUrl || url });
         const finalFiltered = storeCookiesToAdd(finalStore, {
           sentHeader: "",
           initiatorUrl: initiatorUrl || url,
@@ -1539,7 +1549,7 @@ class MediaSniffer {
     if (!this.sessionStorage || typeof this.sessionStorage.set !== "function") return;
     const serialized = {};
     for (const [tabId, bucket] of this.tabs) {
-      if (bucket.media.size === 0) continue;
+      if (bucket.incognito || bucket.media.size === 0) continue;
       serialized[String(tabId)] = Array.from(bucket.media.values()).slice(-50).map((m) => ({
         url: m.url,
         filename: m.filename,
@@ -1592,15 +1602,18 @@ class MediaSniffer {
     }
   }
 
-  ensureTab(tabId) {
+  ensureTab(tabId, incognito = false) {
     let bucket = this.tabs.get(tabId);
     if (!bucket) {
       bucket = {
         media: new Map(),
         subtitles: new Map(),
         subtitleBytes: 0,
+        incognito: Boolean(incognito),
       };
       this.tabs.set(tabId, bucket);
+    } else if (incognito) {
+      bucket.incognito = true;
     }
     return bucket;
   }
@@ -1643,11 +1656,20 @@ class MediaSniffer {
     this.clearTabFilter.forget(tabId);
   }
 
-  recordPlaylistBody(tabId, url, body) {
-    if (!this.playlists.set(tabId, url, body)) return false;
+  recordPlaylistBody(tabId, url, body, { requireObserved = false } = {}) {
     const key = PlaylistCache.makeKey(tabId, url);
-    let heldMeta = null;
     const held = this.heldTimers.get(key);
+    const bucketExisting = this.tabs.get(tabId)?.media.get(url);
+    if (requireObserved && !held && !bucketExisting) {
+      // Reject forged MAIN-world mdm-hls-body events for URLs never seen by webRequest.
+      return false;
+    }
+    if (requireObserved && this.playlists.get(tabId, url)) {
+      // Never overwrite an already-captured playlist body from an untrusted MAIN-world event.
+      return false;
+    }
+    if (!this.playlists.set(tabId, url, body)) return false;
+    let heldMeta = null;
     if (held) {
       clearTimeout(held.timer);
       heldMeta = held.entry || null;
@@ -1658,7 +1680,6 @@ class MediaSniffer {
     const existing = bucket.media.get(url);
     if (existing) {
       existing.hasManifest = true;
-      existing.manifestBody = body;
       if (quality) existing.qualityLabel = quality;
       if (!existing.referrer && heldMeta && heldMeta.referrer) existing.referrer = heldMeta.referrer;
       if (!existing.fileSize && heldMeta && heldMeta.fileSize) existing.fileSize = heldMeta.fileSize;
@@ -1672,11 +1693,15 @@ class MediaSniffer {
         fileSize: (heldMeta && heldMeta.fileSize) || null,
         qualityLabel: quality,
         hasManifest: true,
-        manifestBody: body,
+        manifestBody: null,
         referrer: (heldMeta && heldMeta.referrer) || "",
         detectedAt: (heldMeta && heldMeta.detectedAt) || Date.now(),
         updatedAt: Date.now(),
       });
+      if (bucket.media.size > 100) {
+        const oldest = bucket.media.keys().next().value;
+        bucket.media.delete(oldest);
+      }
     }
     this.notifyChange(tabId);
     return true;
@@ -1686,11 +1711,24 @@ class MediaSniffer {
     if (typeof tabId !== "number" || tabId < 0 || !track) return false;
     const bucket = this.ensureTab(tabId);
     const vtt = typeof track.vtt === "string" ? track.vtt : null;
-    const url = typeof track.url === "string" && track.url ? track.url : null;
+    let url = null;
+    if (typeof track.url === "string" && track.url.trim()) {
+      const candidate = track.url.trim().slice(0, 2048);
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          url = parsed.href;
+        }
+      } catch {
+        return false;
+      }
+    }
     if (!vtt && !url) return false;
 
-    const bytes = vtt ? utf8ByteLen(vtt) : 0;
-    const key = url || `${track.lang || ""}|${track.label || ""}|${vtt ? vtt.slice(0, 64) : ""}`;
+    const label = String(track.label || track.lang || "Subtitle").slice(0, 256);
+    const lang = String(track.lang || "").slice(0, 32);
+    const bytes = utf8ByteLen(vtt || "") + utf8ByteLen(label) + utf8ByteLen(lang) + utf8ByteLen(url || "");
+    const key = url || `${lang}|${label}|${vtt ? vtt.slice(0, 64) : ""}`;
     const existing = bucket.subtitles.get(key);
 
     if (!existing && bucket.subtitles.size >= MAX_TRACKS_PER_TAB) return false;
@@ -1699,8 +1737,8 @@ class MediaSniffer {
 
     bucket.subtitleBytes += delta;
     bucket.subtitles.set(key, {
-      label: String(track.label || track.lang || "Subtitle"),
-      lang: String(track.lang || ""),
+      label,
+      lang,
       url,
       vtt,
       bytes,
@@ -1753,11 +1791,10 @@ class MediaSniffer {
     };
 
     const commit = () => {
-      const bucket = this.ensureTab(details.tabId);
+      const bucket = this.ensureTab(details.tabId, Boolean(details.incognito));
       const prev = bucket.media.get(details.url);
       if (prev) {
-        if (prev.manifestBody && !entry.manifestBody) {
-          entry.manifestBody = prev.manifestBody;
+        if (prev.hasManifest && !entry.hasManifest) {
           entry.hasManifest = true;
         }
         if (!entry.referrer && prev.referrer) entry.referrer = prev.referrer;
@@ -1888,7 +1925,7 @@ class MediaSniffer {
       }))
       : [];
     return {
-      manifestBody: cachedManifest || (entry && entry.manifestBody) || undefined,
+      manifestBody: cachedManifest || undefined,
       mediaKind: entry ? entry.mediaKind : mediaKindFor(url, ""),
       referrer: entry ? entry.referrer : "",
       subtitles,
@@ -2229,15 +2266,22 @@ function createNativeClient({
 }
 
 // --- src/background/requests.js ---
+function makeUrlContextKey(url, { incognito = false, cookieStoreId = null } = {}) {
+  const ctx = cookieStoreId ? String(cookieStoreId) : (incognito ? "incognito" : "default");
+  return `${ctx}\0${url}`;
+}
+
 class RequestCache {
   constructor({
     ttlMs = REQUEST_CACHE_TTL_MS,
     maxEntries = REQUEST_CACHE_MAX_ENTRIES,
     completedRetentionMs = REQUEST_COMPLETED_RETENTION_MS,
+    shouldSkipIncognito = () => false,
   } = {}) {
     this.ttlMs = ttlMs;
     this.maxEntries = maxEntries;
     this.completedRetentionMs = completedRetentionMs;
+    this.shouldSkipIncognito = shouldSkipIncognito;
     this.byRequestId = new Map();
     this.byUrl = new Map();
   }
@@ -2265,6 +2309,9 @@ class RequestCache {
 
   recordSendHeaders(details, now = Date.now()) {
     if (!details || !details.url) return;
+    const incognito = Boolean(details.incognito);
+    if (incognito && this.shouldSkipIncognito()) return;
+    const cookieStoreId = details.cookieStoreId || null;
     const headers = details.requestHeaders || [];
     const reqId = details.requestId != null ? String(details.requestId) : null;
     const existing = reqId ? this.byRequestId.get(reqId) : null;
@@ -2276,6 +2323,8 @@ class RequestCache {
       method: details.method || "GET",
       tabId: typeof details.tabId === "number" ? details.tabId : -1,
       frameId: typeof details.frameId === "number" ? details.frameId : -1,
+      incognito,
+      cookieStoreId,
       referer: headerValue(headers, "referer"),
       origin: headerValue(headers, "origin"),
       cookie: headerValue(headers, "cookie"),
@@ -2290,8 +2339,9 @@ class RequestCache {
       this.byRequestId.delete(reqId);
       this.byRequestId.set(reqId, entry);
     }
-    this.byUrl.delete(details.url);
-    this.byUrl.set(details.url, entry);
+    const urlKey = makeUrlContextKey(details.url, { incognito, cookieStoreId });
+    this.byUrl.delete(urlKey);
+    this.byUrl.set(urlKey, entry);
 
     if (this.byRequestId.size > this.maxEntries || this.byUrl.size > this.maxEntries) {
       this.prune(now);
@@ -2300,6 +2350,9 @@ class RequestCache {
 
   recordRedirect(details, now = Date.now()) {
     if (!details || details.requestId == null) return;
+    const incognito = Boolean(details.incognito);
+    if (incognito && this.shouldSkipIncognito()) return;
+    const cookieStoreId = details.cookieStoreId || null;
     const reqId = String(details.requestId);
     const existing = this.byRequestId.get(reqId);
     const originalUrl = existing && existing.originalUrl ? existing.originalUrl : details.url;
@@ -2318,7 +2371,11 @@ class RequestCache {
         const carried = crossOrigin
           ? { ...existing, cookie: "", authorization: "" }
           : { ...existing };
-        this.byUrl.set(details.redirectUrl, {
+        const urlKey = makeUrlContextKey(details.redirectUrl, {
+          incognito: Boolean(existing.incognito || incognito),
+          cookieStoreId: existing.cookieStoreId || cookieStoreId,
+        });
+        this.byUrl.set(urlKey, {
           ...carried,
           url: details.redirectUrl,
           originalUrl,
@@ -2333,6 +2390,8 @@ class RequestCache {
         method: details.method || "GET",
         tabId: typeof details.tabId === "number" ? details.tabId : -1,
         frameId: typeof details.frameId === "number" ? details.frameId : -1,
+        incognito,
+        cookieStoreId,
         referer: "",
         origin: "",
         cookie: "",
@@ -2343,7 +2402,8 @@ class RequestCache {
         expiresAt: now + this.ttlMs,
       };
       this.byRequestId.set(reqId, stub);
-      this.byUrl.set(details.redirectUrl, stub);
+      const urlKey = makeUrlContextKey(details.redirectUrl, { incognito, cookieStoreId });
+      this.byUrl.set(urlKey, stub);
     }
   }
 
@@ -2355,7 +2415,11 @@ class RequestCache {
     if (entry.expiresAt > keepUntil) {
       entry.expiresAt = keepUntil;
     }
-    const urlEntry = this.byUrl.get(entry.url);
+    const urlKey = makeUrlContextKey(entry.url, {
+      incognito: entry.incognito,
+      cookieStoreId: entry.cookieStoreId,
+    });
+    const urlEntry = this.byUrl.get(urlKey);
     if (urlEntry && urlEntry.requestId === entry.requestId && urlEntry.expiresAt > keepUntil) {
       urlEntry.expiresAt = keepUntil;
     }
@@ -2372,28 +2436,33 @@ class RequestCache {
     return entry;
   }
 
-  getByUrl(url, now = Date.now()) {
+  getByUrl(url, now = Date.now(), ctx = {}) {
     if (!url) return null;
-    const entry = this.byUrl.get(url);
+    const urlKey = makeUrlContextKey(url, ctx);
+    const entry = this.byUrl.get(urlKey);
     if (!entry) return null;
     if (entry.expiresAt <= now) {
-      this.byUrl.delete(url);
+      this.byUrl.delete(urlKey);
       return null;
     }
     return entry;
   }
 
-  lookup(detailsOrUrl, now = Date.now()) {
+  lookup(detailsOrUrl, now = Date.now(), ctx = null) {
     if (typeof detailsOrUrl === "string") {
-      return this.getByUrl(detailsOrUrl, now);
+      return this.getByUrl(detailsOrUrl, now, ctx || {});
     }
     if (!detailsOrUrl) return null;
     if (detailsOrUrl.requestId != null) {
       const byId = this.getByRequestId(detailsOrUrl.requestId, now);
       if (byId) return byId;
     }
-    return this.getByUrl(detailsOrUrl.finalUrl || detailsOrUrl.url, now)
-      || this.getByUrl(detailsOrUrl.url, now);
+    const effCtx = ctx || {
+      incognito: Boolean(detailsOrUrl.incognito),
+      cookieStoreId: detailsOrUrl.cookieStoreId || null,
+    };
+    return this.getByUrl(detailsOrUrl.finalUrl || detailsOrUrl.url, now, effCtx)
+      || this.getByUrl(detailsOrUrl.url, now, effCtx);
   }
 }
 
@@ -2427,9 +2496,32 @@ function attachRequestListeners(webRequest, cache, isChromium) {
 
 // --- src/background/index.js ---
 let settings = { ...DEFAULT_SETTINGS };
-const requestCache = new RequestCache();
+const requestCache = new RequestCache({
+  shouldSkipIncognito: () => !settings.allowIncognito,
+});
 const bypassTracker = new BypassTracker();
 const pendingTracker = new PendingTracker();
+
+const ALLOWED_DOWNLOAD_ACTIONS = new Set([
+  "pause",
+  "resume",
+  "retry",
+  "cancel",
+  "pause_all",
+  "resume_all",
+  "open",
+  "reveal",
+]);
+
+function isHttpUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 function updateTabBadge(tabId, count) {
   if (!api.action || typeof api.action.setBadgeText !== "function") return;
@@ -2792,11 +2884,14 @@ if (IS_FIREFOX && api.webRequest) {
     (details) => {
       if (details) {
         const ct = headerValue(details.responseHeaders, "content-type");
+        if (details.incognito && !settings.allowIncognito) return;
         if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
           mediaSniffer.observeResponse(details, { holdForBody: false });
         }
       }
-      mediaSniffer.attachFirefoxFilter(api.webRequest, details);
+      if (!(details.incognito && !settings.allowIncognito)) {
+        mediaSniffer.attachFirefoxFilter(api.webRequest, details);
+      }
     },
     { urls: ["http://*/*", "https://*/*"] },
     ["responseHeaders"]
@@ -2810,7 +2905,7 @@ if (IS_FIREFOX && api.webRequest) {
       if (!shouldCaptureHeaders({ ...details, incognito }, settings)) {
         return {};
       }
-      if (!bypassTracker.shouldAllowCapture(details.url, { holdToCapture: settings.holdToCapture })) {
+      if (!bypassTracker.shouldAllowCapture(details.url, { holdToCapture: settings.holdToCapture, tabId: details.tabId })) {
         return {};
       }
       if (!pendingTracker.claim(details.url)) {
@@ -2908,6 +3003,7 @@ if (IS_CHROMIUM) {
     api.webRequest.onResponseStarted.addListener(
       (details) => {
         if (!details) return;
+        if (details.incognito && !settings.allowIncognito) return;
         const ct = headerValue(details.responseHeaders, "content-type");
         if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
           mediaSniffer.observeResponse(details, { holdForBody: true });
@@ -2990,8 +3086,8 @@ if (IS_CHROMIUM) {
 }
 
 function isExtensionSender(sender) {
-  if (!sender) return false;
-  if (!sender.tab) return true;
+  if (!sender || !api.runtime) return false;
+  if (api.runtime.id && sender.id && sender.id !== api.runtime.id) return false;
   try {
     const extRoot = api.runtime.getURL("");
     return typeof sender.url === "string" && sender.url.startsWith(extRoot);
@@ -3008,8 +3104,11 @@ async function handleMessage(msg, sender) {
 
   // Content-script messages allowed from tabs.
   if (msg.type === "mdm:bypass") {
+    const tabId = sender && sender.tab ? sender.tab.id : -1;
+    if (tabId < 0) return { ok: false };
     bypassTracker.record({
-      url: msg.url,
+      url: typeof msg.url === "string" && isHttpUrl(msg.url) ? msg.url : "",
+      tabId,
       altKey: msg.altKey,
       shiftKey: msg.shiftKey,
       ctrlKey: msg.ctrlKey,
@@ -3021,19 +3120,25 @@ async function handleMessage(msg, sender) {
 
   if (msg.type === "mdm:hls-body") {
     const tabId = sender && sender.tab ? sender.tab.id : -1;
-    if (tabId < 0 || typeof msg.url !== "string" || !/^https?:/i.test(msg.url)) {
+    if (tabId < 0 || typeof msg.url !== "string" || !isHttpUrl(msg.url)) {
+      return { ok: false };
+    }
+    if (sender.tab && sender.tab.incognito && !settings.allowIncognito) {
       return { ok: false };
     }
     if (!isValidM3u8Body(msg.body, MAX_PLAYLIST_BYTES)) {
       return { ok: false };
     }
-    const stored = mediaSniffer.recordPlaylistBody(tabId, msg.url, msg.body);
+    const stored = mediaSniffer.recordPlaylistBody(tabId, msg.url, msg.body, { requireObserved: true });
     return { ok: stored };
   }
 
   if (msg.type === "mdm:subtitle") {
     const tabId = sender && sender.tab ? sender.tab.id : -1;
     if (tabId < 0) return { ok: false };
+    if (sender.tab && sender.tab.incognito && !settings.allowIncognito) {
+      return { ok: false };
+    }
     const stored = mediaSniffer.recordSubtitle(tabId, {
       label: msg.label,
       lang: msg.lang,
@@ -3103,8 +3208,8 @@ async function handleMessage(msg, sender) {
 
   if (msg.type === "mdm:downloadAction") {
     const id = typeof msg.id === "string" ? msg.id : "";
-    const action = typeof msg.action === "string" ? msg.action : "";
-    if (!id || !action) return { ok: false, error: "invalid_action" };
+    const action = typeof msg.action === "string" ? msg.action.trim().toLowerCase() : "";
+    if (!id || !ALLOWED_DOWNLOAD_ACTIONS.has(action)) return { ok: false, error: "invalid_action" };
     const reply = await nativeClient.send({ type: "downloadAction", id, action }, { timeoutMs: 4000, noLaunch: true });
     return { ok: Boolean(reply && reply.ok), error: reply && reply.error ? reply.error : null };
   }
@@ -3121,13 +3226,16 @@ async function handleMessage(msg, sender) {
   if (msg.type === "mdm:captureMedia") {
     const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
     const url = typeof msg.url === "string" ? msg.url : "";
-    if (!url || !/^https?:/i.test(url)) return { ok: false, error: "invalid_url" };
+    if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
     const tabCtx = await resolveTabContext(tabId);
     if (tabCtx.incognito && !settings.allowIncognito) {
       return { ok: false, error: "incognito_blocked" };
     }
     const extras = mediaSniffer.getCaptureExtras(tabId, url);
-    const cached = requestCache.getByUrl(url);
+    const cached = requestCache.getByUrl(url, Date.now(), {
+      incognito: tabCtx.incognito,
+      cookieStoreId: tabCtx.cookieStoreId,
+    });
     const accepted = await sendCapture({
       url,
       filename: msg.filename || filenameFromUrl(url),
@@ -3155,7 +3263,7 @@ async function handleMessage(msg, sender) {
     const rawItems = Array.isArray(msg.items) ? msg.items : [];
     const prepared = [];
     for (const item of rawItems) {
-      if (!item || typeof item.url !== "string" || !/^https?:/i.test(item.url)) continue;
+      if (!item || typeof item.url !== "string" || !isHttpUrl(item.url)) continue;
       let cookies = "";
       if (!isAccountLockUrl(item.url)) {
         const gathered = await gatherCookiesForDownload({

@@ -519,7 +519,10 @@ pub fn caller_allowed(args: &[String]) -> bool {
 
 pub fn caller_allowed_with_ids(args: &[String], extra_chromium_ids: &[String]) -> bool {
     if args.is_empty() {
+        #[cfg(any(debug_assertions, test))]
         return true;
+        #[cfg(not(any(debug_assertions, test)))]
+        return false;
     }
 
     // Firefox / Gecko passes: [manifest_path.json, extension_id]

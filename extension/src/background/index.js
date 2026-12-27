@@ -32,9 +32,32 @@ import { createNativeClient } from "./native.js";
 import { RequestCache, attachRequestListeners } from "./requests.js";
 
 let settings = { ...DEFAULT_SETTINGS };
-const requestCache = new RequestCache();
+const requestCache = new RequestCache({
+  shouldSkipIncognito: () => !settings.allowIncognito,
+});
 const bypassTracker = new BypassTracker();
 const pendingTracker = new PendingTracker();
+
+const ALLOWED_DOWNLOAD_ACTIONS = new Set([
+  "pause",
+  "resume",
+  "retry",
+  "cancel",
+  "pause_all",
+  "resume_all",
+  "open",
+  "reveal",
+]);
+
+function isHttpUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 function updateTabBadge(tabId, count) {
   if (!api.action || typeof api.action.setBadgeText !== "function") return;
@@ -397,11 +420,14 @@ if (IS_FIREFOX && api.webRequest) {
     (details) => {
       if (details) {
         const ct = headerValue(details.responseHeaders, "content-type");
+        if (details.incognito && !settings.allowIncognito) return;
         if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
           mediaSniffer.observeResponse(details, { holdForBody: false });
         }
       }
-      mediaSniffer.attachFirefoxFilter(api.webRequest, details);
+      if (!(details.incognito && !settings.allowIncognito)) {
+        mediaSniffer.attachFirefoxFilter(api.webRequest, details);
+      }
     },
     { urls: ["http://*/*", "https://*/*"] },
     ["responseHeaders"]
@@ -415,7 +441,7 @@ if (IS_FIREFOX && api.webRequest) {
       if (!shouldCaptureHeaders({ ...details, incognito }, settings)) {
         return {};
       }
-      if (!bypassTracker.shouldAllowCapture(details.url, { holdToCapture: settings.holdToCapture })) {
+      if (!bypassTracker.shouldAllowCapture(details.url, { holdToCapture: settings.holdToCapture, tabId: details.tabId })) {
         return {};
       }
       if (!pendingTracker.claim(details.url)) {
@@ -513,6 +539,7 @@ if (IS_CHROMIUM) {
     api.webRequest.onResponseStarted.addListener(
       (details) => {
         if (!details) return;
+        if (details.incognito && !settings.allowIncognito) return;
         const ct = headerValue(details.responseHeaders, "content-type");
         if (details.type !== "main_frame" || isPlaylistRequest(details.url, ct) || isDashRequest(details.url, ct)) {
           mediaSniffer.observeResponse(details, { holdForBody: true });
@@ -595,8 +622,8 @@ if (IS_CHROMIUM) {
 }
 
 function isExtensionSender(sender) {
-  if (!sender) return false;
-  if (!sender.tab) return true;
+  if (!sender || !api.runtime) return false;
+  if (api.runtime.id && sender.id && sender.id !== api.runtime.id) return false;
   try {
     const extRoot = api.runtime.getURL("");
     return typeof sender.url === "string" && sender.url.startsWith(extRoot);
@@ -613,8 +640,11 @@ async function handleMessage(msg, sender) {
 
   // Content-script messages allowed from tabs.
   if (msg.type === "mdm:bypass") {
+    const tabId = sender && sender.tab ? sender.tab.id : -1;
+    if (tabId < 0) return { ok: false };
     bypassTracker.record({
-      url: msg.url,
+      url: typeof msg.url === "string" && isHttpUrl(msg.url) ? msg.url : "",
+      tabId,
       altKey: msg.altKey,
       shiftKey: msg.shiftKey,
       ctrlKey: msg.ctrlKey,
@@ -626,19 +656,25 @@ async function handleMessage(msg, sender) {
 
   if (msg.type === "mdm:hls-body") {
     const tabId = sender && sender.tab ? sender.tab.id : -1;
-    if (tabId < 0 || typeof msg.url !== "string" || !/^https?:/i.test(msg.url)) {
+    if (tabId < 0 || typeof msg.url !== "string" || !isHttpUrl(msg.url)) {
+      return { ok: false };
+    }
+    if (sender.tab && sender.tab.incognito && !settings.allowIncognito) {
       return { ok: false };
     }
     if (!isValidM3u8Body(msg.body, MAX_PLAYLIST_BYTES)) {
       return { ok: false };
     }
-    const stored = mediaSniffer.recordPlaylistBody(tabId, msg.url, msg.body);
+    const stored = mediaSniffer.recordPlaylistBody(tabId, msg.url, msg.body, { requireObserved: true });
     return { ok: stored };
   }
 
   if (msg.type === "mdm:subtitle") {
     const tabId = sender && sender.tab ? sender.tab.id : -1;
     if (tabId < 0) return { ok: false };
+    if (sender.tab && sender.tab.incognito && !settings.allowIncognito) {
+      return { ok: false };
+    }
     const stored = mediaSniffer.recordSubtitle(tabId, {
       label: msg.label,
       lang: msg.lang,
@@ -708,8 +744,8 @@ async function handleMessage(msg, sender) {
 
   if (msg.type === "mdm:downloadAction") {
     const id = typeof msg.id === "string" ? msg.id : "";
-    const action = typeof msg.action === "string" ? msg.action : "";
-    if (!id || !action) return { ok: false, error: "invalid_action" };
+    const action = typeof msg.action === "string" ? msg.action.trim().toLowerCase() : "";
+    if (!id || !ALLOWED_DOWNLOAD_ACTIONS.has(action)) return { ok: false, error: "invalid_action" };
     const reply = await nativeClient.send({ type: "downloadAction", id, action }, { timeoutMs: 4000, noLaunch: true });
     return { ok: Boolean(reply && reply.ok), error: reply && reply.error ? reply.error : null };
   }
@@ -726,13 +762,16 @@ async function handleMessage(msg, sender) {
   if (msg.type === "mdm:captureMedia") {
     const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
     const url = typeof msg.url === "string" ? msg.url : "";
-    if (!url || !/^https?:/i.test(url)) return { ok: false, error: "invalid_url" };
+    if (!url || !isHttpUrl(url)) return { ok: false, error: "invalid_url" };
     const tabCtx = await resolveTabContext(tabId);
     if (tabCtx.incognito && !settings.allowIncognito) {
       return { ok: false, error: "incognito_blocked" };
     }
     const extras = mediaSniffer.getCaptureExtras(tabId, url);
-    const cached = requestCache.getByUrl(url);
+    const cached = requestCache.getByUrl(url, Date.now(), {
+      incognito: tabCtx.incognito,
+      cookieStoreId: tabCtx.cookieStoreId,
+    });
     const accepted = await sendCapture({
       url,
       filename: msg.filename || filenameFromUrl(url),
@@ -760,7 +799,7 @@ async function handleMessage(msg, sender) {
     const rawItems = Array.isArray(msg.items) ? msg.items : [];
     const prepared = [];
     for (const item of rawItems) {
-      if (!item || typeof item.url !== "string" || !/^https?:/i.test(item.url)) continue;
+      if (!item || typeof item.url !== "string" || !isHttpUrl(item.url)) continue;
       let cookies = "";
       if (!isAccountLockUrl(item.url)) {
         const gathered = await gatherCookiesForDownload({

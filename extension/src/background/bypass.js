@@ -43,6 +43,7 @@ export class BypassTracker {
     this.events.push({
       url: evt.url ? String(evt.url) : "",
       normUrl: normalizeClickUrl(evt.url),
+      tabId: typeof evt.tabId === "number" ? evt.tabId : -1,
       altKey: Boolean(evt.altKey),
       shiftKey: Boolean(evt.shiftKey),
       ctrlKey: Boolean(evt.ctrlKey),
@@ -53,36 +54,37 @@ export class BypassTracker {
     this.prune(at);
   }
 
-  findMatch(url, now = Date.now()) {
+  findMatch(url, now = Date.now(), tabId = -1) {
     this.prune(now);
     const norm = normalizeClickUrl(url);
+    const tabMatches = (entry) => tabId < 0 || entry.tabId < 0 || entry.tabId === tabId;
     if (norm) {
       for (let i = this.events.length - 1; i >= 0; i -= 1) {
         const entry = this.events[i];
-        if (entry.normUrl && entry.normUrl === norm && now - entry.at <= this.urlWindowMs) {
+        if (tabMatches(entry) && entry.normUrl && entry.normUrl === norm && now - entry.at <= this.urlWindowMs) {
           return entry;
         }
       }
     }
     for (let i = this.events.length - 1; i >= 0; i -= 1) {
       const entry = this.events[i];
-      if (now - entry.at <= this.generalWindowMs) {
+      if (tabMatches(entry) && now - entry.at <= this.generalWindowMs) {
         return entry;
       }
     }
     return null;
   }
 
-  shouldBypass(url, now = Date.now()) {
-    const match = this.findMatch(url, now);
+  shouldBypass(url, now = Date.now(), tabId = -1) {
+    const match = this.findMatch(url, now, tabId);
     return Boolean(match && match.altKey);
   }
 
-  shouldAllowCapture(url, { holdToCapture = false, now = Date.now() } = {}) {
+  shouldAllowCapture(url, { holdToCapture = false, now = Date.now(), tabId = -1 } = {}) {
     if (!holdToCapture) {
-      return !this.shouldBypass(url, now);
+      return !this.shouldBypass(url, now, tabId);
     }
-    const match = this.findMatch(url, now);
+    const match = this.findMatch(url, now, tabId);
     return Boolean(match && match.altKey);
   }
 }

@@ -25,7 +25,10 @@ fn protect_secret(plaintext: &str) -> (String, bool) {
                 true,
             );
         }
+        eprintln!("warning: DPAPI protection failed; secret will not be persisted in plaintext");
+        (String::new(), false)
     }
+    #[cfg(not(windows))]
     (plaintext.to_string(), false)
 }
 
@@ -41,6 +44,8 @@ fn unprotect_secret(stored: &str) -> String {
                     }
                 }
             }
+            // Never return raw "dpapi:..." ciphertext to callers (e.g. outbound Cookie headers).
+            return String::new();
         }
     }
     stored.to_string()
@@ -1480,6 +1485,14 @@ impl Store {
             imported += 1;
         }
         for c in &payload.categories {
+            let folder_trim = c.folder.trim();
+            if folder_trim.starts_with(r"\\")
+                || Path::new(folder_trim)
+                    .components()
+                    .any(|comp| matches!(comp, std::path::Component::ParentDir))
+            {
+                continue;
+            }
             tx.execute(
                 "INSERT INTO categories (id, name, folder, extensions, url_patterns, priority)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1545,15 +1558,25 @@ impl Store {
             if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
                 continue;
             }
+            let dest_trim = d.dest_path.trim();
+            if dest_trim.starts_with(r"\\")
+                || Path::new(dest_trim)
+                    .components()
+                    .any(|comp| matches!(comp, std::path::Component::ParentDir))
+            {
+                continue;
+            }
             let safe_status = match d.status.as_str() {
                 "completed" | "failed" | "queued" | "cancelled" | "paused" => d.status.as_str(),
                 _ => "paused",
             };
-            let final_url = if d.final_url.is_empty() {
-                &d.url
-            } else {
+            let lower_final = d.final_url.trim().to_ascii_lowercase();
+            let final_url = if lower_final.starts_with("http://") || lower_final.starts_with("https://") {
                 &d.final_url
+            } else {
+                &d.url
             };
+            let safe_filename = super::filename::sanitize_filename(&d.filename);
             tx.execute(
                 "INSERT OR IGNORE INTO downloads (
                     id, url, final_url, filename, dest_path, total_size, downloaded, status,
@@ -1564,7 +1587,7 @@ impl Store {
                     d.id,
                     d.url,
                     final_url,
-                    d.filename,
+                    safe_filename,
                     d.dest_path,
                     d.total_size.map(to_i64).transpose()?,
                     to_i64(d.downloaded)?,
@@ -1588,17 +1611,32 @@ impl Store {
 }
 
 fn is_safe_import_setting_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    !lower.contains("command")
-        && !lower.contains("hook")
-        && !lower.contains("token")
-        && !lower.contains("cookie")
-        && !lower.contains("password")
-        && !lower.contains("secret")
-        && !lower.contains("tool_path")
-        && !lower.contains("ffmpeg_path")
-        && !lower.contains("ytdlp_path")
-        && !lower.contains("deno_path")
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "connections"
+            | "max_concurrent"
+            | "notify_on_complete"
+            | "speed_limit_bps"
+            | "speed_limit_mode"
+            | "http1_only"
+            | "read_timeout_secs"
+            | "memory_budget_mb"
+            | "min_capture_size_kb"
+            | "capture_enabled"
+            | "hold_to_capture"
+            | "excluded_sites"
+            | "keep_awake"
+            | "apply_server_timestamp"
+            | "defender_scan_on_complete"
+            | "duplicate_strategy"
+            | "theme_mode"
+            | "accent_color"
+            | "mica_enabled"
+            | "language"
+            | "user_agent"
+            | "check_updates_on_start"
+            | "window_state_json"
+    )
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, EngineError> {
@@ -2005,13 +2043,15 @@ mod tests {
 
         store.save_setting_raw("custom_command", "evil.exe").unwrap();
         store.save_setting_raw("download_dir", "C:\\DL").unwrap();
+        store.save_setting_raw("theme_mode", "dark").unwrap();
         let snap = store.export_snapshot_json().unwrap();
         let store2 = Store::open(&tmp.path().join("app2.db")).unwrap();
         store2.import_snapshot_json(&snap).unwrap();
         assert!(store2.load_setting_raw("custom_command").unwrap().is_none());
+        assert!(store2.load_setting_raw("download_dir").unwrap().is_none());
         assert_eq!(
-            store2.load_setting_raw("download_dir").unwrap().as_deref(),
-            Some("C:\\DL")
+            store2.load_setting_raw("theme_mode").unwrap().as_deref(),
+            Some("dark")
         );
     }
 

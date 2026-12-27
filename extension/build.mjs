@@ -285,6 +285,9 @@ function firefoxManifest() {
         all_frames: true,
       },
     ],
+    content_security_policy: {
+      extension_pages: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';",
+    },
     action: {
       default_title: "My Download Manager",
       default_popup: "popup.html",
@@ -345,6 +348,9 @@ function chromiumManifest({ includeKey = true } = {}) {
         all_frames: true,
       },
     ],
+    content_security_policy: {
+      extension_pages: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';",
+    },
     action: {
       default_title: "My Download Manager",
       default_popup: "popup.html",

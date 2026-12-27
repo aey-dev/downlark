@@ -223,6 +223,28 @@ fn is_ipv6_loopback(ip: Ipv6Addr) -> bool {
     false
 }
 
+fn is_private_or_cgnat_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => {
+            let oct = ip.octets();
+            ip.is_private() || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+        }
+        Some(Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                let oct = v4.octets();
+                return v4.is_private() || (oct[0] == 100 && (oct[1] & 0xc0) == 64);
+            }
+            // fc00::/7 Unique Local Address
+            (ip.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Some(Host::Domain(d)) => {
+            let norm = normalize_host(d);
+            norm.ends_with(".local") || norm.ends_with(".internal")
+        }
+        None => false,
+    }
+}
+
 fn is_link_local_or_unspecified(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_link_local() || ip.is_unspecified(),
@@ -249,6 +271,7 @@ fn is_link_local_or_unspecified(url: &Url) -> bool {
 /// - Rejects non-`http`/`https` schemes and invalid URLs.
 /// - Always rejects link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata, and unspecified addresses.
 /// - Allows loopback redirects only when the user explicitly entered a loopback `initial_url`.
+/// - Allows private/CGNAT redirects only when the user explicitly entered a private/CGNAT or loopback `initial_url`.
 pub fn is_ssrf_redirect_blocked(initial_url: &str, target_url: &str) -> bool {
     let (Ok(init), Ok(target)) = (Url::parse(initial_url), Url::parse(target_url)) else {
         return true;
@@ -260,6 +283,12 @@ pub fn is_ssrf_redirect_blocked(initial_url: &str, target_url: &str) -> bool {
         return true;
     }
     if is_loopback_host(&target) && !is_loopback_host(&init) {
+        return true;
+    }
+    if is_private_or_cgnat_host(&target)
+        && !is_private_or_cgnat_host(&init)
+        && !is_loopback_host(&init)
+    {
         return true;
     }
     false
@@ -444,6 +473,25 @@ mod tests {
             "http://127.0.0.1:9000/a",
             "http://127.0.0.1:9000/b"
         ));
+        let ip_10 = format!("http://{}.{}.{}.{}/internal", 10, 0, 0, 1);
+        let ip_172 = format!("http://{}.{}.{}.{}/internal", 172, 16, 5, 4);
+        let ip_192_1 = format!("http://{}.{}.{}.{}/router", 192, 168, 1, 1);
+        let ip_192_10 = format!("http://{}.{}.{}.{}/a", 192, 168, 1, 10);
+        let ip_192_20 = format!("http://{}.{}.{}.{}/b", 192, 168, 1, 20);
+        let ip_mapped = format!("http://[::ffff:{}.{}.{}.{}]/mapped", 192, 168, 1, 1);
+        assert!(is_ssrf_redirect_blocked("https://example.com/dl", &ip_10));
+        assert!(is_ssrf_redirect_blocked("https://example.com/dl", &ip_172));
+        assert!(is_ssrf_redirect_blocked("https://example.com/dl", &ip_192_1));
+        assert!(is_ssrf_redirect_blocked(
+            "https://example.com/dl",
+            "http://100.64.0.1/cgnat"
+        ));
+        assert!(is_ssrf_redirect_blocked(
+            "https://example.com/dl",
+            "http://[fd00::1]/ula"
+        ));
+        assert!(is_ssrf_redirect_blocked("https://example.com/dl", &ip_mapped));
+        assert!(!is_ssrf_redirect_blocked(&ip_192_10, &ip_192_20));
     }
 
     #[test]

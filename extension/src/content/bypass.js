@@ -52,6 +52,7 @@
   }
 
   function report(event) {
+    if (!event || !event.isTrusted) return;
     const url = findLinkFromEvent(event);
     altDown = Boolean(event.altKey);
     sendBypass(url, {
@@ -63,6 +64,7 @@
   }
 
   function onKeyDown(event) {
+    if (!event || !event.isTrusted) return;
     if (event.key === "Alt") {
       altDown = true;
       return;

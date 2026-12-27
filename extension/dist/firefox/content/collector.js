@@ -666,13 +666,17 @@ function resolveHttpUrl(raw) {
   }
 }
 
+const MAX_COLLECTED_ITEMS = 5000;
+const MAX_QUERY_DEPTH = 2;
+
 async function collectPageLinks() {
   const seen = new Set();
   const items = [];
   const roots = [document.body || document.documentElement];
   let sliceStart = performance.now();
 
-  const add = (rawUrl, source, label = "") => {
+  const add = (rawUrl, source, label = "", depth = 0) => {
+    if (items.length >= MAX_COLLECTED_ITEMS) return;
     const url = resolveHttpUrl(rawUrl);
     if (!url || seen.has(url)) return;
     seen.add(url);
@@ -687,12 +691,13 @@ async function collectPageLinks() {
       preselect,
       referrer: location.href,
     });
+    if (depth >= MAX_QUERY_DEPTH || items.length >= MAX_COLLECTED_ITEMS) return;
     try {
       const parsed = new URL(url);
       for (const key of QUERY_KEYS) {
         const param = parsed.searchParams.get(key);
         if (param && /^https?:\/\//i.test(param)) {
-          add(param, `${source}:query`);
+          add(param, `${source}:query`, "", depth + 1);
         }
       }
     } catch {
@@ -748,6 +753,11 @@ async function collectPageLinks() {
 
         const sr = getShadowRootSafe(el);
         if (sr) roots.push(sr);
+      }
+
+      if (items.length >= MAX_COLLECTED_ITEMS) {
+        roots.length = 0;
+        break;
       }
 
       if (performance.now() - sliceStart >= YIELD_MS) {

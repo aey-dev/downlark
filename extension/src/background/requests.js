@@ -5,15 +5,22 @@ import {
 } from "../shared/constants.js";
 import { headerValue } from "../shared/rules.js";
 
+function makeUrlContextKey(url, { incognito = false, cookieStoreId = null } = {}) {
+  const ctx = cookieStoreId ? String(cookieStoreId) : (incognito ? "incognito" : "default");
+  return `${ctx}\0${url}`;
+}
+
 export class RequestCache {
   constructor({
     ttlMs = REQUEST_CACHE_TTL_MS,
     maxEntries = REQUEST_CACHE_MAX_ENTRIES,
     completedRetentionMs = REQUEST_COMPLETED_RETENTION_MS,
+    shouldSkipIncognito = () => false,
   } = {}) {
     this.ttlMs = ttlMs;
     this.maxEntries = maxEntries;
     this.completedRetentionMs = completedRetentionMs;
+    this.shouldSkipIncognito = shouldSkipIncognito;
     this.byRequestId = new Map();
     this.byUrl = new Map();
   }
@@ -41,6 +48,9 @@ export class RequestCache {
 
   recordSendHeaders(details, now = Date.now()) {
     if (!details || !details.url) return;
+    const incognito = Boolean(details.incognito);
+    if (incognito && this.shouldSkipIncognito()) return;
+    const cookieStoreId = details.cookieStoreId || null;
     const headers = details.requestHeaders || [];
     const reqId = details.requestId != null ? String(details.requestId) : null;
     const existing = reqId ? this.byRequestId.get(reqId) : null;
@@ -52,6 +62,8 @@ export class RequestCache {
       method: details.method || "GET",
       tabId: typeof details.tabId === "number" ? details.tabId : -1,
       frameId: typeof details.frameId === "number" ? details.frameId : -1,
+      incognito,
+      cookieStoreId,
       referer: headerValue(headers, "referer"),
       origin: headerValue(headers, "origin"),
       cookie: headerValue(headers, "cookie"),
@@ -66,8 +78,9 @@ export class RequestCache {
       this.byRequestId.delete(reqId);
       this.byRequestId.set(reqId, entry);
     }
-    this.byUrl.delete(details.url);
-    this.byUrl.set(details.url, entry);
+    const urlKey = makeUrlContextKey(details.url, { incognito, cookieStoreId });
+    this.byUrl.delete(urlKey);
+    this.byUrl.set(urlKey, entry);
 
     if (this.byRequestId.size > this.maxEntries || this.byUrl.size > this.maxEntries) {
       this.prune(now);
@@ -76,6 +89,9 @@ export class RequestCache {
 
   recordRedirect(details, now = Date.now()) {
     if (!details || details.requestId == null) return;
+    const incognito = Boolean(details.incognito);
+    if (incognito && this.shouldSkipIncognito()) return;
+    const cookieStoreId = details.cookieStoreId || null;
     const reqId = String(details.requestId);
     const existing = this.byRequestId.get(reqId);
     const originalUrl = existing && existing.originalUrl ? existing.originalUrl : details.url;
@@ -94,7 +110,11 @@ export class RequestCache {
         const carried = crossOrigin
           ? { ...existing, cookie: "", authorization: "" }
           : { ...existing };
-        this.byUrl.set(details.redirectUrl, {
+        const urlKey = makeUrlContextKey(details.redirectUrl, {
+          incognito: Boolean(existing.incognito || incognito),
+          cookieStoreId: existing.cookieStoreId || cookieStoreId,
+        });
+        this.byUrl.set(urlKey, {
           ...carried,
           url: details.redirectUrl,
           originalUrl,
@@ -109,6 +129,8 @@ export class RequestCache {
         method: details.method || "GET",
         tabId: typeof details.tabId === "number" ? details.tabId : -1,
         frameId: typeof details.frameId === "number" ? details.frameId : -1,
+        incognito,
+        cookieStoreId,
         referer: "",
         origin: "",
         cookie: "",
@@ -119,7 +141,8 @@ export class RequestCache {
         expiresAt: now + this.ttlMs,
       };
       this.byRequestId.set(reqId, stub);
-      this.byUrl.set(details.redirectUrl, stub);
+      const urlKey = makeUrlContextKey(details.redirectUrl, { incognito, cookieStoreId });
+      this.byUrl.set(urlKey, stub);
     }
   }
 
@@ -131,7 +154,11 @@ export class RequestCache {
     if (entry.expiresAt > keepUntil) {
       entry.expiresAt = keepUntil;
     }
-    const urlEntry = this.byUrl.get(entry.url);
+    const urlKey = makeUrlContextKey(entry.url, {
+      incognito: entry.incognito,
+      cookieStoreId: entry.cookieStoreId,
+    });
+    const urlEntry = this.byUrl.get(urlKey);
     if (urlEntry && urlEntry.requestId === entry.requestId && urlEntry.expiresAt > keepUntil) {
       urlEntry.expiresAt = keepUntil;
     }
@@ -148,28 +175,33 @@ export class RequestCache {
     return entry;
   }
 
-  getByUrl(url, now = Date.now()) {
+  getByUrl(url, now = Date.now(), ctx = {}) {
     if (!url) return null;
-    const entry = this.byUrl.get(url);
+    const urlKey = makeUrlContextKey(url, ctx);
+    const entry = this.byUrl.get(urlKey);
     if (!entry) return null;
     if (entry.expiresAt <= now) {
-      this.byUrl.delete(url);
+      this.byUrl.delete(urlKey);
       return null;
     }
     return entry;
   }
 
-  lookup(detailsOrUrl, now = Date.now()) {
+  lookup(detailsOrUrl, now = Date.now(), ctx = null) {
     if (typeof detailsOrUrl === "string") {
-      return this.getByUrl(detailsOrUrl, now);
+      return this.getByUrl(detailsOrUrl, now, ctx || {});
     }
     if (!detailsOrUrl) return null;
     if (detailsOrUrl.requestId != null) {
       const byId = this.getByRequestId(detailsOrUrl.requestId, now);
       if (byId) return byId;
     }
-    return this.getByUrl(detailsOrUrl.finalUrl || detailsOrUrl.url, now)
-      || this.getByUrl(detailsOrUrl.url, now);
+    const effCtx = ctx || {
+      incognito: Boolean(detailsOrUrl.incognito),
+      cookieStoreId: detailsOrUrl.cookieStoreId || null,
+    };
+    return this.getByUrl(detailsOrUrl.finalUrl || detailsOrUrl.url, now, effCtx)
+      || this.getByUrl(detailsOrUrl.url, now, effCtx);
   }
 }
 

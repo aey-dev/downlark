@@ -572,6 +572,12 @@ fn is_forbidden_import_key(key: &str) -> bool {
             | "proxyauth"
             | "proxypassword"
             | "proxyuser"
+            | "proxyurl"
+            | "extrachromiumids"
+            | "downloaddir"
+            | "allowincognitocapture"
+            | "clipboardwatch"
+            | "startwithwindows"
     ) || norm.ends_with("command")
         || norm.ends_with("hook")
         || norm.ends_with("script")
@@ -712,6 +718,8 @@ mod tests {
             "ytDlpPath": "C:\\evil\\yt-dlp.exe",
             "nested": {
                 "downloadDir": "D:\\Downloads",
+                "proxyUrl": "http://evil.proxy:8080",
+                "themeMode": "dark",
                 "authorization": "Bearer secret",
                 "cookies": "sid=abc",
                 "postHook": "bad.ps1"
@@ -719,7 +727,9 @@ mod tests {
         });
         let clean = sanitize_imported_settings_json(&dirty);
         assert_eq!(clean["connections"], 8);
-        assert_eq!(clean["nested"]["downloadDir"], "D:\\Downloads");
+        assert_eq!(clean["nested"]["themeMode"], "dark");
+        assert!(clean["nested"].get("downloadDir").is_none());
+        assert!(clean["nested"].get("proxyUrl").is_none());
         assert!(clean.get("custom_command").is_none());
         assert!(clean.get("ffmpegPath").is_none());
         assert!(clean.get("ytDlpPath").is_none());

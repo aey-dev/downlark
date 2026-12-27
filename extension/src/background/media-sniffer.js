@@ -141,7 +141,7 @@ export class MediaSniffer {
     if (!this.sessionStorage || typeof this.sessionStorage.set !== "function") return;
     const serialized = {};
     for (const [tabId, bucket] of this.tabs) {
-      if (bucket.media.size === 0) continue;
+      if (bucket.incognito || bucket.media.size === 0) continue;
       serialized[String(tabId)] = Array.from(bucket.media.values()).slice(-50).map((m) => ({
         url: m.url,
         filename: m.filename,
@@ -194,15 +194,18 @@ export class MediaSniffer {
     }
   }
 
-  ensureTab(tabId) {
+  ensureTab(tabId, incognito = false) {
     let bucket = this.tabs.get(tabId);
     if (!bucket) {
       bucket = {
         media: new Map(),
         subtitles: new Map(),
         subtitleBytes: 0,
+        incognito: Boolean(incognito),
       };
       this.tabs.set(tabId, bucket);
+    } else if (incognito) {
+      bucket.incognito = true;
     }
     return bucket;
   }
@@ -245,11 +248,20 @@ export class MediaSniffer {
     this.clearTabFilter.forget(tabId);
   }
 
-  recordPlaylistBody(tabId, url, body) {
-    if (!this.playlists.set(tabId, url, body)) return false;
+  recordPlaylistBody(tabId, url, body, { requireObserved = false } = {}) {
     const key = PlaylistCache.makeKey(tabId, url);
-    let heldMeta = null;
     const held = this.heldTimers.get(key);
+    const bucketExisting = this.tabs.get(tabId)?.media.get(url);
+    if (requireObserved && !held && !bucketExisting) {
+      // Reject forged MAIN-world mdm-hls-body events for URLs never seen by webRequest.
+      return false;
+    }
+    if (requireObserved && this.playlists.get(tabId, url)) {
+      // Never overwrite an already-captured playlist body from an untrusted MAIN-world event.
+      return false;
+    }
+    if (!this.playlists.set(tabId, url, body)) return false;
+    let heldMeta = null;
     if (held) {
       clearTimeout(held.timer);
       heldMeta = held.entry || null;
@@ -260,7 +272,6 @@ export class MediaSniffer {
     const existing = bucket.media.get(url);
     if (existing) {
       existing.hasManifest = true;
-      existing.manifestBody = body;
       if (quality) existing.qualityLabel = quality;
       if (!existing.referrer && heldMeta && heldMeta.referrer) existing.referrer = heldMeta.referrer;
       if (!existing.fileSize && heldMeta && heldMeta.fileSize) existing.fileSize = heldMeta.fileSize;
@@ -274,11 +285,15 @@ export class MediaSniffer {
         fileSize: (heldMeta && heldMeta.fileSize) || null,
         qualityLabel: quality,
         hasManifest: true,
-        manifestBody: body,
+        manifestBody: null,
         referrer: (heldMeta && heldMeta.referrer) || "",
         detectedAt: (heldMeta && heldMeta.detectedAt) || Date.now(),
         updatedAt: Date.now(),
       });
+      if (bucket.media.size > 100) {
+        const oldest = bucket.media.keys().next().value;
+        bucket.media.delete(oldest);
+      }
     }
     this.notifyChange(tabId);
     return true;
@@ -288,11 +303,24 @@ export class MediaSniffer {
     if (typeof tabId !== "number" || tabId < 0 || !track) return false;
     const bucket = this.ensureTab(tabId);
     const vtt = typeof track.vtt === "string" ? track.vtt : null;
-    const url = typeof track.url === "string" && track.url ? track.url : null;
+    let url = null;
+    if (typeof track.url === "string" && track.url.trim()) {
+      const candidate = track.url.trim().slice(0, 2048);
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          url = parsed.href;
+        }
+      } catch {
+        return false;
+      }
+    }
     if (!vtt && !url) return false;
 
-    const bytes = vtt ? utf8ByteLen(vtt) : 0;
-    const key = url || `${track.lang || ""}|${track.label || ""}|${vtt ? vtt.slice(0, 64) : ""}`;
+    const label = String(track.label || track.lang || "Subtitle").slice(0, 256);
+    const lang = String(track.lang || "").slice(0, 32);
+    const bytes = utf8ByteLen(vtt || "") + utf8ByteLen(label) + utf8ByteLen(lang) + utf8ByteLen(url || "");
+    const key = url || `${lang}|${label}|${vtt ? vtt.slice(0, 64) : ""}`;
     const existing = bucket.subtitles.get(key);
 
     if (!existing && bucket.subtitles.size >= MAX_TRACKS_PER_TAB) return false;
@@ -301,8 +329,8 @@ export class MediaSniffer {
 
     bucket.subtitleBytes += delta;
     bucket.subtitles.set(key, {
-      label: String(track.label || track.lang || "Subtitle"),
-      lang: String(track.lang || ""),
+      label,
+      lang,
       url,
       vtt,
       bytes,
@@ -355,11 +383,10 @@ export class MediaSniffer {
     };
 
     const commit = () => {
-      const bucket = this.ensureTab(details.tabId);
+      const bucket = this.ensureTab(details.tabId, Boolean(details.incognito));
       const prev = bucket.media.get(details.url);
       if (prev) {
-        if (prev.manifestBody && !entry.manifestBody) {
-          entry.manifestBody = prev.manifestBody;
+        if (prev.hasManifest && !entry.hasManifest) {
           entry.hasManifest = true;
         }
         if (!entry.referrer && prev.referrer) entry.referrer = prev.referrer;
@@ -490,7 +517,7 @@ export class MediaSniffer {
       }))
       : [];
     return {
-      manifestBody: cachedManifest || (entry && entry.manifestBody) || undefined,
+      manifestBody: cachedManifest || undefined,
       mediaKind: entry ? entry.mediaKind : mediaKindFor(url, ""),
       referrer: entry ? entry.referrer : "",
       subtitles,

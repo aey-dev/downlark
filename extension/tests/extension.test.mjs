@@ -321,7 +321,7 @@ describe("cookies: RFC 6265, CHIPS merge, incognito isolation, SameSite=Strict",
     assert.equal(called, false);
   });
 
-  it("gatherCookiesForDownload supports Firefox FPI firstPartyDomain:null fallback", async () => {
+  it("gatherCookiesForDownload supports Firefox FPI scoped firstPartyDomain fallback", async () => {
     const seenQueries = [];
     const cookiesApi = {
       async getAllCookieStores() {
@@ -341,7 +341,8 @@ describe("cookies: RFC 6265, CHIPS merge, incognito isolation, SameSite=Strict",
       initiatorUrl: "https://files.example.com/page",
     });
     assert.equal(res.cookies, "auth=fpi_ok");
-    assert.equal(seenQueries.some((q) => q.firstPartyDomain === null), true);
+    assert.equal(seenQueries.some((q) => q.firstPartyDomain === "example.com"), true);
+    assert.equal(seenQueries.some((q) => q.firstPartyDomain === null), false);
   });
 });
 
@@ -709,5 +710,31 @@ describe("v0.3.0 helpers: i18n, 206 MP4 rule, link classification, cross-origin 
     assert.ok(entry);
     assert.equal(entry.cookie, "");
     assert.equal(entry.authorization, "");
+  });
+
+  it("isolates RequestCache by incognito/cookieStoreId and blocks spoofed HLS/subtitle inputs", () => {
+    const cache = new RequestCache({ shouldSkipIncognito: () => true });
+    cache.recordSendHeaders({
+      requestId: "r-norm",
+      url: "https://same.example/file.zip",
+      incognito: false,
+      cookieStoreId: "firefox-default",
+      requestHeaders: [{ name: "Cookie", value: "sid=normal" }],
+    });
+    // Incognito skipped when allowIncognito is false.
+    cache.recordSendHeaders({
+      requestId: "r-incog",
+      url: "https://same.example/file.zip",
+      incognito: true,
+      cookieStoreId: "firefox-private",
+      requestHeaders: [{ name: "Cookie", value: "sid=private" }],
+    });
+    assert.equal(cache.getByUrl("https://same.example/file.zip", Date.now(), { incognito: true, cookieStoreId: "firefox-private" }), null);
+    assert.equal(cache.getByUrl("https://same.example/file.zip", Date.now(), { incognito: false, cookieStoreId: "firefox-container-2" }), null);
+    assert.equal(cache.getByUrl("https://same.example/file.zip", Date.now(), { incognito: false, cookieStoreId: "firefox-default" })?.cookie, "sid=normal");
+
+    const sniffer = new MediaSniffer();
+    assert.equal(sniffer.recordPlaylistBody(1, "https://evil.example/forged.m3u8", "#EXTM3U\nhttp://127.0.0.1/\n", { requireObserved: true }), false);
+    assert.equal(sniffer.recordSubtitle(1, { label: "bad", lang: "en", url: "javascript:alert(1)" }), false);
   });
 });

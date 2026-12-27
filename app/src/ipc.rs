@@ -475,16 +475,23 @@ async fn run_pipe_server(
     on_show: Arc<dyn Fn() + Send + Sync>,
     state: Arc<IpcState>,
 ) -> io::Result<()> {
+    const MAX_CONCURRENT_PIPE_CLIENTS: usize = 64;
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PIPE_CLIENTS));
     // Pre-create the next instance before spawning client handling to eliminate ERROR_PIPE_BUSY gaps.
     let mut server = create_pipe_instance(true)?;
     loop {
         server.connect().await?;
         let next_server = create_pipe_instance(false)?;
         let current = std::mem::replace(&mut server, next_server);
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            drop(current);
+            continue;
+        };
         let manager = manager.clone();
         let on_show = on_show.clone();
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_client(current, manager, on_show, state).await {
                 eprintln!("pipe client error: {err}");
             }
@@ -508,7 +515,10 @@ async fn handle_client(
     on_show: Arc<dyn Fn() + Send + Sync>,
     state: Arc<IpcState>,
 ) -> io::Result<()> {
-    let payload = read_frame(&mut server).await?;
+    const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+    let payload = tokio::time::timeout(IPC_IO_TIMEOUT, read_frame(&mut server))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ipc read timeout"))??;
     let req_id = serde_json::from_slice::<Value>(&payload)
         .ok()
         .and_then(|v| v.get("requestId").and_then(Value::as_str).map(str::to_string));
@@ -523,8 +533,10 @@ async fn handle_client(
 
     let bytes = serde_json::to_vec(&reply_val)
         .unwrap_or_else(|_| br#"{"ok":false,"accepted":false}"#.to_vec());
-    write_frame(&mut server, &bytes).await?;
-    server.flush().await?;
+    tokio::time::timeout(IPC_IO_TIMEOUT, write_frame(&mut server, &bytes))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ipc write timeout"))??;
+    let _ = tokio::time::timeout(IPC_IO_TIMEOUT, server.flush()).await;
     Ok(())
 }
 
@@ -586,7 +598,9 @@ async fn process_payload(
             if !is_http_url(&capture.url) {
                 return IpcReply::rejected(RejectReason::UnsupportedUrl, "Desteklenmeyen URL");
             }
-            let req = capture_to_request(capture, &state.playlists);
+            let mut req = capture_to_request(capture, &state.playlists);
+            // Browser captures must obey app download/category rules rather than caller-supplied paths.
+            req.dest_dir = None;
             match manager.enqueue_fast(req).await {
                 Ok(view) => IpcReply::ok_accepted(Some(view.id)),
                 Err(err) => IpcReply::err(err.to_string()),
@@ -623,6 +637,12 @@ async fn process_payload(
                 "open" => {
                     if let Ok(Some(rec)) = manager.store.lock().get_download(&id) {
                         if rec.status == "completed" {
+                            if crate::platform::is_executable_extension(&rec.dest_path) {
+                                return IpcReply::rejected(
+                                    RejectReason::InvalidMessage,
+                                    "Çalıştırılabilir dosyalar uygulama içinden onaylanarak açılmalıdır",
+                                );
+                            }
                             crate::platform::open_path(&rec.dest_path);
                         }
                     }
@@ -701,7 +721,9 @@ async fn process_payload(
                 return IpcReply::rejected(RejectReason::Duplicate, "Aynı indirme zaten eklendi");
             }
 
-            let req = capture_to_request(capture, &state.playlists);
+            let mut req = capture_to_request(capture, &state.playlists);
+            // Browser captures must obey app download/category rules rather than caller-supplied paths.
+            req.dest_dir = None;
             match manager.enqueue_fast(req).await {
                 Ok(view) => IpcReply::ok_accepted(Some(view.id)),
                 Err(err) => IpcReply::err(err.to_string()),
@@ -725,7 +747,10 @@ async fn process_payload(
             let reqs: Vec<DownloadRequest> = items
                 .into_iter()
                 .filter(|item| validate_capture_rules(item, &rules, now_ms).is_ok())
-                .map(|item| capture_to_request(item, &state.playlists))
+                .map(|mut item| {
+                    item.dest_dir = None;
+                    capture_to_request(item, &state.playlists)
+                })
                 .collect();
             let rejected = total_items.saturating_sub(reqs.len());
 
@@ -757,8 +782,15 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<V
             "invalid frame length",
         ));
     }
-    let mut payload = vec![0u8; len as usize];
-    reader.read_exact(&mut payload).await?;
+    let expected = len as usize;
+    let mut payload = Vec::with_capacity(expected.min(64 * 1024));
+    reader.take(expected as u64).read_to_end(&mut payload).await?;
+    if payload.len() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated ipc frame",
+        ));
+    }
     Ok(payload)
 }
 

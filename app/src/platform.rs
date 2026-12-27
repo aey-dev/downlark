@@ -838,6 +838,23 @@ pub fn is_executable_extension(path: &str) -> bool {
     EXECUTABLE_EXTENSIONS.contains(&lower.as_str())
 }
 
+pub fn open_http_url(url: &str) {
+    let trimmed = url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
+    open_path(parsed.as_str());
+}
+
+#[cfg(windows)]
+fn system32_exe(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    std::path::PathBuf::from(root).join("System32").join(name)
+}
+
 pub fn open_path(path: &str) {
     if path.is_empty() {
         return;
@@ -1330,7 +1347,7 @@ fn suspend_system(hibernate: bool, force: bool) -> io::Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let hib_flag = if hibernate { "1" } else { "0" };
         let force_flag = if force { "1" } else { "0" };
-        let status = std::process::Command::new("rundll32.exe")
+        let status = std::process::Command::new(system32_exe("rundll32.exe"))
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "powrprof.dll,SetSuspendState",
@@ -1380,7 +1397,7 @@ fn lock_workstation() -> io::Result<()> {
 fn schedule_shutdown(force: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("shutdown");
+        let mut cmd = std::process::Command::new(system32_exe("shutdown.exe"));
         cmd.args(["/s", "/t", "60"]);
         if force {
             cmd.arg("/f");
@@ -1405,7 +1422,7 @@ fn schedule_shutdown(force: bool) -> io::Result<()> {
 pub fn cancel_pending_shutdown() -> io::Result<()> {
     #[cfg(windows)]
     {
-        let status = std::process::Command::new("shutdown").arg("/a").status()?;
+        let status = std::process::Command::new(system32_exe("shutdown.exe")).arg("/a").status()?;
         // 1116 = ERROR_NO_SHUTDOWN_IN_PROGRESS
         if status.success() || status.code() == Some(1116) {
             Ok(())

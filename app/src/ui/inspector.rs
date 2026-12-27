@@ -403,7 +403,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                                     .clicked()
                                     {
                                         let target_url = item.source_url.as_deref().unwrap_or(&item.url);
-                                        crate::platform::open_path(target_url);
+                                        crate::platform::open_http_url(target_url);
                                     }
                                 } else if secondary_button(
                                     ui,

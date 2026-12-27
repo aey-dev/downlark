@@ -7,6 +7,15 @@ use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
 const COPY_BUF_SIZE: usize = 256 * 1024;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+const MAX_DECODED_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DECODED_CEIL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_DECODED_RATIO: u64 = 100;
+
+fn max_decoded_bytes(src_len: u64) -> u64 {
+    src_len
+        .saturating_mul(MAX_DECODED_RATIO)
+        .clamp(MAX_DECODED_FLOOR_BYTES, MAX_DECODED_CEIL_BYTES)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentEnc {
@@ -77,6 +86,7 @@ pub fn decode_file_if_needed(
 
     let decoded_path = decoded_sibling_path(src);
     let src_len = fs::metadata(src)?.len();
+    let max_out = max_decoded_bytes(src_len);
 
     match enc {
         ContentEnc::Gzip => {
@@ -94,7 +104,7 @@ pub fn decode_file_if_needed(
 
             let file = File::open(src)?;
             let mut decoder = MultiGzDecoder::new(file);
-            match stream_decode_to(&mut decoder, &decoded_path, cancel) {
+            match stream_decode_to(&mut decoder, &decoded_path, cancel, max_out) {
                 Ok(Some(bytes_written)) => Ok(DecodeOutcome::Decoded {
                     path: decoded_path,
                     bytes_written,
@@ -114,7 +124,7 @@ pub fn decode_file_if_needed(
             {
                 let file = File::open(src)?;
                 let mut zdec = ZlibDecoder::new(file);
-                match stream_decode_to(&mut zdec, &decoded_path, cancel) {
+                match stream_decode_to(&mut zdec, &decoded_path, cancel, max_out) {
                     Ok(None) => {
                         let _ = fs::remove_file(&decoded_path);
                         return Ok(DecodeOutcome::Cancelled);
@@ -129,6 +139,10 @@ pub fn decode_file_if_needed(
                         // Trailing bytes: treat as ambiguous deflate and fall back below.
                         let _ = fs::remove_file(&decoded_path);
                     }
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        let _ = fs::remove_file(&decoded_path);
+                        return Err(err);
+                    }
                     Err(_) => {
                         let _ = fs::remove_file(&decoded_path);
                     }
@@ -139,7 +153,7 @@ pub fn decode_file_if_needed(
             {
                 let file = File::open(src)?;
                 let mut rdec = DeflateDecoder::new(file);
-                match stream_decode_to(&mut rdec, &decoded_path, cancel) {
+                match stream_decode_to(&mut rdec, &decoded_path, cancel, max_out) {
                     Ok(None) => {
                         let _ = fs::remove_file(&decoded_path);
                         Ok(DecodeOutcome::Cancelled)
@@ -154,6 +168,10 @@ pub fn decode_file_if_needed(
                             let _ = fs::remove_file(&decoded_path);
                             Ok(DecodeOutcome::AsIs)
                         }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        let _ = fs::remove_file(&decoded_path);
+                        Err(err)
                     }
                     Err(_) => {
                         let _ = fs::remove_file(&decoded_path);
@@ -175,6 +193,7 @@ fn stream_decode_to<R: Read>(
     reader: &mut R,
     dest: &Path,
     cancel: &AtomicBool,
+    max_bytes: u64,
 ) -> io::Result<Option<u64>> {
     let mut out = File::create(dest)?;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
@@ -187,8 +206,16 @@ fn stream_decode_to<R: Read>(
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n])?;
         written = written.saturating_add(n as u64);
+        if written > max_bytes {
+            drop(out);
+            let _ = fs::remove_file(dest);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Sıkıştırma bombası sınırı aşıldı",
+            ));
+        }
+        out.write_all(&buf[..n])?;
     }
     out.flush()?;
     Ok(Some(written))
@@ -304,5 +331,25 @@ mod tests {
             DecodeOutcome::AsIs
         );
         let _ = fs::remove_file(&fake_gz);
+    }
+
+    #[test]
+    fn rejects_decompression_bomb_and_cleans_up() {
+        let cancel = AtomicBool::new(false);
+        let src = temp_path("bomb");
+        let dst = temp_path("bomb-out");
+        let zeros = vec![0u8; 64 * 1024];
+        {
+            let mut enc = GzEncoder::new(File::create(&src).unwrap(), Compression::fast());
+            for _ in 0..8 {
+                enc.write_all(&zeros).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        let mut decoder = MultiGzDecoder::new(File::open(&src).unwrap());
+        let err = stream_decode_to(&mut decoder, &dst, &cancel, 128 * 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!dst.exists());
+        let _ = fs::remove_file(&src);
     }
 }

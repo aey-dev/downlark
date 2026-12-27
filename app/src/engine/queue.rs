@@ -1075,6 +1075,40 @@ impl QueueManager {
         );
         if is_proxy {
             self.sensitive_headers.set_proxy_auth(id.to_string(), header);
+            // Also configure proxy auth on reqwest::Client so HTTPS CONNECT tunnels
+            // authenticate to the proxy without leaking Proxy-Authorization inside TLS.
+            let s = self.settings.lock().clone();
+            if let Some(proxy_str) = super::normalize_proxy_url(&s.proxy_url) {
+                if let Ok(proxy) = reqwest::Proxy::all(&proxy_str)
+                    .map(|p| p.basic_auth(username, password))
+                {
+                    let policy = reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() >= 10 {
+                            return attempt.error("Çok fazla yönlendirme");
+                        }
+                        let initial = attempt.previous().first().map(|u| u.as_str()).unwrap_or("");
+                        if super::site::is_ssrf_redirect_blocked(initial, attempt.url().as_str()) {
+                            return attempt.error("Güvenlik nedeniyle yönlendirme engellendi");
+                        }
+                        attempt.follow()
+                    });
+                    let mut builder = reqwest::Client::builder()
+                        .use_native_tls()
+                        .redirect(policy)
+                        .connect_timeout(Duration::from_secs(15))
+                        .read_timeout(Duration::from_secs(s.read_timeout_secs.clamp(5, 600)))
+                        .referer(false)
+                        .tcp_nodelay(true)
+                        .user_agent(super::DEFAULT_USER_AGENT)
+                        .proxy(proxy);
+                    if s.http1_only {
+                        builder = builder.http1_only();
+                    }
+                    if let Ok(rebuilt) = builder.build() {
+                        *self.client.lock() = rebuilt;
+                    }
+                }
+            }
         } else {
             self.sensitive_headers.set(id.to_string(), header);
         }
@@ -1181,18 +1215,34 @@ impl QueueManager {
         url: &str,
         media_kind: Option<&str>,
     ) -> Result<super::media::MediaInspection, EngineError> {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return Err(EngineError::Message("Geçersiz medya adresi".into()));
+        }
         let client = self.client.lock().clone();
-        let resp = client.get(url).send().await?;
-        let text = resp.text().await?;
-        let lower = url.to_ascii_lowercase();
+        let resp = client.get(trimmed).send().await?;
+        let mut bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        use futures_util::StreamExt;
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            if bytes.len().saturating_add(chunk.len()) > super::media::MAX_MANIFEST_BYTES {
+                return Err(EngineError::Message(
+                    super::media::MediaError::TooLarge("Medya bildirimi > 32 MiB").to_string(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let lower = trimmed.to_ascii_lowercase();
         let is_dash = media_kind.is_some_and(|k| k.eq_ignore_ascii_case("dash"))
             || lower.contains(".mpd")
             || text.trim_start().starts_with("<MPD");
         if is_dash {
-            super::media::inspect_dash_manifest(&text, url)
+            super::media::inspect_dash_manifest(&text, trimmed)
                 .map_err(|e| EngineError::Message(e.to_string()))
         } else {
-            super::media::inspect_hls_manifest(&text, url)
+            super::media::inspect_hls_manifest(&text, trimmed)
                 .map_err(|e| EngineError::Message(e.to_string()))
         }
     }

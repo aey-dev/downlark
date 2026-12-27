@@ -135,7 +135,7 @@ function buildPartitionKey(initiatorUrl) {
   }
 }
 
-async function readStoreCookies(cookiesApi, url, { storeId, partitionKey }) {
+async function readStoreCookies(cookiesApi, url, { storeId, partitionKey, initiatorUrl = "" }) {
   if (!cookiesApi || typeof cookiesApi.getAll !== "function" || !url) return [];
   const baseQuery = { url };
   if (storeId) baseQuery.storeId = storeId;
@@ -160,7 +160,15 @@ async function readStoreCookies(cookiesApi, url, { storeId, partitionKey }) {
   try {
     return await attempt(baseQuery);
   } catch {
-    // Firefox First-Party Isolation requires firstPartyDomain: null fallback.
+    // Firefox First-Party Isolation requires firstPartyDomain; scope to initiator registrable site first.
+    const fpd = initiatorUrl ? getRegistrableSite(initiatorUrl) : null;
+    if (fpd) {
+      try {
+        return await attempt({ ...baseQuery, firstPartyDomain: fpd });
+      } catch {
+        // Fall through only if browser rejects scoped domain.
+      }
+    }
     try {
       return await attempt({ ...baseQuery, firstPartyDomain: null });
     } catch {
@@ -198,7 +206,7 @@ export async function gatherCookiesForDownload({
   }
 
   const partitionKey = buildPartitionKey(initiatorUrl);
-  const primaryStore = await readStoreCookies(cookiesApi, url, { storeId, partitionKey });
+  const primaryStore = await readStoreCookies(cookiesApi, url, { storeId, partitionKey, initiatorUrl });
   const primaryFiltered = storeCookiesToAdd(primaryStore, {
     sentHeader,
     initiatorUrl,
@@ -219,7 +227,7 @@ export async function gatherCookiesForDownload({
         originB = "";
       }
       if (originA && originB && originA !== originB) {
-        const finalStore = await readStoreCookies(cookiesApi, finalUrl, { storeId, partitionKey });
+        const finalStore = await readStoreCookies(cookiesApi, finalUrl, { storeId, partitionKey, initiatorUrl: initiatorUrl || url });
         const finalFiltered = storeCookiesToAdd(finalStore, {
           sentHeader: "",
           initiatorUrl: initiatorUrl || url,

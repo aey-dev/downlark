@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use mdm_proto::{
-    caller_allowed, portable, read_frame_sync, write_frame_sync, IpcReply, RejectReason,
-    MAX_IPC_FRAME, MAX_NATIVE_OUT_FRAME, PIPE_NAME,
+    caller_allowed, read_frame_sync, write_frame_sync, IpcReply, RejectReason, MAX_IPC_FRAME,
+    MAX_NATIVE_OUT_FRAME, PIPE_NAME,
 };
 use serde_json::{json, Value};
 
@@ -273,6 +273,7 @@ fn launch_app_debounced() -> Result<(), String> {
 
 fn launch_app() -> Result<(), String> {
     let path = find_app_exe().ok_or_else(|| "Uygulama bulunamadı".to_string())?;
+    let work_dir = path.parent();
 
     #[cfg(windows)]
     {
@@ -287,8 +288,11 @@ fn launch_app() -> Result<(), String> {
         let primary_flags = CREATE_BREAKAWAY_FROM_JOB | base_flags;
 
         let spawn_with_flags = |flags: u32| {
-            Command::new(&path)
-                .arg("--background")
+            let mut cmd = Command::new(&path);
+            if let Some(d) = work_dir {
+                cmd.current_dir(d);
+            }
+            cmd.arg("--background")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -306,8 +310,11 @@ fn launch_app() -> Result<(), String> {
 
     #[cfg(not(windows))]
     {
-        Command::new(&path)
-            .arg("--background")
+        let mut cmd = Command::new(&path);
+        if let Some(d) = work_dir {
+            cmd.current_dir(d);
+        }
+        cmd.arg("--background")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -321,26 +328,8 @@ fn find_app_exe() -> Option<PathBuf> {
     let exe = env::current_exe().ok();
     let dir = exe.as_ref().and_then(|p| p.parent());
 
-    if portable::is_portable() {
-        if let Some(d) = dir {
-            let sibling = d.join("my-download-manager.exe");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
-    }
-
-    if let Ok(custom) = env::var("MDM_APP_EXE") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-
-    // Prefer sibling binary next to mdm-native-host.exe before checking global install dir.
+    // Always prefer the sibling binary next to mdm-native-host.exe first
+    // (both portable and installed builds) to prevent env/PATH hijacking.
     if let Some(d) = dir {
         let sibling = d.join("my-download-manager.exe");
         if sibling.is_file() {
@@ -362,75 +351,89 @@ fn find_app_exe() -> Option<PathBuf> {
         }
     }
 
-    let dir = dir?;
-    let candidates = [
-        dir.join("my-download-manager.exe"),
-        dir.join("My Download Manager.exe"),
-        dir.join("..").join("my-download-manager.exe"),
-        dir.join("target")
-            .join("release")
-            .join("my-download-manager.exe"),
-        dir.join("target")
-            .join("debug")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("target")
-            .join("release")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("target")
-            .join("debug")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("target")
-            .join("release")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("target")
-            .join("debug")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("release")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("debug")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("app")
-            .join("target")
-            .join("release")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("app")
-            .join("target")
-            .join("debug")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("..")
-            .join("app")
-            .join("target")
-            .join("release")
-            .join("my-download-manager.exe"),
-        dir.join("..")
-            .join("..")
-            .join("..")
-            .join("app")
-            .join("target")
-            .join("debug")
-            .join("my-download-manager.exe"),
-    ];
-    candidates.into_iter().find(|path| path.is_file())
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(custom) = env::var("MDM_APP_EXE") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+
+        let dir = dir?;
+        let candidates = [
+            dir.join("..").join("my-download-manager.exe"),
+            dir.join("target")
+                .join("release")
+                .join("my-download-manager.exe"),
+            dir.join("target")
+                .join("debug")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("target")
+                .join("release")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("target")
+                .join("debug")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("target")
+                .join("release")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("target")
+                .join("debug")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("release")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("debug")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("app")
+                .join("target")
+                .join("release")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("app")
+                .join("target")
+                .join("debug")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("..")
+                .join("app")
+                .join("target")
+                .join("release")
+                .join("my-download-manager.exe"),
+            dir.join("..")
+                .join("..")
+                .join("..")
+                .join("app")
+                .join("target")
+                .join("debug")
+                .join("my-download-manager.exe"),
+        ];
+        candidates.into_iter().find(|path| path.is_file())
+    }
+
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 fn error_json(message: impl Into<String>) -> Value {

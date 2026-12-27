@@ -157,8 +157,6 @@ if (-not $NoNativeHost) {
   }
 }
 
-[Environment]::SetEnvironmentVariable("MDM_APP_EXE", $appExe, "User")
-
 # Register AUMID for toast notifications
 $aumidKey = "HKCU:\Software\Classes\AppUserModelId\$AppAumid"
 New-Item -Path $aumidKey -Force | Out-Null
@@ -173,7 +171,8 @@ Set-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value $version
 Set-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "My Download Manager Contributors"
 Set-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $installDir
 Set-ItemProperty -Path $uninstallKey -Name "DisplayIcon" -Value "$appExe,0"
-Set-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$installedUninstall`""
+$psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+Set-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$installedUninstall`""
 Set-ItemProperty -Path $uninstallKey -Name "NoModify" -Type DWord -Value 1
 Set-ItemProperty -Path $uninstallKey -Name "NoRepair" -Type DWord -Value 1
 

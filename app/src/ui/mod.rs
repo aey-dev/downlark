@@ -821,7 +821,7 @@ impl MdmApp {
                     .and_then(|id| self.snapshot.iter().find(|d| d.id == id))
                     .map(|d| d.url.clone())
                 {
-                    platform::open_path(&url);
+                    platform::open_http_url(&url);
                 }
             }
             ErrorAction::None => {}
@@ -857,24 +857,58 @@ impl MdmApp {
     pub fn check_for_updates_async(&mut self) {
         self.update_status = Some(crate::i18n::t(self.lang, "Kontrol ediliyor…", "Checking…").into());
         let tx = self.event_tx.clone();
+        let proxy_url = self.manager.resolve_settings_proxy();
         self.manager.clone().spawn(async move {
-            let client = reqwest::Client::builder()
+            use futures_util::StreamExt;
+            const MAX_UPDATE_BYTES: usize = 256 * 1024;
+            let mut builder = reqwest::Client::builder()
                 .user_agent(format!("MyDownloadManager/{}", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(10))
-                .build();
+                .timeout(Duration::from_secs(10));
+            if let Some(proxy_str) = crate::engine::normalize_proxy_url(&proxy_url) {
+                if let Ok(proxy) = reqwest::Proxy::all(&proxy_str) {
+                    builder = builder.proxy(proxy);
+                }
+            }
+            let client = builder.build();
             let res = match client {
                 Ok(c) => match c.get("https://api.github.com/repos/aey-dev/mdm/releases/latest").send().await {
-                    Ok(r) if r.status().is_success() => match r.text().await {
-                        Ok(txt) => match serde_json::from_str::<serde_json::Value>(&txt) {
-                            Ok(v) => {
-                                let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
-                                let html = v.get("html_url").and_then(|u| u.as_str()).unwrap_or("https://github.com/aey-dev/mdm/releases").to_string();
-                                Ok((tag, html))
+                    Ok(r) if r.status().is_success() => {
+                        let mut bytes = Vec::new();
+                        let mut stream = r.bytes_stream();
+                        let mut err_msg: Option<String> = None;
+                        while let Some(chunk_res) = stream.next().await {
+                            match chunk_res {
+                                Ok(chunk) => {
+                                    if bytes.len().saturating_add(chunk.len()) > MAX_UPDATE_BYTES {
+                                        err_msg = Some("Response too large".to_string());
+                                        break;
+                                    }
+                                    bytes.extend_from_slice(&chunk);
+                                }
+                                Err(e) => {
+                                    err_msg = Some(e.to_string());
+                                    break;
+                                }
                             }
-                            Err(e) => Err(e.to_string()),
-                        },
-                        Err(e) => Err(e.to_string()),
-                    },
+                        }
+                        if let Some(e) = err_msg {
+                            Err(e)
+                        } else {
+                            match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                Ok(v) => {
+                                    let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                                    let raw_html = v.get("html_url").and_then(|u| u.as_str()).unwrap_or("");
+                                    let html = if raw_html.starts_with("https://github.com/aey-dev/mdm/") {
+                                        raw_html.to_string()
+                                    } else {
+                                        "https://github.com/aey-dev/mdm/releases".to_string()
+                                    };
+                                    Ok((tag, html))
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                    }
                     Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
                     Err(e) => Err(e.to_string()),
                 },

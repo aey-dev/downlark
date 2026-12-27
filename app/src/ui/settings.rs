@@ -1161,7 +1161,7 @@ fn tab_about(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
             )
             .clicked()
             {
-                crate::platform::open_path("https://github.com/aey-dev/mdm/releases");
+                crate::platform::open_http_url("https://github.com/aey-dev/mdm/releases");
             }
         });
         if let Some(ref st) = app.update_status {

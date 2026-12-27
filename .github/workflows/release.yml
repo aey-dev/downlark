@@ -157,7 +157,7 @@ jobs:
             Write-Host "AMO signing secrets not configured; skipping unlisted signing."
             exit 0
           }
-          npx --yes web-ext sign --channel=unlisted --source-dir=extension/dist/firefox --artifacts-dir=extension/dist/signed
+          npx --yes web-ext@8.3.0 sign --channel=unlisted --source-dir=extension/dist/firefox --artifacts-dir=extension/dist/signed
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binaries
