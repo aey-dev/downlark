@@ -634,6 +634,7 @@ pub fn custom_titlebar(
     ui: &mut Ui,
     ctx: &egui::Context,
     p: &ThemePalette,
+    lang: crate::i18n::Lang,
     is_maximized: bool,
     on_minimize: &mut bool,
     on_close_to_tray: &mut bool,
@@ -698,16 +699,26 @@ pub fn custom_titlebar(
         if close_resp.hovered() { Color32::WHITE } else { p.text_secondary },
     );
 
-    if min_resp.on_hover_text("Küçült").clicked() {
+    if min_resp
+        .on_hover_text(crate::i18n::t(lang, "Küçült", "Minimize"))
+        .clicked()
+    {
         *on_minimize = true;
     }
     if max_resp
-        .on_hover_text(if is_maximized { "Önceki boyut" } else { "Ekranı kapla" })
+        .on_hover_text(if is_maximized {
+            crate::i18n::t(lang, "Önceki boyut", "Restore")
+        } else {
+            crate::i18n::t(lang, "Ekranı kapla", "Maximize")
+        })
         .clicked()
     {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
     }
-    if close_resp.on_hover_text("Tepsiye gizle").clicked() {
+    if close_resp
+        .on_hover_text(crate::i18n::t(lang, "Tepsiye gizle", "Hide to tray"))
+        .clicked()
+    {
         *on_close_to_tray = true;
     }
 }
@@ -755,7 +766,12 @@ pub fn handle_frameless_resize(ctx: &egui::Context, is_maximized: bool) {
     }
 }
 
-pub fn draw_toasts(ctx: &egui::Context, toasts: &mut Vec<ToastItem>, p: &ThemePalette) {
+pub fn draw_toasts(
+    ctx: &egui::Context,
+    toasts: &mut Vec<ToastItem>,
+    lang: crate::i18n::Lang,
+    p: &ThemePalette,
+) {
     let now = Instant::now();
     toasts.retain(|t| !t.is_expired(now));
     if toasts.is_empty() {
@@ -805,7 +821,16 @@ pub fn draw_toasts(ctx: &egui::Context, toasts: &mut Vec<ToastItem>, p: &ThemePa
                                 )
                                 .wrap(),
                             );
-                            if icon_button(ui, icons::X, "Kapat", false, 22.0, p).clicked() {
+                            if icon_button(
+                                ui,
+                                icons::X,
+                                crate::i18n::t(lang, "Kapat", "Close"),
+                                false,
+                                22.0,
+                                p,
+                            )
+                            .clicked()
+                            {
                                 dismiss_id = Some(toast.id);
                             }
                         });

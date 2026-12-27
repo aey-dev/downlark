@@ -35,11 +35,11 @@ impl ThemeMode {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label_lang(self, lang: crate::i18n::Lang) -> &'static str {
         match self {
-            Self::System => "Sistem",
-            Self::Light => "Açık",
-            Self::Dark => "Koyu",
+            Self::System => crate::i18n::t(lang, "Sistem", "System"),
+            Self::Light => crate::i18n::t(lang, "Açık", "Light"),
+            Self::Dark => crate::i18n::t(lang, "Koyu", "Dark"),
         }
     }
 
@@ -98,13 +98,13 @@ impl AccentPreset {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label_lang(self, lang: crate::i18n::Lang) -> &'static str {
         match self {
-            Self::Blue => "Mavi",
-            Self::Violet => "Menekşe",
-            Self::Emerald => "Zümrüt",
-            Self::Coral => "Mercan",
-            Self::Amber => "Kehribar",
+            Self::Blue => crate::i18n::t(lang, "Mavi", "Blue"),
+            Self::Violet => crate::i18n::t(lang, "Menekşe", "Violet"),
+            Self::Emerald => crate::i18n::t(lang, "Zümrüt", "Emerald"),
+            Self::Coral => crate::i18n::t(lang, "Mercan", "Coral"),
+            Self::Amber => crate::i18n::t(lang, "Kehribar", "Amber"),
         }
     }
 

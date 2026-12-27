@@ -59,6 +59,7 @@ pub fn format_status_short_lang(status: &str, lang: crate::i18n::Lang) -> &'stat
     }
 }
 
+#[allow(dead_code)]
 pub fn format_power_action(action: &str) -> &'static str {
     format_power_action_lang(action, crate::i18n::Lang::Tr)
 }
@@ -100,6 +101,7 @@ pub fn format_speed(bps: u64) -> String {
 }
 
 /// Formats ETA using crisp TR (`sa`/`dk`/`sn`) or EN (`h`/`m`/`s`) units.
+#[cfg(test)]
 pub fn format_eta(secs: Option<u64>) -> String {
     format_eta_lang(secs, crate::i18n::Lang::Tr)
 }
@@ -145,6 +147,7 @@ pub fn progress_ratio(item: &DownloadView) -> f32 {
     }
 }
 
+#[cfg(test)]
 pub fn percent_text(item: &DownloadView) -> String {
     percent_text_lang(item, crate::i18n::Lang::Tr)
 }
@@ -189,6 +192,7 @@ pub fn size_text(item: &DownloadView) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub fn speed_limit_label(index: i32) -> &'static str {
     speed_limit_label_lang(index, crate::i18n::Lang::Tr)
 }

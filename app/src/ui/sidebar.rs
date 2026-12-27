@@ -67,7 +67,7 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                             .color(p.text_primary),
                     );
                     ui.label(
-                        egui::RichText::new("İndirme Yöneticisi")
+                        egui::RichText::new(crate::i18n::t(app.lang, "İndirme Yöneticisi", "Download Manager"))
                             .size(10.5)
                             .color(p.text_muted),
                     );
@@ -95,7 +95,7 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
             if nav_item(
                 ui,
                 icons::DOWNLOAD_SIMPLE,
-                "İndirmeler",
+                crate::i18n::t(app.lang, "İndirmeler", "Downloads"),
                 active_dl_count,
                 false,
                 matches!(app.nav, NavSection::Downloads),
@@ -108,7 +108,7 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
             if nav_item(
                 ui,
                 icons::CLOCK,
-                "Zamanlayıcı",
+                crate::i18n::t(app.lang, "Zamanlayıcı", "Scheduler"),
                 active_sched_count,
                 false,
                 matches!(app.nav, NavSection::Scheduler),
@@ -130,9 +130,9 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                 .show(ui, |ui| {
                     if section_header(
                         ui,
-                        "KUYRUKLAR",
+                        crate::i18n::t(app.lang, "KUYRUKLAR", "QUEUES"),
                         &mut app.queues_expanded,
-                        "Kuyruk ekle / yönet",
+                        crate::i18n::t(app.lang, "Kuyruk ekle / yönet", "Add / manage queues"),
                         &p,
                     ) {
                         app.queue_modal.open = true;
@@ -150,7 +150,9 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                                 })
                                 .count();
                             let active = matches!(&app.nav, NavSection::Queue(id) if id == &q.id);
-                            if nav_item(ui, icons::QUEUE, &q.name, count, true, active, &p) {
+                            let q_label =
+                                crate::i18n::queue_display_name(app.lang, &q.id, &q.name);
+                            if nav_item(ui, icons::QUEUE, &q_label, count, true, active, &p) {
                                 app.nav = NavSection::Queue(q.id);
                             }
                         }
@@ -160,9 +162,9 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
 
                     if section_header(
                         ui,
-                        "KATEGORİLER",
+                        crate::i18n::t(app.lang, "KATEGORİLER", "CATEGORIES"),
                         &mut app.categories_expanded,
-                        "Kategori ekle / yönet",
+                        crate::i18n::t(app.lang, "Kategori ekle / yönet", "Add / manage categories"),
                         &p,
                     ) {
                         app.category_modal.open = true;
@@ -174,7 +176,7 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
                                 ui.label(
-                                    egui::RichText::new("Henüz kategori yok")
+                                    egui::RichText::new(crate::i18n::t(app.lang, "Henüz kategori yok", "No categories yet"))
                                         .size(11.5)
                                         .color(p.text_muted),
                                 );
@@ -227,9 +229,18 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                     }
 
                     let (theme_icon, theme_tip) = match app.theme_mode {
-                        ThemeMode::System => (icons::MONITOR, "Tema: Sistem (değiştirmek için tıkla)"),
-                        ThemeMode::Light => (icons::SUN, "Tema: Açık (değiştirmek için tıkla)"),
-                        ThemeMode::Dark => (icons::MOON, "Tema: Koyu (değiştirmek için tıkla)"),
+                        ThemeMode::System => (
+                            icons::MONITOR,
+                            crate::i18n::t(app.lang, "Tema: Sistem (değiştirmek için tıkla)", "Theme: System (click to switch)"),
+                        ),
+                        ThemeMode::Light => (
+                            icons::SUN,
+                            crate::i18n::t(app.lang, "Tema: Açık (değiştirmek için tıkla)", "Theme: Light (click to switch)"),
+                        ),
+                        ThemeMode::Dark => (
+                            icons::MOON,
+                            crate::i18n::t(app.lang, "Tema: Koyu (değiştirmek için tıkla)", "Theme: Dark (click to switch)"),
+                        ),
                     };
                     if icon_button(ui, theme_icon, theme_tip, false, 32.0, &p).clicked() {
                         app.cycle_theme_mode();
@@ -285,15 +296,20 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                                         .color(p.text_primary),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    let active_txt = if app.lang.is_en() {
+                                        format!("{active_total} active")
+                                    } else {
+                                        format!("{active_total} aktif")
+                                    };
                                     ui.label(
-                                        egui::RichText::new(format!("{active_total} aktif"))
+                                        egui::RichText::new(active_txt)
                                             .size(11.0)
                                             .color(p.text_muted),
                                     );
                                 });
                             } else {
                                 ui.label(
-                                    egui::RichText::new("Boşta")
+                                    egui::RichText::new(crate::i18n::t(app.lang, "Boşta", "Idle"))
                                         .font(FontId::new(12.0, medium_family()))
                                         .color(p.text_secondary),
                                 );

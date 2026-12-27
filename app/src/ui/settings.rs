@@ -21,14 +21,18 @@ pub fn show_settings(ui: &mut Ui, app: &mut MdmApp) {
         .show(ui, |ui| {
             // Header
             ui.label(
-                egui::RichText::new("Ayarlar")
+                egui::RichText::new(crate::i18n::t(app.lang, "Ayarlar", "Settings"))
                     .font(FontId::new(22.0, bold_family()))
                     .color(p.text_primary),
             );
             ui.label(
-                egui::RichText::new("İndirme davranışı, görünüm, ağ ve tarayıcı tercihlerinizi yönetin.")
-                    .size(12.5)
-                    .color(p.text_secondary),
+                egui::RichText::new(crate::i18n::t(
+                    app.lang,
+                    "İndirme davranışı, görünüm, ağ ve tarayıcı tercihlerinizi yönetin.",
+                    "Manage your download behavior, appearance, network, and browser preferences.",
+                ))
+                .size(12.5)
+                .color(p.text_secondary),
             );
 
             ui.add_space(12.0);
@@ -90,15 +94,33 @@ pub fn show_settings(ui: &mut Ui, app: &mut MdmApp) {
                         ui.horizontal(|ui| {
                             ui.label(icon_rich(icons::INFO, 15.0, p.accent));
                             ui.label(
-                                egui::RichText::new("Kaydedilmemiş değişiklikleriniz var.")
-                                    .font(FontId::new(12.5, semibold_family()))
-                                    .color(p.text_primary),
+                                egui::RichText::new(crate::i18n::t(
+                                    app.lang,
+                                    "Kaydedilmemiş değişiklikleriniz var.",
+                                    "You have unsaved changes.",
+                                ))
+                                .font(FontId::new(12.5, semibold_family()))
+                                .color(p.text_primary),
                             );
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if primary_button(ui, Some(icons::CHECK), "Kaydet", &p).clicked() {
+                                if primary_button(
+                                    ui,
+                                    Some(icons::CHECK),
+                                    crate::i18n::t(app.lang, "Kaydet", "Save"),
+                                    &p,
+                                )
+                                .clicked()
+                                {
                                     app.save_settings_draft();
                                 }
-                                if secondary_button(ui, None, "Vazgeç", &p).clicked() {
+                                if secondary_button(
+                                    ui,
+                                    None,
+                                    crate::i18n::t(app.lang, "Vazgeç", "Discard"),
+                                    &p,
+                                )
+                                .clicked()
+                                {
                                     app.sync_settings_draft();
                                 }
                             });
@@ -110,10 +132,26 @@ pub fn show_settings(ui: &mut Ui, app: &mut MdmApp) {
 
 fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
     card_frame(p).show(ui, |ui| {
-        section_label(ui, "İNDİRME KONUMU & PARÇALAR", p);
+        section_label(
+            ui,
+            crate::i18n::t(
+                app.lang,
+                "İNDİRME KONUMU & PARÇALAR",
+                "DOWNLOAD LOCATION & SEGMENTS",
+            ),
+            p,
+        );
         ui.add_space(6.0);
 
-        ui.label(egui::RichText::new("Varsayılan indirme klasörü").size(12.0).color(p.text_secondary));
+        ui.label(
+            egui::RichText::new(crate::i18n::t(
+                app.lang,
+                "Varsayılan indirme klasörü",
+                "Default download folder",
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
+        );
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 122.0).max(160.0);
             if ui
@@ -122,7 +160,14 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
             {
                 app.settings_draft.dirty = true;
             }
-            if secondary_button(ui, Some(icons::FOLDER), "Klasör seç", p).clicked() {
+            if secondary_button(
+                ui,
+                Some(icons::FOLDER),
+                crate::i18n::t(app.lang, "Klasör seç", "Choose folder"),
+                p,
+            )
+            .clicked()
+            {
                 app.pick_download_folder();
             }
         });
@@ -130,13 +175,15 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         ui.add_space(10.0);
         ui.columns(2, |cols| {
             cols[0].vertical(|ui| {
+                let conn_lbl = if app.lang.is_en() {
+                    format!("Default connections: {}", app.settings_draft.connections)
+                } else {
+                    format!("Varsayılan parça sayısı: {}", app.settings_draft.connections)
+                };
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Varsayılan parça sayısı: {}",
-                        app.settings_draft.connections
-                    ))
-                    .size(12.0)
-                    .color(p.text_secondary),
+                    egui::RichText::new(conn_lbl)
+                        .size(12.0)
+                        .color(p.text_secondary),
                 );
                 if ui
                     .add(egui::Slider::new(&mut app.settings_draft.connections, 1..=16).show_value(false))
@@ -146,13 +193,15 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
                 }
             });
             cols[1].vertical(|ui| {
+                let conc_lbl = if app.lang.is_en() {
+                    format!("Concurrent downloads: {}", app.settings_draft.max_concurrent)
+                } else {
+                    format!("Eşzamanlı indirme: {}", app.settings_draft.max_concurrent)
+                };
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Eşzamanlı indirme: {}",
-                        app.settings_draft.max_concurrent
-                    ))
-                    .size(12.0)
-                    .color(p.text_secondary),
+                    egui::RichText::new(conc_lbl)
+                        .size(12.0)
+                        .color(p.text_secondary),
                 );
                 if ui
                     .add(
@@ -233,13 +282,21 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
     });
 
     card_frame(p).show(ui, |ui| {
-        section_label(ui, "SİSTEM & DAVRANIŞ", p);
+        section_label(
+            ui,
+            crate::i18n::t(app.lang, "SİSTEM & DAVRANIŞ", "SYSTEM & BEHAVIOR"),
+            p,
+        );
         ui.add_space(4.0);
 
         if toggle_row(
             ui,
-            "Windows ile başlat",
-            "Bilgisayar açılışında sistem tepsisinde başlatır (Görev Yöneticisi ayarına saygılı).",
+            crate::i18n::t(app.lang, "Windows ile başlat", "Start with Windows"),
+            crate::i18n::t(
+                app.lang,
+                "Bilgisayar açılışında sistem tepsisinde başlatır (Görev Yöneticisi ayarına saygılı).",
+                "Starts minimized to the system tray at sign-in (respects Task Manager).",
+            ),
             &mut app.settings_draft.start_with_windows,
             p,
         ) {
@@ -250,8 +307,16 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         row_divider(ui, p);
         if toggle_row(
             ui,
-            "Panodaki bağlantıları sessiz öner",
-            "İndirilebilir dosya uzantısı içeren bağlantıları kopyaladığınızda şerit gösterir.",
+            crate::i18n::t(
+                app.lang,
+                "Panodaki bağlantıları sessiz öner",
+                "Quietly suggest clipboard links",
+            ),
+            crate::i18n::t(
+                app.lang,
+                "İndirilebilir dosya uzantısı içeren bağlantıları kopyaladığınızda şerit gösterir.",
+                "Shows a banner when you copy a URL with a downloadable file extension.",
+            ),
             &mut app.settings_draft.clipboard_watch,
             p,
         ) {
@@ -263,8 +328,16 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         row_divider(ui, p);
         if toggle_row(
             ui,
-            "İndirme bitince bildirim göster",
-            "Tamamlanan dosyalar için Windows bildirimi gönderir.",
+            crate::i18n::t(
+                app.lang,
+                "İndirme bitince bildirim göster",
+                "Show notification when finished",
+            ),
+            crate::i18n::t(
+                app.lang,
+                "Tamamlanan dosyalar için Windows bildirimi gönderir.",
+                "Sends a Windows notification for completed downloads.",
+            ),
             &mut app.settings_draft.notify_on_complete,
             p,
         ) {
@@ -274,8 +347,16 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         row_divider(ui, p);
         if toggle_row(
             ui,
-            "Aktif indirme varken bilgisayarı uyanık tut",
-            "Büyük indirmeler bitmeden sistemin uyku moduna girmesini önler.",
+            crate::i18n::t(
+                app.lang,
+                "Aktif indirme varken bilgisayarı uyanık tut",
+                "Keep PC awake while downloading",
+            ),
+            crate::i18n::t(
+                app.lang,
+                "Büyük indirmeler bitmeden sistemin uyku moduna girmesini önler.",
+                "Prevents the system from sleeping until active downloads finish.",
+            ),
             &mut app.settings_draft.keep_awake,
             p,
         ) {
@@ -285,8 +366,16 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         row_divider(ui, p);
         if toggle_row(
             ui,
-            "Sunucu dosya tarihini uygula",
-            "İndirilen dosyanın değiştirilme tarihini sunucunun Last-Modified değerine ayarlar.",
+            crate::i18n::t(
+                app.lang,
+                "Sunucu dosya tarihini uygula",
+                "Apply server file timestamp",
+            ),
+            crate::i18n::t(
+                app.lang,
+                "İndirilen dosyanın değiştirilme tarihini sunucunun Last-Modified değerine ayarlar.",
+                "Sets the downloaded file's modified date to the server's Last-Modified header.",
+            ),
             &mut app.settings_draft.apply_server_timestamp,
             p,
         ) {
@@ -296,8 +385,16 @@ fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         row_divider(ui, p);
         if toggle_row(
             ui,
-            "Tamamlanınca Windows Defender ile tara",
-            "Dosya indirildikten sonra arka planda hızlı güvenlik taraması çalıştırır.",
+            crate::i18n::t(
+                app.lang,
+                "Tamamlanınca Windows Defender ile tara",
+                "Scan with Windows Defender when finished",
+            ),
+            crate::i18n::t(
+                app.lang,
+                "Dosya indirildikten sonra arka planda hızlı güvenlik taraması çalıştırır.",
+                "Runs a quick background security scan after a file finishes downloading.",
+            ),
             &mut app.settings_draft.defender_scan_on_complete,
             p,
         ) {
@@ -315,7 +412,7 @@ fn tab_appearance(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
-                if theme_card(ui, mode, app.theme_mode == mode, p) {
+                if theme_card(ui, mode, app.theme_mode == mode, app.lang, p) {
                     app.set_theme_mode(mode);
                 }
             }
@@ -359,7 +456,7 @@ fn tab_appearance(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
                 ui.painter().text(
                     egui::pos2(rect.left() + 36.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    preset.label(),
+                    preset.label_lang(app.lang),
                     FontId::new(12.5, semibold_family()),
                     p.text_primary,
                 );
@@ -445,15 +542,19 @@ fn tab_network(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
 
         ui.add_space(10.0);
         ui.label(
-            egui::RichText::new("Proxy URL (ör. http://127.0.0.1:8080 veya socks5h://127.0.0.1:1080)")
-                .size(12.0)
-                .color(p.text_secondary),
+            egui::RichText::new(crate::i18n::t(
+                app.lang,
+                "Proxy URL (ör. http://127.0.0.1:8080 veya socks5h://127.0.0.1:1080)",
+                "Proxy URL (e.g. http://127.0.0.1:8080 or socks5h://127.0.0.1:1080)",
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
         );
         if ui
             .add(
                 egui::TextEdit::singleline(&mut app.settings_draft.proxy_url)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Doğrudan bağlantı"),
+                    .hint_text(crate::i18n::t(app.lang, "Doğrudan bağlantı", "Direct connection")),
             )
             .changed()
         {
@@ -464,9 +565,13 @@ fn tab_network(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         ui.columns(2, |cols| {
             cols[0].vertical(|ui| {
                 ui.label(
-                    egui::RichText::new("Okuma zaman aşımı (saniye)")
-                        .size(12.0)
-                        .color(p.text_secondary),
+                    egui::RichText::new(crate::i18n::t(
+                        app.lang,
+                        "Okuma zaman aşımı (saniye)",
+                        "Read timeout (seconds)",
+                    ))
+                    .size(12.0)
+                    .color(p.text_secondary),
                 );
                 if ui
                     .add(
@@ -480,9 +585,13 @@ fn tab_network(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
             });
             cols[1].vertical(|ui| {
                 ui.label(
-                    egui::RichText::new("Bellek bütçesi (MB, 4–256)")
-                        .size(12.0)
-                        .color(p.text_secondary),
+                    egui::RichText::new(crate::i18n::t(
+                        app.lang,
+                        "Bellek bütçesi (MB, 4–256)",
+                        "Memory budget (MB, 4–256)",
+                    ))
+                    .size(12.0)
+                    .color(p.text_secondary),
                 );
                 if ui
                     .add(
@@ -517,8 +626,12 @@ fn tab_network(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         row_divider(ui, p);
         if toggle_row(
             ui,
-            "Yalnızca HTTP/1.1 kullan",
-            "Çok bağlantılı parçalı indirmelerde daha kararlı akış sağlar.",
+            crate::i18n::t(app.lang, "Yalnızca HTTP/1.1 kullan", "Use HTTP/1.1 only"),
+            crate::i18n::t(
+                app.lang,
+                "Çok bağlantılı parçalı indirmelerde daha kararlı akış sağlar.",
+                "Provides more reliable streaming for multi-connection segmented downloads.",
+            ),
             &mut app.settings_draft.http1_only,
             p,
         ) {
@@ -1124,7 +1237,13 @@ fn toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool, p: &ThemeP
     changed
 }
 
-fn theme_card(ui: &mut Ui, mode: ThemeMode, active: bool, p: &ThemePalette) -> bool {
+fn theme_card(
+    ui: &mut Ui,
+    mode: ThemeMode,
+    active: bool,
+    lang: crate::i18n::Lang,
+    p: &ThemePalette,
+) -> bool {
     let size = Vec2::new(160.0, 92.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
 
@@ -1200,7 +1319,7 @@ fn theme_card(ui: &mut Ui, mode: ThemeMode, active: bool, p: &ThemePalette) -> b
     ui.painter().text(
         egui::pos2(rect.left() + 14.0, rect.bottom() - 16.0),
         Align2::LEFT_CENTER,
-        mode.label(),
+        mode.label_lang(lang),
         FontId::new(12.5, semibold_family()),
         p.text_primary,
     );

@@ -104,6 +104,14 @@ pub fn status_label(lang: Lang, status: &str) -> &'static str {
     }
 }
 
+pub fn queue_display_name(lang: Lang, id: &str, fallback_name: &str) -> String {
+    match (lang, id) {
+        (Lang::En, "default") => "General".to_string(),
+        (Lang::Tr, "default") => "Genel".to_string(),
+        _ => fallback_name.to_string(),
+    }
+}
+
 pub fn category_display_name(lang: Lang, id: &str, fallback_name: &str) -> String {
     match (lang, id) {
         (Lang::En, "archives") => "Archives".to_string(),
@@ -181,5 +189,8 @@ mod tests {
         assert_eq!(status_label(Lang::Tr, "completed"), "Tamamlandı");
         assert_eq!(category_display_name(Lang::En, "videos", "Videolar"), "Videos");
         assert_eq!(category_display_name(Lang::Tr, "videos", "Videos"), "Videolar");
+        assert_eq!(queue_display_name(Lang::En, "default", "Genel"), "General");
+        assert_eq!(queue_display_name(Lang::Tr, "default", "General"), "Genel");
+        assert_eq!(queue_display_name(Lang::En, "custom", "Night"), "Night");
     }
 }

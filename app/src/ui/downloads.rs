@@ -9,8 +9,8 @@ use crate::engine::errors::ErrorAction;
 use crate::engine::DownloadView;
 
 use super::format::{
-    format_bytes, format_eta, format_power_action, format_speed, format_status_short,
-    progress_ratio, size_text,
+    format_bytes, format_eta_lang, format_power_action_lang, format_speed,
+    format_status_short_lang, progress_ratio, size_text,
 };
 use super::theme::{
     bold_family, icon_family, icon_rich, icon_text_job, medium_family, semibold_family,
@@ -25,6 +25,8 @@ use super::{MdmApp, NavSection, RowAction, SortCol};
 pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
     let p = app.palette;
 
+    let lang = app.lang;
+
     // Resolve active view title + count
     let (title, total_count, active_count) = match &app.nav {
         NavSection::Queue(qid) => {
@@ -32,8 +34,8 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                 .queues
                 .iter()
                 .find(|q| q.id == *qid)
-                .map(|q| q.name.clone())
-                .unwrap_or_else(|| "Kuyruk".into());
+                .map(|q| crate::i18n::queue_display_name(lang, &q.id, &q.name))
+                .unwrap_or_else(|| crate::i18n::t(lang, "Kuyruk", "Queue").into());
             let cnt = app
                 .snapshot
                 .iter()
@@ -46,8 +48,8 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                 .categories
                 .iter()
                 .find(|c| c.id == *cid)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "Kategori".into());
+                .map(|c| crate::i18n::category_display_name(lang, &c.id, &c.name))
+                .unwrap_or_else(|| crate::i18n::t(lang, "Kategori", "Category").into());
             let cnt = app
                 .snapshot
                 .iter()
@@ -68,7 +70,11 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                 .iter()
                 .filter(|d| d.status == "downloading")
                 .count();
-            ("İndirmeler".to_string(), cnt, dl_cnt)
+            (
+                crate::i18n::t(lang, "İndirmeler", "Downloads").to_string(),
+                cnt,
+                dl_cnt,
+            )
         }
     };
 
@@ -91,7 +97,13 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                         .color(p.text_primary),
                 );
                 let sub = if active_count > 0 {
-                    format!("{total_count} öğe · {active_count} aktif")
+                    if lang.is_en() {
+                        format!("{total_count} items · {active_count} active")
+                    } else {
+                        format!("{total_count} öğe · {active_count} aktif")
+                    }
+                } else if lang.is_en() {
+                    format!("{total_count} items")
                 } else {
                     format!("{total_count} öğe")
                 };
@@ -205,7 +217,7 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                             let edit = egui::TextEdit::singleline(&mut app.search)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(edit_w)
-                                .hint_text("Ara (Ctrl+F)");
+                                .hint_text(crate::i18n::t(lang, "Ara (Ctrl+F)", "Search (Ctrl+F)"));
                             let resp = ui.add(edit);
                             app.search_input_id = Some(resp.id);
                             if app.request_search_focus {
@@ -213,7 +225,15 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                                 app.request_search_focus = false;
                             }
                             if !app.search.is_empty()
-                                && icon_button(ui, icons::X, "Temizle", false, 18.0, &p).clicked()
+                                && icon_button(
+                                    ui,
+                                    icons::X,
+                                    crate::i18n::t(lang, "Temizle", "Clear"),
+                                    false,
+                                    18.0,
+                                    &p,
+                                )
+                                .clicked()
                             {
                                 app.search.clear();
                             }
@@ -324,6 +344,7 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                                 is_selected,
                                 is_primary_selected && app.inspector_open,
                                 multi_mode,
+                                lang,
                                 &p,
                                 &mut pending_action,
                                 &mut pending_select,
@@ -363,22 +384,35 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
 }
 
 fn show_banners(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
     if let Some((action, secs)) = app.manager.pending_power_action() {
-        let lbl = format_power_action(&action);
+        let lbl = format_power_action_lang(&action, lang);
         banner_frame(p.warning_bg, p.warning).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(icon_rich(icons::POWER, 15.0, p.warning));
+                let msg = if lang.is_en() {
+                    format!("{lbl} · running in {secs}s")
+                } else {
+                    format!("{lbl} · {secs} sn sonra uygulanacak")
+                };
                 ui.label(
-                    egui::RichText::new(format!("{lbl} · {secs} sn sonra uygulanacak"))
+                    egui::RichText::new(msg)
                         .font(FontId::new(12.5, semibold_family()))
                         .color(p.warning),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if danger_button(ui, Some(icons::X), "İptal et", p).clicked() {
+                    if danger_button(
+                        ui,
+                        Some(icons::X),
+                        crate::i18n::t(lang, "İptal et", "Cancel"),
+                        p,
+                    )
+                    .clicked()
+                    {
                         app.manager.cancel_power_action();
                         app.push_toast(
                             super::widgets::ToastKind::Info,
-                            "Güç eylemi iptal edildi.",
+                            crate::i18n::t(lang, "Güç eylemi iptal edildi.", "Power action cancelled."),
                         );
                     }
                 });
@@ -396,9 +430,14 @@ fn show_banners(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
                     Vec2::new(text_w, 20.0),
                     egui::Layout::left_to_right(Align::Center),
                     |ui| {
+                        let msg = if lang.is_en() {
+                            format!("Clipboard URL: {url}")
+                        } else {
+                            format!("Panoda bağlantı: {url}")
+                        };
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!("Panoda bağlantı: {url}"))
+                                egui::RichText::new(msg)
                                     .size(12.0)
                                     .color(p.text_primary),
                             )
@@ -407,10 +446,17 @@ fn show_banners(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
                     },
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, None, "Yoksay", p).clicked() {
+                    if secondary_button(ui, None, crate::i18n::t(lang, "Yoksay", "Dismiss"), p).clicked() {
                         app.clipboard_suggestion = None;
                     }
-                    if primary_button(ui, Some(icons::DOWNLOAD_SIMPLE), "İndir", p).clicked() {
+                    if primary_button(
+                        ui,
+                        Some(icons::DOWNLOAD_SIMPLE),
+                        crate::i18n::t(lang, "İndir", "Download"),
+                        p,
+                    )
+                    .clicked()
+                    {
                         app.clipboard_suggestion = None;
                         app.enqueue_quick_url(url);
                     }
@@ -424,21 +470,31 @@ fn show_banners(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         banner_frame(p.danger_bg, p.danger).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(icon_rich(icons::WARNING, 15.0, p.danger));
+                let msg = if lang.is_en() {
+                    format!("Security warning: \"{name}\" is an executable file. Are you sure you want to open it?")
+                } else {
+                    format!("Güvenlik uyarısı: \"{name}\" çalıştırılabilir dosya. Açmak istediğinize emin misiniz?")
+                };
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!(
-                            "Güvenlik uyarısı: \"{name}\" çalıştırılabilir dosya. Açmak istediğinize emin misiniz?"
-                        ))
-                        .size(12.0)
-                        .color(p.text_primary),
+                        egui::RichText::new(msg)
+                            .size(12.0)
+                            .color(p.text_primary),
                     )
                     .wrap(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, None, "Vazgeç", p).clicked() {
+                    if secondary_button(ui, None, crate::i18n::t(lang, "Vazgeç", "Cancel"), p).clicked() {
                         app.confirm_open = None;
                     }
-                    if danger_button(ui, Some(icons::ARROW_SQUARE_OUT), "Yine de aç", p).clicked() {
+                    if danger_button(
+                        ui,
+                        Some(icons::ARROW_SQUARE_OUT),
+                        crate::i18n::t(lang, "Yine de aç", "Open anyway"),
+                        p,
+                    )
+                    .clicked()
+                    {
                         app.confirm_open = None;
                         crate::platform::open_path(&path);
                     }
@@ -468,18 +524,29 @@ fn show_banners(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, icons::X, "Kapat", false, 24.0, p).clicked() {
+                    if icon_button(
+                        ui,
+                        icons::X,
+                        crate::i18n::t(lang, "Kapat", "Close"),
+                        false,
+                        24.0,
+                        p,
+                    )
+                    .clicked()
+                    {
                         app.error_banner = None;
                     }
-                    let act_lbl = match err.action {
-                        ErrorAction::Retry => Some("Yeniden dene"),
-                        ErrorAction::RefreshLink => Some("Link yenile"),
-                        ErrorAction::OpenSettings | ErrorAction::CheckDisk => Some("Ayarlar"),
-                        ErrorAction::OpenInBrowser => Some("Tarayıcıda aç"),
-                        ErrorAction::EditAuth => Some("Kimlik gir"),
+                    let act_key = match err.action {
+                        ErrorAction::Retry => Some("retry"),
+                        ErrorAction::RefreshLink => Some("refreshLink"),
+                        ErrorAction::OpenSettings => Some("openSettings"),
+                        ErrorAction::CheckDisk => Some("checkDisk"),
+                        ErrorAction::OpenInBrowser => Some("openInBrowser"),
+                        ErrorAction::EditAuth => Some("editAuth"),
                         ErrorAction::None => None,
                     };
-                    if let Some(lbl) = act_lbl {
+                    if let Some(key) = act_key {
+                        let lbl = crate::i18n::error_action_label(lang, key);
                         if secondary_button(ui, None, lbl, p).clicked() {
                             app.execute_error_banner_action(err.action);
                         }
@@ -503,6 +570,7 @@ fn banner_frame(bg: Color32, accent: Color32) -> Frame {
 }
 
 fn show_empty_state(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
     let has_filter = app.status_filter != "all" || !app.search.trim().is_empty();
     ui.vertical_centered(|ui| {
         let top_pad = (ui.available_height() * 0.24).max(36.0);
@@ -531,9 +599,9 @@ fn show_empty_state(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         ui.add_space(14.0);
         ui.label(
             egui::RichText::new(if has_filter {
-                "Eşleşen indirme bulunamadı"
+                crate::i18n::t(lang, "Eşleşen indirme bulunamadı", "No matching downloads")
             } else {
-                "İndirme listeniz boş"
+                crate::i18n::t(lang, "İndirme listeniz boş", "Your download list is empty")
             })
             .font(FontId::new(15.5, semibold_family()))
             .color(p.text_primary),
@@ -541,20 +609,42 @@ fn show_empty_state(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(if has_filter {
-                "Arama terimini veya durum filtresini temizlemeyi deneyin."
+                crate::i18n::t(
+                    lang,
+                    "Arama terimini veya durum filtresini temizlemeyi deneyin.",
+                    "Try clearing your search term or status filter.",
+                )
             } else {
-                "Bağlantı yapıştırmak için Ctrl+V basın, bir link sürükleyin veya yeni indirme ekleyin."
+                crate::i18n::t(
+                    lang,
+                    "Bağlantı yapıştırmak için Ctrl+V basın, bir link sürükleyin veya yeni indirme ekleyin.",
+                    "Press Ctrl+V to paste a URL, drag a link here, or add a new download.",
+                )
             })
             .size(12.5)
             .color(p.text_secondary),
         );
         ui.add_space(14.0);
         if has_filter {
-            if secondary_button(ui, Some(icons::X), "Filtreleri temizle", p).clicked() {
+            if secondary_button(
+                ui,
+                Some(icons::X),
+                crate::i18n::t(lang, "Filtreleri temizle", "Clear filters"),
+                p,
+            )
+            .clicked()
+            {
                 app.status_filter = "all".into();
                 app.search.clear();
             }
-        } else if primary_button(ui, Some(icons::PLUS), "Yeni İndirme Ekle", p).clicked() {
+        } else if primary_button(
+            ui,
+            Some(icons::PLUS),
+            crate::i18n::t(lang, "Yeni İndirme Ekle", "Add New Download"),
+            p,
+        )
+        .clicked()
+        {
             app.open_new_dialog();
         }
     });
@@ -567,6 +657,7 @@ fn draw_download_card(
     selected: bool,
     inspector_focused: bool,
     multi_mode: bool,
+    lang: crate::i18n::Lang,
     p: &ThemePalette,
     pending_action: &mut Option<(String, RowAction)>,
     pending_select: &mut Option<(String, bool, bool, bool)>,
@@ -634,7 +725,7 @@ fn draw_download_card(
     }
 
     // 2. Right action area: reserve exact space for status pill + hover icons + `...` menu
-    let status_text = format_status_short(&item.status);
+    let status_text = format_status_short_lang(&item.status, lang);
     let pill_font = FontId::new(11.5, medium_family());
     let (pill_fg, pill_bg) = match item.status.as_str() {
         "downloading" => (p.accent, p.accent_soft),
@@ -684,7 +775,7 @@ fn draw_download_card(
             .as_deref()
             .filter(|s| !s.is_empty())
             .or(item.error.as_deref())
-            .unwrap_or("İndirme hatası")
+            .unwrap_or(crate::i18n::t(lang, "İndirme hatası", "Download error"))
             .to_string()
     } else if is_completed {
         format_bytes(item.total_size.or(Some(item.downloaded)))
@@ -693,10 +784,14 @@ fn draw_download_card(
         if item.status == "downloading" {
             parts.push(format_speed(item.speed_bps));
             if let Some(eta) = item.eta_secs {
-                parts.push(format_eta(Some(eta)));
+                parts.push(format_eta_lang(Some(eta), lang));
             }
             if item.connections > 1 {
-                parts.push(format!("{} parça", item.connections));
+                parts.push(if lang.is_en() {
+                    format!("{} parts", item.connections)
+                } else {
+                    format!("{} parça", item.connections)
+                });
             }
         }
         parts.join("  ·  ")
@@ -745,15 +840,17 @@ fn draw_download_card(
         Vec2::splat(28.0),
     );
     let mut more_ui = ui.new_child(egui::UiBuilder::new().max_rect(more_rect));
-    let more_resp = icon_button(&mut more_ui, icons::DOTS_THREE, "Diğer işlemler", false, 28.0, p);
+    let more_resp = icon_button(
+        &mut more_ui,
+        icons::DOTS_THREE,
+        crate::i18n::t(lang, "Diğer işlemler", "More actions"),
+        false,
+        28.0,
+        p,
+    );
     if more_resp.hovered() {
         action_btn_hovered = true;
     }
-    let lang = ui.ctx().data(|d| {
-        d.get_temp::<bool>(Id::unique("mdm_lang_en"))
-            .map(|en| if en { crate::i18n::Lang::En } else { crate::i18n::Lang::Tr })
-            .unwrap_or(crate::i18n::Lang::Tr)
-    });
     Popup::menu(&more_resp).show(|ui| {
         render_row_menu(ui, item, lang, p, pending_action);
     });
@@ -777,18 +874,18 @@ fn draw_download_card(
 
         match item.status.as_str() {
             "downloading" | "queued" => {
-                add_quick(icons::PAUSE, "Duraklat", RowAction::Pause);
+                add_quick(icons::PAUSE, crate::i18n::t(lang, "Duraklat", "Pause"), RowAction::Pause);
             }
             "paused" => {
-                add_quick(icons::PLAY, "Sürdür", RowAction::Resume);
+                add_quick(icons::PLAY, crate::i18n::t(lang, "Sürdür", "Resume"), RowAction::Resume);
             }
             "error" => {
-                add_quick(icons::ARROW_CLOCKWISE, "Yeniden dene", RowAction::Retry);
-                add_quick(icons::ARROWS_CLOCKWISE, "Linki yenile", RowAction::Refresh);
+                add_quick(icons::ARROW_CLOCKWISE, crate::i18n::t(lang, "Yeniden dene", "Retry"), RowAction::Retry);
+                add_quick(icons::ARROWS_CLOCKWISE, crate::i18n::t(lang, "Linki yenile", "Refresh link"), RowAction::Refresh);
             }
             "completed" => {
-                add_quick(icons::FOLDER_OPEN, "Klasörde göster", RowAction::Reveal);
-                add_quick(icons::ARROW_SQUARE_OUT, "Dosyayı aç", RowAction::Open);
+                add_quick(icons::FOLDER_OPEN, crate::i18n::t(lang, "Klasörde göster", "Show in folder"), RowAction::Reveal);
+                add_quick(icons::ARROW_SQUARE_OUT, crate::i18n::t(lang, "Dosyayı aç", "Open file"), RowAction::Open);
             }
             _ => {}
         }
@@ -915,6 +1012,7 @@ fn render_row_menu(
 }
 
 fn show_batch_bar(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
     let count = app.selected_ids.len();
     let total_bytes: u64 = app
         .snapshot
@@ -947,21 +1045,35 @@ fn show_batch_bar(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    let sel_txt = if lang.is_en() {
+                        format!("{count} selected{size_part}")
+                    } else {
+                        format!("{count} seçili{size_part}")
+                    };
                     ui.label(
-                        egui::RichText::new(format!("{count} seçili{size_part}"))
+                        egui::RichText::new(sel_txt)
                             .font(FontId::new(12.5, semibold_family()))
                             .color(p.text_primary),
                     );
-                    if secondary_button(ui, Some(icons::PAUSE), "Duraklat", p).clicked() {
+                    if secondary_button(ui, Some(icons::PAUSE), crate::i18n::t(lang, "Duraklat", "Pause"), p).clicked() {
                         app.batch_action(RowAction::Pause);
                     }
-                    if secondary_button(ui, Some(icons::PLAY), "Sürdür", p).clicked() {
+                    if secondary_button(ui, Some(icons::PLAY), crate::i18n::t(lang, "Sürdür", "Resume"), p).clicked() {
                         app.batch_action(RowAction::Resume);
                     }
-                    if danger_button(ui, Some(icons::TRASH), "Sil", p).clicked() {
+                    if danger_button(ui, Some(icons::TRASH), crate::i18n::t(lang, "Sil", "Remove"), p).clicked() {
                         app.batch_action(RowAction::Remove);
                     }
-                    if icon_button(ui, icons::X, "Seçimi temizle", false, 28.0, p).clicked() {
+                    if icon_button(
+                        ui,
+                        icons::X,
+                        crate::i18n::t(lang, "Seçimi temizle", "Clear selection"),
+                        false,
+                        28.0,
+                        p,
+                    )
+                    .clicked()
+                    {
                         app.selected_ids.clear();
                         app.selected_id = None;
                         app.inspector_open = false;

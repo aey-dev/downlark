@@ -26,6 +26,7 @@ impl TrayHandle {
     pub fn spawn_with_manager(
         tx: mpsc::Sender<UiEvent>,
         on_show: Arc<dyn Fn() + Send + Sync>,
+        on_quit: Arc<dyn Fn() + Send + Sync>,
         manager: Arc<crate::engine::queue::QueueManager>,
     ) -> Self {
         let tooltip_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -42,7 +43,7 @@ impl TrayHandle {
                 .name("mdm-tray".to_string())
                 .spawn(move || {
                     if let Err(err) =
-                        run_windows_tray_loop(tx, on_show, manager, hwnd_ref, tooltip_ref, stopped_ref)
+                        run_windows_tray_loop(tx, on_show, on_quit, manager, hwnd_ref, tooltip_ref, stopped_ref)
                     {
                         crate::platform::log_error("tray", format!("tray loop error: {err}"));
                     }
@@ -52,7 +53,7 @@ impl TrayHandle {
 
         #[cfg(not(windows))]
         let join = {
-            let _ = (tx, on_show, manager);
+            let _ = (tx, on_show, on_quit, manager);
             None
         };
 
@@ -146,6 +147,7 @@ fn load_tray_icon(light_taskbar: bool) -> Option<tray_icon::Icon> {
 fn run_windows_tray_loop(
     tx: mpsc::Sender<UiEvent>,
     on_show: Arc<dyn Fn() + Send + Sync>,
+    on_quit: Arc<dyn Fn() + Send + Sync>,
     manager: Arc<crate::engine::queue::QueueManager>,
     hwnd_slot: Arc<AtomicIsize>,
     tooltip_slot: Arc<Mutex<Option<String>>>,
@@ -364,12 +366,7 @@ fn run_windows_tray_loop(
                 let _ = mgr_menu.set_global_speed_limit(bps, mode);
             }
             "quit" => {
-                // Only reveal window if there are active downloads requiring confirmation.
-                let (dl, _, _) = mgr_menu.active_summary();
-                if dl > 0 {
-                    show_menu();
-                }
-                let _ = tx_menu.send(UiEvent::QuitApp);
+                on_quit();
             }
             _ => {}
         }

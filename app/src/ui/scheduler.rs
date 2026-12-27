@@ -1,7 +1,7 @@
 use egui::{Align, CornerRadius, FontId, Frame, Margin, ScrollArea, Sense, Ui, Vec2};
 use egui_phosphor::regular as icons;
 
-use super::format::format_power_action;
+use super::format::format_power_action_lang;
 use super::theme::{bold_family, icon_family, semibold_family};
 use super::widgets::{card_frame, icon_button, primary_button, secondary_button, toggle_switch};
 use super::MdmApp;
@@ -80,7 +80,10 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                             let queue_names: Vec<String> = if app.queues.is_empty() {
                                 vec![crate::i18n::t(app.lang, "Genel", "General").to_string()]
                             } else {
-                                app.queues.iter().map(|q| q.name.clone()).collect()
+                                app.queues
+                                    .iter()
+                                    .map(|q| crate::i18n::queue_display_name(app.lang, &q.id, &q.name))
+                                    .collect()
                             };
                             if app.schedule_form.queue_index >= queue_names.len() {
                                 app.schedule_form.queue_index = 0;
@@ -269,14 +272,20 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                 );
                                 ui.add_space(10.0);
                                 ui.label(
-                                    egui::RichText::new("Henüz zamanlama kuralı yok")
-                                        .font(FontId::new(15.0, semibold_family()))
-                                        .color(p.text_primary),
+                                    egui::RichText::new(crate::i18n::t(
+                                        app.lang,
+                                        "Henüz zamanlama kuralı yok",
+                                        "No schedule rules yet",
+                                    ))
+                                    .font(FontId::new(15.0, semibold_family()))
+                                    .color(p.text_primary),
                                 );
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(crate::i18n::t(
+                                        app.lang,
                                         "Gece indirmeleri veya bitişte uyku/kapatma için bir kural oluşturun.",
-                                    )
+                                        "Create a rule for night downloads or sleep/shutdown when finished.",
+                                    ))
                                     .size(12.5)
                                     .color(p.text_secondary),
                                 );
@@ -284,7 +293,11 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                 if primary_button(
                                     ui,
                                     Some(icons::PLUS),
-                                    "İlk Zamanlamayı Oluştur",
+                                    crate::i18n::t(
+                                        app.lang,
+                                        "İlk Zamanlamayı Oluştur",
+                                        "Create First Schedule",
+                                    ),
                                     &p,
                                 )
                                 .clicked()
@@ -301,19 +314,19 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                 .queues
                                 .iter()
                                 .find(|q| q.id == sc.queue_id)
-                                .map(|q| q.name.clone())
+                                .map(|q| crate::i18n::queue_display_name(app.lang, &q.id, &q.name))
                                 .unwrap_or_else(|| sc.queue_id.clone());
                             let kind_lbl = if sc.kind.eq_ignore_ascii_case("one_time") {
-                                "Tek seferlik"
+                                crate::i18n::t(app.lang, "Tek seferlik", "One-time")
                             } else {
-                                "Haftalık"
+                                crate::i18n::t(app.lang, "Haftalık", "Weekly")
                             };
                             let start = sc.start_hm.as_deref().unwrap_or("--:--");
                             let stop = sc.stop_hm.as_deref().unwrap_or("—");
                             let power_lbl = sc
                                 .power_action
                                 .as_deref()
-                                .map(format_power_action)
+                                .map(|act| format_power_action_lang(act, app.lang))
                                 .unwrap_or("");
 
                             card_frame(&p).show(ui, |ui| {

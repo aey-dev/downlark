@@ -689,6 +689,21 @@ pub fn hide_hwnd(hwnd_raw: isize) {
     }
 }
 
+pub fn post_close_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub fn is_hwnd_visible_and_not_minimized(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;

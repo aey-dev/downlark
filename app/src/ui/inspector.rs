@@ -4,7 +4,8 @@ use egui_phosphor::regular as icons;
 use crate::engine::DownloadView;
 
 use super::format::{
-    format_bytes, format_eta, format_speed, format_status_short, percent_text, progress_ratio,
+    format_bytes, format_eta_lang, format_speed, format_status_short_lang, percent_text_lang,
+    progress_ratio,
 };
 use super::theme::{bold_family, icon_rich, semibold_family};
 use super::widgets::{
@@ -48,10 +49,24 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                         )
                         .wrap(),
                     );
-                    status_pill(ui, &item.status, format_status_short(&item.status), &p);
+                    status_pill(
+                        ui,
+                        &item.status,
+                        format_status_short_lang(&item.status, app.lang),
+                        &p,
+                    );
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-                    if icon_button(ui, icons::X, "Paneli kapat (Esc)", false, 26.0, &p).clicked() {
+                    if icon_button(
+                        ui,
+                        icons::X,
+                        crate::i18n::t(app.lang, "Paneli kapat (Esc)", "Close panel (Esc)"),
+                        false,
+                        26.0,
+                        &p,
+                    )
+                    .clicked()
+                    {
                         app.inspector_open = false;
                     }
                 });
@@ -64,13 +79,25 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 match item.status.as_str() {
                     "downloading" | "queued" => {
-                        if secondary_button(ui, Some(icons::PAUSE), "Duraklat", &p).clicked() {
+                        if secondary_button(
+                            ui,
+                            Some(icons::PAUSE),
+                            crate::i18n::t(app.lang, "Duraklat", "Pause"),
+                            &p,
+                        )
+                        .clicked()
+                        {
                             app.perform_row_action(&item.id, RowAction::Pause);
                         }
                     }
                     "paused" | "error" => {
-                        if super::widgets::primary_button(ui, Some(icons::PLAY), "Sürdür", &p)
-                            .clicked()
+                        if super::widgets::primary_button(
+                            ui,
+                            Some(icons::PLAY),
+                            crate::i18n::t(app.lang, "Sürdür", "Resume"),
+                            &p,
+                        )
+                        .clicked()
                         {
                             app.perform_row_action(&item.id, RowAction::Resume);
                         }
@@ -79,7 +106,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                         if super::widgets::primary_button(
                             ui,
                             Some(icons::ARROW_SQUARE_OUT),
-                            "Dosyayı aç",
+                            crate::i18n::t(app.lang, "Dosyayı aç", "Open file"),
                             &p,
                         )
                         .clicked()
@@ -89,17 +116,34 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                     }
                     _ => {}
                 }
-                if icon_button(ui, icons::FOLDER_OPEN, "Klasörde göster", false, 32.0, &p).clicked()
+                if icon_button(
+                    ui,
+                    icons::FOLDER_OPEN,
+                    crate::i18n::t(app.lang, "Klasörde göster", "Show in folder"),
+                    false,
+                    32.0,
+                    &p,
+                )
+                .clicked()
                 {
                     app.perform_row_action(&item.id, RowAction::Reveal);
                 }
-                if icon_button(ui, icons::COPY, "URL kopyala", false, 32.0, &p).clicked() {
+                if icon_button(
+                    ui,
+                    icons::COPY,
+                    crate::i18n::t(app.lang, "URL kopyala", "Copy URL"),
+                    false,
+                    32.0,
+                    &p,
+                )
+                .clicked()
+                {
                     app.perform_row_action(&item.id, RowAction::CopyUrl);
                 }
                 if icon_button(
                     ui,
                     icons::ARROWS_CLOCKWISE,
-                    "Linki yenile…",
+                    crate::i18n::t(app.lang, "Linki yenile…", "Refresh link…"),
                     false,
                     32.0,
                     &p,
@@ -108,7 +152,16 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                 {
                     app.perform_row_action(&item.id, RowAction::Refresh);
                 }
-                if icon_button(ui, icons::TRASH, "Listeden sil", true, 32.0, &p).clicked() {
+                if icon_button(
+                    ui,
+                    icons::TRASH,
+                    crate::i18n::t(app.lang, "Listeden sil", "Remove from list"),
+                    true,
+                    32.0,
+                    &p,
+                )
+                .clicked()
+                {
                     app.perform_row_action(&item.id, RowAction::Remove);
                 }
             });
@@ -132,7 +185,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                     card_frame(&p).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(percent_text(item))
+                                egui::RichText::new(percent_text_lang(item, app.lang))
                                     .font(FontId::new(22.0, bold_family()))
                                     .color(p.text_primary),
                             );
@@ -153,11 +206,26 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            stat_mini(ui, "Hız", &format_speed(item.speed_bps), &p);
+                            stat_mini(
+                                ui,
+                                crate::i18n::t(app.lang, "Hız", "Speed"),
+                                &format_speed(item.speed_bps),
+                                &p,
+                            );
                             ui.add_space(14.0);
-                            stat_mini(ui, "Kalan süre", &format_eta(item.eta_secs), &p);
+                            stat_mini(
+                                ui,
+                                crate::i18n::t(app.lang, "Kalan süre", "Remaining"),
+                                &format_eta_lang(item.eta_secs, app.lang),
+                                &p,
+                            );
                             ui.add_space(14.0);
-                            stat_mini(ui, "Bağlantı", &item.connections.to_string(), &p);
+                            stat_mini(
+                                ui,
+                                crate::i18n::t(app.lang, "Bağlantı", "Connections"),
+                                &item.connections.to_string(),
+                                &p,
+                            );
                         });
 
                         // Speed sparkline when downloading or we have samples
@@ -165,7 +233,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                             if samples.iter().any(|&v| v > 0) || item.status == "downloading" {
                                 ui.add_space(10.0);
                                 ui.label(
-                                    egui::RichText::new("CANLI HIZ")
+                                    egui::RichText::new(crate::i18n::t(app.lang, "CANLI HIZ", "LIVE SPEED"))
                                         .font(FontId::new(10.0, semibold_family()))
                                         .color(p.text_muted),
                                 );
@@ -187,8 +255,13 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                             if total > 0 && !segments.is_empty() {
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
+                                    let seg_title = if app.lang.is_en() {
+                                        format!("SEGMENTS ({})", segments.len())
+                                    } else {
+                                        format!("PARÇALAR ({})", segments.len())
+                                    };
                                     ui.label(
-                                        egui::RichText::new(format!("PARÇALAR ({})", segments.len()))
+                                        egui::RichText::new(seg_title)
                                             .font(FontId::new(10.0, semibold_family()))
                                             .color(p.text_muted),
                                     );
@@ -377,7 +450,12 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                         // Inline Queue / Category / Speed Limit editing
                         if !app.queues.is_empty() {
                             let cur_q = item.queue_id.clone().unwrap_or_else(|| "default".into());
-                            let cur_qname = app.queues.iter().find(|q| q.id == cur_q).map(|q| q.name.clone()).unwrap_or_else(|| cur_q.clone());
+                            let cur_qname = app
+                                .queues
+                                .iter()
+                                .find(|q| q.id == cur_q)
+                                .map(|q| crate::i18n::queue_display_name(app.lang, &q.id, &q.name))
+                                .unwrap_or_else(|| cur_q.clone());
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Kuyruk:", "Queue:")).size(11.5).color(p.text_muted));
                                 egui::ComboBox::from_id_salt("insp_queue_cb")
@@ -385,7 +463,8 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                                     .selected_text(cur_qname)
                                     .show_ui(ui, |ui| {
                                         for q in &app.queues.clone() {
-                                            if ui.selectable_label(cur_q == q.id, &q.name).clicked() {
+                                            let qlbl = crate::i18n::queue_display_name(app.lang, &q.id, &q.name);
+                                            if ui.selectable_label(cur_q == q.id, qlbl).clicked() {
                                                 let _ = app.manager.update_download_settings(
                                                     &item.id,
                                                     Some(&q.id),

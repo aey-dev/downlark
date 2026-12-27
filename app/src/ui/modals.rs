@@ -314,9 +314,13 @@ fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
             1 | 3 => {
                 let is_curl = app.new_dialog.mode == 3;
                 let lbl = if is_curl {
-                    "cURL komutu"
+                    crate::i18n::t(app.lang, "cURL komutu", "cURL command")
                 } else {
-                    "Her satıra bir http:// veya https:// bağlantısı"
+                    crate::i18n::t(
+                        app.lang,
+                        "Her satıra bir http:// veya https:// bağlantısı",
+                        "One http:// or https:// URL per line",
+                    )
                 };
                 ui.label(egui::RichText::new(lbl).size(12.0).color(p.text_secondary));
                 ui.add(
@@ -361,7 +365,10 @@ fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
                 let qnames: Vec<String> = if app.queues.is_empty() {
                     vec![crate::i18n::t(app.lang, "Genel", "General").into()]
                 } else {
-                    app.queues.iter().map(|q| q.name.clone()).collect()
+                    app.queues
+                        .iter()
+                        .map(|q| crate::i18n::queue_display_name(app.lang, &q.id, &q.name))
+                        .collect()
                 };
                 if app.new_dialog.queue_index >= qnames.len() {
                     app.new_dialog.queue_index = 0;
@@ -379,7 +386,7 @@ fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
 
         ui.vertical(|ui| {
             ui.label(
-                egui::RichText::new("Kayıt klasörü")
+                egui::RichText::new(crate::i18n::t(app.lang, "Kayıt klasörü", "Save folder"))
                     .size(12.0)
                     .color(p.text_secondary),
             );
@@ -388,7 +395,14 @@ fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
                 ui.add(
                     egui::TextEdit::singleline(&mut app.new_dialog.dest_dir).desired_width(w),
                 );
-                if secondary_button(ui, Some(icons::FOLDER), "Seç", p).clicked() {
+                if secondary_button(
+                    ui,
+                    Some(icons::FOLDER),
+                    crate::i18n::t(app.lang, "Seç", "Browse"),
+                    p,
+                )
+                .clicked()
+                {
                     app.pick_new_dest_folder();
                 }
             });
@@ -404,7 +418,11 @@ fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
             .add(
                 egui::Button::new(icon_text_job(
                     adv_icon,
-                    "Gelişmiş (Bağlantı sayısı & Checksum)",
+                    crate::i18n::t(
+                        app.lang,
+                        "Gelişmiş (Bağlantı sayısı & Checksum)",
+                        "Advanced (Connections & Checksum)",
+                    ),
                     12.0,
                     12.0,
                     medium_family(),
@@ -537,10 +555,24 @@ fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, Some(icons::DOWNLOAD_SIMPLE), "Başlat", p).clicked() {
+                if primary_button(
+                    ui,
+                    Some(icons::DOWNLOAD_SIMPLE),
+                    crate::i18n::t(app.lang, "Başlat", "Start"),
+                    p,
+                )
+                .clicked()
+                {
                     app.submit_new_dialog();
                 }
-                if secondary_button(ui, None, "Vazgeç", p).clicked() {
+                if secondary_button(
+                    ui,
+                    None,
+                    crate::i18n::t(app.lang, "Vazgeç", "Cancel"),
+                    p,
+                )
+                .clicked()
+                {
                     app.new_dialog.open = false;
                 }
             });
@@ -562,33 +594,71 @@ fn show_refresh_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
         ui.spacing_mut().item_spacing.y = 8.0;
 
         ui.horizontal(|ui| {
+            let hdr = if app.lang.is_en() {
+                format!("Refresh Link · {}", app.refresh_modal.target_name)
+            } else {
+                format!("Linki Yenile · {}", app.refresh_modal.target_name)
+            };
             ui.label(
-                egui::RichText::new(format!("Linki Yenile · {}", app.refresh_modal.target_name))
+                egui::RichText::new(hdr)
                     .font(FontId::new(15.5, bold_family()))
                     .color(p.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, icons::X, "Kapat", false, 26.0, p).clicked() {
+                if icon_button(
+                    ui,
+                    icons::X,
+                    crate::i18n::t(app.lang, "Kapat", "Close"),
+                    false,
+                    26.0,
+                    p,
+                )
+                .clicked()
+                {
                     app.refresh_modal.open = false;
                 }
             });
         });
 
-        ui.label(egui::RichText::new("Yeni indirme bağlantısı").size(12.0).color(p.text_secondary));
+        ui.label(
+            egui::RichText::new(crate::i18n::t(
+                app.lang,
+                "Yeni indirme bağlantısı",
+                "New download URL",
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
+        );
         ui.add(
             egui::TextEdit::singleline(&mut app.refresh_modal.new_url)
                 .desired_width(f32::INFINITY)
                 .hint_text("https://..."),
         );
 
-        ui.label(egui::RichText::new("Çerezler (isteğe bağlı)").size(12.0).color(p.text_secondary));
+        ui.label(
+            egui::RichText::new(crate::i18n::t(
+                app.lang,
+                "Çerezler (isteğe bağlı)",
+                "Cookies (optional)",
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
+        );
         ui.add(
             egui::TextEdit::singleline(&mut app.refresh_modal.cookies)
                 .desired_width(f32::INFINITY)
                 .hint_text("sid=..."),
         );
 
-        ui.label(egui::RichText::new("Referer (isteğe bağlı)").size(12.0).color(p.text_secondary));
+        ui.label(
+            egui::RichText::new(crate::i18n::t(
+                app.lang,
+                "Referer (isteğe bağlı)",
+                "Referer (optional)",
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
+        );
         ui.add(
             egui::TextEdit::singleline(&mut app.refresh_modal.referrer)
                 .desired_width(f32::INFINITY)
@@ -596,9 +666,13 @@ fn show_refresh_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
         );
 
         ui.label(
-            egui::RichText::new("Authorization (yalnızca RAM'de tutulur)")
-                .size(12.0)
-                .color(p.text_secondary),
+            egui::RichText::new(crate::i18n::t(
+                app.lang,
+                "Authorization (yalnızca RAM'de tutulur)",
+                "Authorization (kept in RAM only)",
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
         );
         ui.add(
             egui::TextEdit::singleline(&mut app.refresh_modal.auth)
@@ -610,10 +684,24 @@ fn show_refresh_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, Some(icons::ARROWS_CLOCKWISE), "Yenile", p).clicked() {
+                if primary_button(
+                    ui,
+                    Some(icons::ARROWS_CLOCKWISE),
+                    crate::i18n::t(app.lang, "Yenile", "Refresh"),
+                    p,
+                )
+                .clicked()
+                {
                     app.submit_refresh_modal();
                 }
-                if secondary_button(ui, None, "Vazgeç", p).clicked() {
+                if secondary_button(
+                    ui,
+                    None,
+                    crate::i18n::t(app.lang, "Vazgeç", "Cancel"),
+                    p,
+                )
+                .clicked()
+                {
                     app.refresh_modal.open = false;
                 }
             });
@@ -636,12 +724,21 @@ fn show_queue_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
 
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Kuyruk Yönetimi")
+                egui::RichText::new(crate::i18n::t(app.lang, "Kuyruk Yönetimi", "Manage Queues"))
                     .font(FontId::new(16.0, bold_family()))
                     .color(p.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, icons::X, "Kapat", false, 26.0, p).clicked() {
+                if icon_button(
+                    ui,
+                    icons::X,
+                    crate::i18n::t(app.lang, "Kapat", "Close"),
+                    false,
+                    26.0,
+                    p,
+                )
+                .clicked()
+                {
                     app.queue_modal.open = false;
                 }
             });
@@ -654,22 +751,38 @@ fn show_queue_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Ad").size(11.0).color(p.text_secondary));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::t(app.lang, "Ad", "Name"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut app.queue_modal.name)
                                 .desired_width(180.0)
-                                .hint_text("ör. Gece Kuyruğu"),
+                                .hint_text(crate::i18n::t(
+                                    app.lang,
+                                    "ör. Gece Kuyruğu",
+                                    "e.g. Night Queue",
+                                )),
                         );
                     });
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Eşzamanlı").size(11.0).color(p.text_secondary));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::t(app.lang, "Eşzamanlı", "Concurrent"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut app.queue_modal.concurrent)
                                 .desired_width(70.0),
                         );
                     });
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Hız (KB/s)").size(11.0).color(p.text_secondary));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::t(app.lang, "Hız (KB/s)", "Speed (KB/s)"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut app.queue_modal.speed_kbps)
                                 .desired_width(90.0),
@@ -703,23 +816,29 @@ fn show_queue_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
+                                    let q_label = crate::i18n::queue_display_name(
+                                        app.lang, &q.id, &q.name,
+                                    );
                                     ui.label(
-                                        egui::RichText::new(&q.name)
+                                        egui::RichText::new(q_label)
                                             .font(FontId::new(13.0, semibold_family()))
                                             .color(p.text_primary),
                                     );
                                     let spd = if q.speed_limit_bps == 0 {
-                                        "Limitsiz".to_string()
+                                        crate::i18n::t(app.lang, "Limitsiz", "Unlimited")
+                                            .to_string()
                                     } else {
                                         format_speed(q.speed_limit_bps)
                                     };
+                                    let meta = if app.lang.is_en() {
+                                        format!("{} concurrent · {spd}", q.max_concurrent)
+                                    } else {
+                                        format!("{} eşzamanlı · {spd}", q.max_concurrent)
+                                    };
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} eşzamanlı · {spd}",
-                                            q.max_concurrent
-                                        ))
-                                        .size(11.5)
-                                        .color(p.text_secondary),
+                                        egui::RichText::new(meta)
+                                            .size(11.5)
+                                            .color(p.text_secondary),
                                     );
                                 });
                                 ui.with_layout(
@@ -777,12 +896,21 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
 
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Kategori Yönetimi")
+                egui::RichText::new(crate::i18n::t(app.lang, "Kategori Yönetimi", "Manage Categories"))
                     .font(FontId::new(16.0, bold_family()))
                     .color(p.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, icons::X, "Kapat", false, 26.0, p).clicked() {
+                if icon_button(
+                    ui,
+                    icons::X,
+                    crate::i18n::t(app.lang, "Kapat", "Close"),
+                    false,
+                    26.0,
+                    p,
+                )
+                .clicked()
+                {
                     app.category_modal.open = false;
                 }
             });
@@ -795,15 +923,27 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
             .show(ui, |ui| {
                 ui.columns(2, |cols| {
                     cols[0].vertical(|ui| {
-                        ui.label(egui::RichText::new("Ad").size(11.0).color(p.text_secondary));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::t(app.lang, "Ad", "Name"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut app.category_modal.name)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("ör. Videolar"),
+                                .hint_text(crate::i18n::t(
+                                    app.lang,
+                                    "ör. Videolar",
+                                    "e.g. Videos",
+                                )),
                         );
                     });
                     cols[1].vertical(|ui| {
-                        ui.label(egui::RichText::new("Alt klasör").size(11.0).color(p.text_secondary));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::t(app.lang, "Alt klasör", "Subfolder"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut app.category_modal.folder)
                                 .desired_width(f32::INFINITY)
@@ -815,9 +955,13 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("Uzantılar (virgülle)")
-                                .size(11.0)
-                                .color(p.text_secondary),
+                            egui::RichText::new(crate::i18n::t(
+                                app.lang,
+                                "Uzantılar (virgülle)",
+                                "Extensions (comma-separated)",
+                            ))
+                            .size(11.0)
+                            .color(p.text_secondary),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut app.category_modal.extensions)
@@ -827,9 +971,13 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
                     });
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("URL kalıpları")
-                                .size(11.0)
-                                .color(p.text_secondary),
+                            egui::RichText::new(crate::i18n::t(
+                                app.lang,
+                                "URL kalıpları",
+                                "URL patterns",
+                            ))
+                            .size(11.0)
+                            .color(p.text_secondary),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut app.category_modal.url_patterns)
@@ -858,9 +1006,13 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if cats.is_empty() {
                     ui.label(
-                        egui::RichText::new("Henüz kategori tanımlanmadı.")
-                            .size(12.0)
-                            .color(p.text_muted),
+                        egui::RichText::new(crate::i18n::t(
+                            app.lang,
+                            "Henüz kategori tanımlanmadı.",
+                            "No categories defined yet.",
+                        ))
+                        .size(12.0)
+                        .color(p.text_muted),
                     );
                 }
                 for c in cats {
@@ -872,14 +1024,25 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
+                                    let c_label = crate::i18n::category_display_name(
+                                        app.lang, &c.id, &c.name,
+                                    );
                                     ui.label(
-                                        egui::RichText::new(&c.name)
+                                        egui::RichText::new(c_label)
                                             .font(FontId::new(13.0, semibold_family()))
                                             .color(p.text_primary),
                                     );
-                                    let mut parts = vec![format!("Klasör: {}", c.folder)];
+                                    let mut parts = vec![format!(
+                                        "{}: {}",
+                                        crate::i18n::t(app.lang, "Klasör", "Folder"),
+                                        c.folder
+                                    )];
                                     if !c.extensions.trim().is_empty() {
-                                        parts.push(format!("Uzantılar: {}", c.extensions));
+                                        parts.push(format!(
+                                            "{}: {}",
+                                            crate::i18n::t(app.lang, "Uzantılar", "Extensions"),
+                                            c.extensions
+                                        ));
                                     }
                                     if !c.url_patterns.trim().is_empty() {
                                         parts.push(format!("URL: {}", c.url_patterns));

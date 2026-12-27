@@ -344,6 +344,8 @@ pub struct UiBridge {
     hwnd: AtomicIsize,
     window_visible: AtomicBool,
     show_requested: Arc<AtomicBool>,
+    force_quit: AtomicBool,
+    needs_reveal_sync: AtomicBool,
     dirty: AtomicBool,
     snapshot_dirty: AtomicBool,
     event_tx: mpsc::Sender<UiEvent>,
@@ -355,16 +357,31 @@ pub struct UiBridge {
 
 impl UiBridge {
     /// Coalesces engine refresh bursts properly (`dirty` cleared only when consumed),
-    /// updates tray tooltip strictly from lock-free `active_summary()` at <= 1 Hz,
+    /// updates tray tooltip strictly from lock-free `active_summary()` at <= 1 Hz
+    /// (resetting immediately to idle when active count drops to 0),
     /// and skips all SQLite/UI repaints when hidden.
     pub fn request_refresh(&self) {
         self.snapshot_dirty.store(true, Ordering::Release);
-        if self.dirty.swap(true, Ordering::AcqRel) {
-            return;
-        }
 
+        // Update tray tooltip BEFORE coalescing early-return so completion events are never dropped.
+        let (dl, queued, speed) = self.manager.active_summary();
+        let active = dl + queued;
+        let next_tip = if active == 0 {
+            "My Download Manager".to_string()
+        } else {
+            let lang = crate::i18n::resolve_lang(&self.manager.settings.lock().language);
+            format!(
+                "My Download Manager · {active} {} · {}",
+                crate::i18n::t(lang, "aktif", "active"),
+                format::format_speed(speed)
+            )
+        };
+        let needs_idle_reset = active == 0 && *self.last_tray_tooltip.lock() != next_tip;
         let now = Instant::now();
-        let should_tray = {
+        let should_tray = if needs_idle_reset {
+            *self.last_tray_update.lock() = Some(now);
+            true
+        } else {
             let mut last = self.last_tray_update.lock();
             if last
                 .map(|t| now.saturating_duration_since(t) >= TRAY_UPDATE_INTERVAL)
@@ -377,16 +394,6 @@ impl UiBridge {
             }
         };
         if should_tray {
-            let (dl, queued, speed) = self.manager.active_summary();
-            let active = dl + queued;
-            let next_tip = if active == 0 {
-                "My Download Manager".to_string()
-            } else {
-                format!(
-                    "My Download Manager · {active} aktif · {}",
-                    format::format_speed(speed)
-                )
-            };
             let changed = {
                 let mut prev = self.last_tray_tooltip.lock();
                 if *prev != next_tip {
@@ -403,7 +410,11 @@ impl UiBridge {
             }
         }
 
-        if self.show_requested.swap(false, Ordering::SeqCst) {
+        if self.dirty.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        if self.hwnd.load(Ordering::SeqCst) != 0 && self.show_requested.swap(false, Ordering::SeqCst) {
             self.dirty.store(false, Ordering::Release);
             self.reveal_window();
             return;
@@ -420,20 +431,42 @@ impl UiBridge {
         self.dirty.store(false, Ordering::Release);
     }
 
-    pub fn reveal_window(&self) {
-        let hwnd = self.hwnd.load(Ordering::SeqCst);
-        platform::show_and_focus_hwnd(hwnd);
-        self.window_visible.store(true, Ordering::SeqCst);
-        self.snapshot_dirty.store(true, Ordering::Release);
-        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
-            ctx.request_repaint();
+    pub fn request_quit(&self) {
+        let (dl, _, _) = self.manager.active_summary();
+        let _ = self.event_tx.send(UiEvent::QuitApp);
+        if dl > 0 {
+            self.reveal_window();
+        } else {
+            self.force_quit.store(true, Ordering::SeqCst);
+            if let Some(ctx) = self.egui_ctx.lock().as_ref() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+            platform::post_close_hwnd(self.hwnd.load(Ordering::SeqCst));
         }
     }
 
+    pub fn reveal_window(&self) {
+        self.window_visible.store(true, Ordering::SeqCst);
+        self.snapshot_dirty.store(true, Ordering::Release);
+        self.needs_reveal_sync.store(true, Ordering::SeqCst);
+        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        platform::show_and_focus_hwnd(hwnd);
+    }
+
     pub fn hide_window(&self) {
+        self.window_visible.store(false, Ordering::SeqCst);
+        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         let hwnd = self.hwnd.load(Ordering::SeqCst);
         platform::hide_hwnd(hwnd);
-        self.window_visible.store(false, Ordering::SeqCst);
     }
 
     pub fn is_visible_live(&self) -> bool {
@@ -577,7 +610,8 @@ impl MdmApp {
         theme::apply_egui_style(&cc.egui_ctx, &palette);
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
-        if start_hidden {
+        let should_start_visible = !start_hidden || bridge.show_requested.swap(false, Ordering::SeqCst);
+        if !should_start_visible {
             bridge.hide_window();
         } else {
             bridge.window_visible.store(true, Ordering::SeqCst);
@@ -986,7 +1020,7 @@ impl MdmApp {
     }
 
     pub fn save_settings_draft(&mut self) {
-        if let Err(err) = validate_download_dir(&self.settings_draft.download_dir) {
+        if let Err(err) = validate_download_dir(&self.settings_draft.download_dir, self.lang) {
             self.push_toast(ToastKind::Error, err);
             return;
         }
@@ -1112,9 +1146,14 @@ impl MdmApp {
             Ok(()) => {
                 self.settings_draft.speed_limit_kbps = (bps / 1024).to_string();
                 self.settings_draft.speed_mode_index = if bps > 0 { 1 } else { 0 };
+                let lbl = format::speed_limit_label_lang(self.speed_limit_index, self.lang);
                 self.push_toast(
                     ToastKind::Info,
-                    format!("Hız sınırı: {}", format::speed_limit_label(self.speed_limit_index)),
+                    if self.lang.is_en() {
+                        format!("Speed limit: {lbl}")
+                    } else {
+                        format!("Hız sınırı: {lbl}")
+                    },
                 );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
@@ -1285,6 +1324,7 @@ impl MdmApp {
         }
         let manager = self.manager.clone();
         let tx = self.event_tx.clone();
+        let lang = self.lang;
         manager.clone().spawn(async move {
             let req = DownloadRequest {
                 url: trimmed,
@@ -1292,7 +1332,10 @@ impl MdmApp {
             };
             match manager.enqueue_fast(req).await {
                 Ok(_) => {
-                    let _ = tx.send(UiEvent::Toast(ToastKind::Success, "İndirme eklendi.".into()));
+                    let _ = tx.send(UiEvent::Toast(
+                        ToastKind::Success,
+                        crate::i18n::t(lang, "İndirme eklendi.", "Download added.").into(),
+                    ));
                     let _ = tx.send(UiEvent::RefreshNeeded);
                 }
                 Err(err) => {
@@ -1423,6 +1466,7 @@ impl MdmApp {
 
         let manager = self.manager.clone();
         let tx = self.event_tx.clone();
+        let lang = self.lang;
 
         match mode {
             0 => {
@@ -1455,7 +1499,7 @@ impl MdmApp {
                         Ok(_) => {
                             let _ = tx.send(UiEvent::Toast(
                                 ToastKind::Success,
-                                "İndirme başlatıldı.".into(),
+                                crate::i18n::t(lang, "İndirme başlatıldı.", "Download started.").into(),
                             ));
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
@@ -1467,17 +1511,22 @@ impl MdmApp {
             }
             1 => {
                 if batch_text.is_empty() {
-                    self.push_toast(ToastKind::Error, "Lütfen en az bir URL girin.");
+                    self.push_toast(
+                        ToastKind::Error,
+                        crate::i18n::t(self.lang, "Lütfen en az bir URL girin.", "Please enter at least one URL."),
+                    );
                     return;
                 }
                 self.new_dialog.open = false;
                 manager.clone().spawn(async move {
                     match manager.enqueue_url_list(&batch_text, queue_id, dest_dir).await {
                         Ok(ids) => {
-                            let _ = tx.send(UiEvent::Toast(
-                                ToastKind::Success,
-                                format!("{} indirme kuyruğa eklendi.", ids.len()),
-                            ));
+                            let msg = if lang.is_en() {
+                                format!("{} download(s) added to queue.", ids.len())
+                            } else {
+                                format!("{} indirme kuyruğa eklendi.", ids.len())
+                            };
+                            let _ = tx.send(UiEvent::Toast(ToastKind::Success, msg));
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
                         Err(err) => {
@@ -1488,7 +1537,10 @@ impl MdmApp {
             }
             2 => {
                 if url_text.is_empty() {
-                    self.push_toast(ToastKind::Error, "Lütfen bir wildcard URL girin.");
+                    self.push_toast(
+                        ToastKind::Error,
+                        crate::i18n::t(self.lang, "Lütfen bir wildcard URL girin.", "Please enter a wildcard URL."),
+                    );
                     return;
                 }
                 self.new_dialog.open = false;
@@ -1503,10 +1555,12 @@ impl MdmApp {
                         .await
                     {
                         Ok(ids) => {
-                            let _ = tx.send(UiEvent::Toast(
-                                ToastKind::Success,
-                                format!("{} wildcard indirme eklendi.", ids.len()),
-                            ));
+                            let msg = if lang.is_en() {
+                                format!("{} wildcard download(s) added.", ids.len())
+                            } else {
+                                format!("{} wildcard indirme eklendi.", ids.len())
+                            };
+                            let _ = tx.send(UiEvent::Toast(ToastKind::Success, msg));
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
                         Err(err) => {
@@ -1517,7 +1571,10 @@ impl MdmApp {
             }
             _ => {
                 if batch_text.is_empty() {
-                    self.push_toast(ToastKind::Error, "Lütfen bir cURL komutu yapıştırın.");
+                    self.push_toast(
+                        ToastKind::Error,
+                        crate::i18n::t(self.lang, "Lütfen bir cURL komutu yapıştırın.", "Please paste a cURL command."),
+                    );
                     return;
                 }
                 self.new_dialog.open = false;
@@ -1526,7 +1583,7 @@ impl MdmApp {
                         Ok(_) => {
                             let _ = tx.send(UiEvent::Toast(
                                 ToastKind::Success,
-                                "cURL indirmesi başlatıldı.".into(),
+                                crate::i18n::t(lang, "cURL indirmesi başlatıldı.", "cURL download started.").into(),
                             ));
                             let _ = tx.send(UiEvent::RefreshNeeded);
                         }
@@ -1543,7 +1600,10 @@ impl MdmApp {
         let id = self.refresh_modal.target_id.clone();
         let new_url = self.refresh_modal.new_url.trim().to_string();
         if new_url.is_empty() {
-            self.push_toast(ToastKind::Error, "Yeni indirme bağlantısı boş olamaz.");
+            self.push_toast(
+                ToastKind::Error,
+                crate::i18n::t(self.lang, "Yeni indirme bağlantısı boş olamaz.", "New download URL cannot be empty."),
+            );
             return;
         }
         let cookies = opt_non_empty(&self.refresh_modal.cookies);
@@ -1554,12 +1614,18 @@ impl MdmApp {
         let manager = self.manager.clone();
         let tx = self.event_tx.clone();
         let id_err = id.clone();
+        let lang = self.lang;
         manager.clone().spawn(async move {
             match manager.refresh_link(&id, &new_url, cookies, referrer, auth).await {
                 Ok(_) => {
                     let _ = tx.send(UiEvent::Toast(
                         ToastKind::Success,
-                        "Bağlantı yenilendi ve devam ettiriliyor.".into(),
+                        crate::i18n::t(
+                            lang,
+                            "Bağlantı yenilendi ve devam ettiriliyor.",
+                            "Link refreshed and resuming.",
+                        )
+                        .into(),
                     ));
                     let _ = tx.send(UiEvent::RefreshNeeded);
                 }
@@ -1598,7 +1664,12 @@ impl MdmApp {
         match self.manager.clear_completed() {
             Ok(n) => {
                 self.refresh_snapshot_now();
-                self.push_toast(ToastKind::Info, format!("{n} tamamlanan kayıt temizlendi."));
+                let msg = if self.lang.is_en() {
+                    format!("Cleared {n} completed item(s).")
+                } else {
+                    format!("{n} tamamlanan kayıt temizlendi.")
+                };
+                self.push_toast(ToastKind::Info, msg);
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -1714,13 +1785,24 @@ impl MdmApp {
             .filter(|s| !s.trim().is_empty())
             .map(ToOwned::to_owned)
         else {
-            self.push_toast(ToastKind::Info, "Bu kayıt için beklenen checksum tanımlanmadı.");
+            self.push_toast(
+                ToastKind::Info,
+                crate::i18n::t(
+                    self.lang,
+                    "Bu kayıt için beklenen checksum tanımlanmadı.",
+                    "No expected checksum is set for this item.",
+                ),
+            );
             return;
         };
         if ExpectedChecksum::parse(&expected).is_none() {
             self.push_toast(
                 ToastKind::Error,
-                "Checksum biçimi geçersiz (ör. sha256:..., md5:...).",
+                crate::i18n::t(
+                    self.lang,
+                    "Checksum biçimi geçersiz (ör. sha256:..., md5:...).",
+                    "Invalid checksum format (e.g. sha256:..., md5:...).",
+                ),
             );
             return;
         }
@@ -1728,19 +1810,24 @@ impl MdmApp {
         let tx = self.event_tx.clone();
         let id = item.id;
         let name = item.filename;
+        let lang = self.lang;
         manager.clone().spawn(async move {
             match manager.verify_checksum(&id, &expected).await {
                 Ok(true) => {
-                    let _ = tx.send(UiEvent::Toast(
-                        ToastKind::Success,
-                        format!("{name}: Checksum doğrulandı."),
-                    ));
+                    let msg = if lang.is_en() {
+                        format!("{name}: Checksum verified.")
+                    } else {
+                        format!("{name}: Checksum doğrulandı.")
+                    };
+                    let _ = tx.send(UiEvent::Toast(ToastKind::Success, msg));
                 }
                 Ok(false) => {
-                    let _ = tx.send(UiEvent::ErrorBanner(
-                        Some(id.clone()),
-                        format!("{name}: Checksum uyuşmazlığı!"),
-                    ));
+                    let msg = if lang.is_en() {
+                        format!("{name}: Checksum mismatch!")
+                    } else {
+                        format!("{name}: Checksum uyuşmazlığı!")
+                    };
+                    let _ = tx.send(UiEvent::ErrorBanner(Some(id.clone()), msg));
                 }
                 Err(err) => {
                     let _ = tx.send(UiEvent::ErrorBanner(Some(id.clone()), err.to_string()));
@@ -1755,7 +1842,11 @@ impl MdmApp {
         let Some((sh, sm)) = parse_hm_str(&start_hm) else {
             self.push_toast(
                 ToastKind::Error,
-                "Başlangıç saati SS:DD biçiminde olmalıdır (ör. 02:00).",
+                crate::i18n::t(
+                    self.lang,
+                    "Başlangıç saati SS:DD biçiminde olmalıdır (ör. 02:00).",
+                    "Start time must use HH:MM format (e.g. 02:00).",
+                ),
             );
             return;
         };
@@ -1766,7 +1857,11 @@ impl MdmApp {
         } else {
             self.push_toast(
                 ToastKind::Error,
-                "Bitiş saati SS:DD biçiminde olmalıdır (ör. 07:00).",
+                crate::i18n::t(
+                    self.lang,
+                    "Bitiş saati SS:DD biçiminde olmalıdır (ör. 07:00).",
+                    "Stop time must use HH:MM format (e.g. 07:00).",
+                ),
             );
             return;
         };
@@ -1849,9 +1944,9 @@ impl MdmApp {
                     self.push_toast(
                         ToastKind::Info,
                         if sched.enabled {
-                            "Zamanlayıcı etkinleştirildi."
+                            crate::i18n::t(self.lang, "Zamanlayıcı etkinleştirildi.", "Schedule enabled.")
                         } else {
-                            "Zamanlayıcı duraklatıldı."
+                            crate::i18n::t(self.lang, "Zamanlayıcı duraklatıldı.", "Schedule paused.")
                         },
                     );
                 }
@@ -1864,7 +1959,10 @@ impl MdmApp {
         match self.manager.delete_schedule(id) {
             Ok(()) => {
                 self.reload_management_lists();
-                self.push_toast(ToastKind::Info, "Zamanlayıcı kuralı silindi.");
+                self.push_toast(
+                    ToastKind::Info,
+                    crate::i18n::t(self.lang, "Zamanlayıcı kuralı silindi.", "Schedule rule deleted."),
+                );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -1873,7 +1971,10 @@ impl MdmApp {
     pub fn submit_add_queue(&mut self) {
         let name = self.queue_modal.name.trim().to_string();
         if name.is_empty() {
-            self.push_toast(ToastKind::Error, "Kuyruk adı boş olamaz.");
+            self.push_toast(
+                ToastKind::Error,
+                crate::i18n::t(self.lang, "Kuyruk adı boş olamaz.", "Queue name cannot be empty."),
+            );
             return;
         }
         let max_concurrent = self
@@ -1934,7 +2035,10 @@ impl MdmApp {
         match self.manager.delete_queue(id) {
             Ok(()) => {
                 self.reload_management_lists();
-                self.push_toast(ToastKind::Info, "Kuyruk silindi.");
+                self.push_toast(
+                    ToastKind::Info,
+                    crate::i18n::t(self.lang, "Kuyruk silindi.", "Queue deleted."),
+                );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -1943,7 +2047,10 @@ impl MdmApp {
     pub fn submit_add_category(&mut self) {
         let name = self.category_modal.name.trim().to_string();
         if name.is_empty() {
-            self.push_toast(ToastKind::Error, "Kategori adı boş olamaz.");
+            self.push_toast(
+                ToastKind::Error,
+                crate::i18n::t(self.lang, "Kategori adı boş olamaz.", "Category name cannot be empty."),
+            );
             return;
         }
         let folder = self.category_modal.folder.trim().to_string();
@@ -1985,7 +2092,10 @@ impl MdmApp {
         match self.manager.delete_category(id) {
             Ok(()) => {
                 self.reload_management_lists();
-                self.push_toast(ToastKind::Info, "Kategori silindi.");
+                self.push_toast(
+                    ToastKind::Info,
+                    crate::i18n::t(self.lang, "Kategori silindi.", "Category deleted."),
+                );
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -2051,9 +2161,10 @@ impl MdmApp {
         let manager = self.manager.clone();
         let tx = self.event_tx.clone();
         let bridge = self.bridge.clone();
+        let lang = self.lang;
         std::thread::spawn(move || {
             if let Some(path) = rfd::FileDialog::new()
-                .set_file_name("mdm-indirmeler.json")
+                .set_file_name("mdm-downloads.json")
                 .add_filter("JSON", &["json"])
                 .save_file()
             {
@@ -2066,7 +2177,7 @@ impl MdmApp {
                             } else {
                                 let _ = tx2.send(UiEvent::Toast(
                                     ToastKind::Success,
-                                    "Liste dışa aktarıldı.".into(),
+                                    crate::i18n::t(lang, "Liste dışa aktarıldı.", "List exported.").into(),
                                 ));
                             }
                         }
@@ -2084,6 +2195,7 @@ impl MdmApp {
         let manager = self.manager.clone();
         let tx = self.event_tx.clone();
         let bridge = self.bridge.clone();
+        let lang = self.lang;
         std::thread::spawn(move || {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("JSON", &["json"])
@@ -2097,10 +2209,12 @@ impl MdmApp {
                     };
                     match res {
                         Ok(count) => {
-                            let _ = tx2.send(UiEvent::Toast(
-                                ToastKind::Success,
-                                format!("{count} kayıt güvenle içe aktarıldı."),
-                            ));
+                            let msg = if lang.is_en() {
+                                format!("Safely imported {count} item(s).")
+                            } else {
+                                format!("{count} kayıt güvenle içe aktarıldı.")
+                            };
+                            let _ = tx2.send(UiEvent::Toast(ToastKind::Success, msg));
                         }
                         Err(err) => {
                             let _ = tx2.send(UiEvent::ErrorBanner(None, err.to_string()));
@@ -2117,7 +2231,12 @@ impl MdmApp {
         match self.manager.remove_missing_from_disk() {
             Ok(n) => {
                 self.refresh_snapshot_now();
-                self.push_toast(ToastKind::Info, format!("{n} eksik kayıt kaldırıldı."));
+                let msg = if self.lang.is_en() {
+                    format!("Removed {n} missing entry/entries.")
+                } else {
+                    format!("{n} eksik kayıt kaldırıldı.")
+                };
+                self.push_toast(ToastKind::Info, msg);
             }
             Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
@@ -2389,10 +2508,11 @@ impl MdmApp {
         }
         self.window_state_restored = true;
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&self.last_window_state_json) {
-            let w = v.get("w").and_then(|x| x.as_f64()).map(|x| x as f32);
-            let h = v.get("h").and_then(|x| x.as_f64()).map(|x| x as f32);
-            if let (Some(w), Some(h)) = (w, h) {
-                if (640.0..=7680.0).contains(&w) && (420.0..=4320.0).contains(&h) {
+            let cur_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            if let Some(sz) = cur_size {
+                if sz.x < 900.0 || sz.y < 560.0 {
+                    let w = v.get("w").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(1200.0).clamp(920.0, 7680.0);
+                    let h = v.get("h").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(760.0).clamp(580.0, 4320.0);
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::Vec2::new(w, h)));
                 }
             }
@@ -2403,6 +2523,9 @@ impl MdmApp {
     }
 
     fn maybe_save_window_state(&mut self, ctx: &egui::Context, force: bool) {
+        if !self.bridge.is_visible_live() {
+            return;
+        }
         if !force && self.last_window_state_save.elapsed() < Duration::from_secs(2) {
             return;
         }
@@ -2410,10 +2533,16 @@ impl MdmApp {
             let vp = i.viewport();
             (vp.inner_rect.map(|r| r.size()), vp.maximized.unwrap_or(false))
         });
+        let Some(size) = size else {
+            return;
+        };
+        if size.x < 640.0 || size.y < 420.0 {
+            return;
+        }
         let sort_idx = SortCol::ALL.iter().position(|c| *c == self.sort_col).unwrap_or(0);
         let payload = serde_json::json!({
-            "w": size.map(|s| s.x.round()).unwrap_or(1200.0),
-            "h": size.map(|s| s.y.round()).unwrap_or(760.0),
+            "w": size.x.round(),
+            "h": size.y.round(),
             "maximized": maximized,
             "inspectorOpen": self.inspector_open,
             "sortCol": sort_idx,
@@ -2467,6 +2596,13 @@ impl eframe::App for MdmApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.bridge.force_quit.load(Ordering::SeqCst) {
+            self.quitting = true;
+            self.maybe_save_window_state(ctx, true);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.quitting {
             self.maybe_save_window_state(ctx, true);
@@ -2476,6 +2612,19 @@ impl eframe::App for MdmApp {
         }
         if close_requested && self.quitting {
             self.maybe_save_window_state(ctx, true);
+        }
+
+        // Guard against eframe unhiding a --background window after its first frame.
+        if !self.bridge.window_visible.load(Ordering::SeqCst) {
+            let hwnd = self.bridge.hwnd.load(Ordering::SeqCst);
+            if hwnd != 0 && platform::is_hwnd_visible_and_not_minimized(hwnd) {
+                self.bridge.hide_window();
+            }
+        }
+
+        if self.bridge.needs_reveal_sync.swap(false, Ordering::SeqCst) {
+            self.needs_chrome_apply = true;
+            ctx.request_repaint();
         }
 
         self.drain_events(ctx);
@@ -2590,6 +2739,7 @@ impl eframe::App for MdmApp {
                     ui,
                     &ctx,
                     &p,
+                    self.lang,
                     is_maximized,
                     &mut req_minimize,
                     &mut req_close_to_tray,
@@ -2613,7 +2763,7 @@ impl eframe::App for MdmApp {
 
         // Modals & floating toasts
         modals::show_modals(&ctx, self);
-        widgets::draw_toasts(&ctx, &mut self.toasts, &p);
+        widgets::draw_toasts(&ctx, &mut self.toasts, self.lang, &p);
 
         // Only schedule timed repaints when actually animating/downloading/counting down.
         if has_active || has_power || !self.toasts.is_empty() {
@@ -2631,15 +2781,32 @@ impl eframe::App for MdmApp {
     }
 }
 
-fn validate_download_dir(dir: &str) -> Result<(), String> {
+fn validate_download_dir(dir: &str, lang: crate::i18n::Lang) -> Result<(), String> {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
-        return Err("İndirme klasörü boş olamaz.".into());
+        return Err(crate::i18n::t(
+            lang,
+            "İndirme klasörü boş olamaz.",
+            "Download folder cannot be empty.",
+        )
+        .into());
     }
     let path = Path::new(trimmed);
-    std::fs::create_dir_all(path).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
+    std::fs::create_dir_all(path).map_err(|e| {
+        if lang.is_en() {
+            format!("Failed to create folder: {e}")
+        } else {
+            format!("Klasör oluşturulamadı: {e}")
+        }
+    })?;
     let probe = path.join(format!(".mdm-write-test-{}.tmp", fastrand::u64(..)));
-    std::fs::write(&probe, b"ok").map_err(|e| format!("Klasöre yazma izni yok: {e}"))?;
+    std::fs::write(&probe, b"ok").map_err(|e| {
+        if lang.is_en() {
+            format!("No write permission for folder: {e}")
+        } else {
+            format!("Klasöre yazma izni yok: {e}")
+        }
+    })?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
 }
@@ -2697,6 +2864,8 @@ pub fn run_ui(
         hwnd: AtomicIsize::new(0),
         window_visible: AtomicBool::new(!start_hidden),
         show_requested,
+        force_quit: AtomicBool::new(false),
+        needs_reveal_sync: AtomicBool::new(false),
         dirty: AtomicBool::new(false),
         snapshot_dirty: AtomicBool::new(true),
         event_tx: event_tx.clone(),
@@ -2707,20 +2876,50 @@ pub fn run_ui(
     });
 
     let bridge_for_tray = bridge.clone();
+    let bridge_for_tray_quit = bridge.clone();
     let tray_handle = tray::TrayHandle::spawn_with_manager(
         event_tx.clone(),
         Arc::new(move || {
             bridge_for_tray.reveal_window();
+        }),
+        Arc::new(move || {
+            bridge_for_tray_quit.request_quit();
         }),
         manager.clone(),
     );
     *bridge.tray.lock() = Some(tray_handle);
     *bridge_slot.lock() = Some(bridge.clone());
 
+    let (init_w, init_h, init_max) = {
+        let ws_raw = manager.settings.lock().window_state_json.clone();
+        let parsed = serde_json::from_str::<serde_json::Value>(&ws_raw).ok();
+        let w = parsed
+            .as_ref()
+            .and_then(|v| v.get("w"))
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .filter(|x| (920.0..=7680.0).contains(x))
+            .unwrap_or(1200.0);
+        let h = parsed
+            .as_ref()
+            .and_then(|v| v.get("h"))
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .filter(|x| (580.0..=4320.0).contains(x))
+            .unwrap_or(760.0);
+        let max = parsed
+            .as_ref()
+            .and_then(|v| v.get("maximized"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        (w, h, max)
+    };
+
     let mut viewport = ViewportBuilder::default()
         .with_title("My Download Manager")
-        .with_inner_size([1200.0, 760.0])
+        .with_inner_size([init_w, init_h])
         .with_min_inner_size([920.0, 580.0])
+        .with_maximized(init_max && !start_hidden)
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(true)
