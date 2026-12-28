@@ -741,8 +741,8 @@ fn draw_download_card(
     let (card_rect, base_resp) =
         ui.allocate_exact_size(Vec2::new(width.max(200.0), height), Sense::click());
 
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let hovered = pointer_pos.is_some_and(|pos| card_rect.contains(pos));
+    // Layer- and clip-aware: no hover behind modals, popups or the scroll edge.
+    let hovered = ui.rect_contains_pointer(card_rect);
 
     let bg = if selected {
         p.surface_selected
@@ -771,7 +771,7 @@ fn draw_download_card(
         Pos2::new(card_rect.left() + 14.0 + 18.0, card_rect.center().y),
         Vec2::splat(36.0),
     );
-    let badge_hovered = pointer_pos.is_some_and(|pos| badge_rect.expand(4.0).contains(pos));
+    let badge_hovered = ui.rect_contains_pointer(badge_rect.expand(4.0));
     let show_checkbox = multi_mode || selected || badge_hovered;
     let mut action_btn_hovered = false;
 
@@ -1198,4 +1198,40 @@ fn show_batch_bar(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use egui::{pos2, vec2, Event, Id, Modal, RawInput, Rect};
+
+    /// Row hover uses `rect_contains_pointer`, so a modal above the row must hide it.
+    #[test]
+    fn modal_blocks_row_hover() {
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 60.0));
+        let pass = |modal: bool| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events: vec![Event::PointerMoved(row.center())],
+                ..Default::default()
+            };
+            let mut hovered = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                hovered = ui.rect_contains_pointer(row);
+                if modal {
+                    Modal::new(Id::unique("hover_test_modal")).show(ui.ctx(), |ui| {
+                        ui.label("modal");
+                    });
+                }
+            });
+            out.textures_delta.clear();
+            hovered
+        };
+        pass(false);
+        assert!(pass(false));
+        // The hit test sees the modal layer one pass after it first appears.
+        pass(true);
+        pass(true);
+        assert!(!pass(true));
+    }
 }

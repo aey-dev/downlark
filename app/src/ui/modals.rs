@@ -1,4 +1,5 @@
 use egui::epaint::Shadow;
+use egui::text::{CCursor, CCursorRange};
 use egui::{Align, CornerRadius, FontId, Frame, Id, Margin, Modal, ScrollArea, Stroke};
 use egui_phosphor::regular as icons;
 
@@ -6,8 +7,9 @@ use super::format::{
     format_bytes, format_eta_lang, format_speed, percent_text_lang, progress_ratio,
     speed_limit_bps_for_index, speed_limit_index_for_bps, speed_limit_label_lang,
 };
-use super::theme::{bold_family, icon_rich, icon_text_job, medium_family, semibold_family, ThemePalette};
+use super::theme::{bold_family, icon_family, icon_rich, medium_family, semibold_family, ThemePalette};
 use super::widgets::{
+    ToastKind,
     danger_button, file_type_badge, icon_button, paint_indeterminate_bar, paint_progress_bar,
     primary_button, secondary_button, segment_bar, segmented_tabs, smooth_ratio,
 };
@@ -249,345 +251,415 @@ fn show_media_picker_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
     }
 }
 
+fn field_label(ui: &mut egui::Ui, text: impl Into<String>, p: &ThemePalette) {
+    ui.label(egui::RichText::new(text).size(12.0).color(p.text_secondary));
+}
+
+/// 32px single-line field, matching the height of the buttons and combo boxes.
+fn line_edit(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .desired_width(f32::INFINITY)
+        .min_size(egui::vec2(0.0, 32.0))
+        .align(egui::Align2::LEFT_CENTER)
+}
+
+/// Focuses `resp` with the cursor at the end; with `select_all` the next keystroke or
+/// paste replaces the whole text.
+fn focus_field(ctx: &egui::Context, resp: &egui::Response, text: &str, select_all: bool) {
+    resp.request_focus();
+    let end = CCursor::new(text.chars().count());
+    let start = if select_all { CCursor::new(0) } else { end };
+    let mut state = egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(start, end)));
+    state.store(ctx, resp.id);
+}
+
+/// "Paste" button; returns the clipboard text, or shows a toast when there is none.
+fn paste_button(ui: &mut egui::Ui, app: &mut MdmApp, p: &ThemePalette) -> Option<String> {
+    let label = t(app.lang, "Yapıştır", "Paste");
+    if !secondary_button(ui, Some(icons::CLIPBOARD_TEXT), label, p).clicked() {
+        return None;
+    }
+    let text = crate::platform::read_clipboard().filter(|s| !s.trim().is_empty());
+    if text.is_none() {
+        app.push_toast(ToastKind::Info, t(app.lang, "Panoda metin yok.", "The clipboard has no text."));
+    }
+    text
+}
+
+fn advanced_toggle(ui: &mut egui::Ui, open: bool, label: &str, p: &ThemePalette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, label));
+    let color = if resp.hovered() { p.text_primary } else { p.text_secondary };
+    let caret = if open { icons::CARET_DOWN } else { icons::CARET_RIGHT };
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        caret,
+        FontId::new(12.0, icon_family()),
+        color,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::new(12.0, medium_family()),
+        color,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// Space added on top of the 6px item spacing to get 14px between groups.
+const GROUP_GAP: f32 = 8.0;
+
 fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
-    let modal = Modal::new(Id::unique("mdm_new_dl_modal"))
+    let id = Id::unique("mdm_new_dl_modal");
+    let screen = ctx.content_rect().size();
+    // Fixed top edge: a centered modal would jump whenever its height changes.
+    // It only moves up when it would run past the bottom of the window.
+    let height = ctx.memory(|m| m.area_rect(id)).map_or(0.0, |r| r.height());
+    let top = ((screen.y - 416.0) * 0.5).min(screen.y - height - 16.0).max(16.0);
+    let modal = Modal::new(id)
+        .area(Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top)))
         .backdrop_color(p.backdrop)
         .frame(modal_frame(p));
+    let width = (screen.x - 48.0).min(560.0);
+    // Header, tabs, footer and frame stay fixed; only the body scrolls.
+    let body_height = (screen.y - 220.0).max(120.0);
+    let lang = app.lang;
+    let mut submit = false;
 
     let resp = modal.show(ctx, |ui| {
-        ui.set_width(560.0);
-        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 6.0;
 
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(crate::i18n::t(app.lang, "Yeni İndirme", "New Download"))
+                egui::RichText::new(t(lang, "Yeni İndirme", "New Download"))
                     .font(FontId::new(17.0, bold_family()))
                     .color(p.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, icons::X, crate::i18n::t(app.lang, "Kapat (Esc)", "Close (Esc)"), false, 26.0, p).clicked() {
+                if icon_button(ui, icons::X, t(lang, "Kapat (Esc)", "Close (Esc)"), false, 26.0, p).clicked() {
                     app.new_dialog.open = false;
                 }
             });
         });
+        ui.add_space(GROUP_GAP);
 
         let modes = [
-            crate::i18n::t(app.lang, "Tekli URL", "Single URL"),
-            crate::i18n::t(app.lang, "Toplu URL", "Batch URLs"),
+            t(lang, "Tekli URL", "Single URL"),
+            t(lang, "Toplu URL", "Batch URLs"),
             "Wildcard",
             "cURL",
         ];
-        segmented_tabs(ui, &modes, &mut app.new_dialog.mode, p);
-
-        let mut dup_changed = false;
-        match app.new_dialog.mode {
-            0 | 2 => {
-                let is_wc = app.new_dialog.mode == 2;
-                let lbl = if is_wc {
-                    crate::i18n::t(app.lang, "Wildcard URL (ör. https://ornek.com/parca_[01-10].rar)", "Wildcard URL (e.g. https://example.com/part_[01-10].rar)")
-                } else {
-                    crate::i18n::t(app.lang, "İndirme bağlantısı (URL)", "Download URL")
-                };
-                ui.label(egui::RichText::new(lbl).size(12.0).color(p.text_secondary));
-                let edit = egui::TextEdit::singleline(&mut app.new_dialog.url_text)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(if is_wc {
-                        "https://example.com/file_[01-12].zip"
-                    } else {
-                        "https://example.com/file.zip"
-                    });
-                let r = ui.add(edit);
-                if app.new_dialog.focus_url {
-                    r.request_focus();
-                    app.new_dialog.focus_url = false;
-                }
-                if r.changed() {
-                    dup_changed = true;
-                }
-                let u_trim = app.new_dialog.url_text.trim();
-                if !is_wc
-                    && (u_trim.contains(".m3u8") || u_trim.contains(".mpd"))
-                    && secondary_button(
-                        ui,
-                        Some(icons::FILM_STRIP),
-                        crate::i18n::t(app.lang, "Akış kalitelerini tara", "Inspect stream qualities"),
-                        p,
-                    )
-                    .clicked()
-                {
-                    app.inspect_media_url_async();
-                }
-            }
-            1 | 3 => {
-                let is_curl = app.new_dialog.mode == 3;
-                let lbl = if is_curl {
-                    crate::i18n::t(app.lang, "cURL komutu", "cURL command")
-                } else {
-                    crate::i18n::t(
-                        app.lang,
-                        "Her satıra bir http:// veya https:// bağlantısı",
-                        "One http:// or https:// URL per line",
-                    )
-                };
-                ui.label(egui::RichText::new(lbl).size(12.0).color(p.text_secondary));
-                ui.add(
-                    egui::TextEdit::multiline(&mut app.new_dialog.batch_text)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY),
-                );
-            }
-            _ => {}
+        if segmented_tabs(ui, &modes, &mut app.new_dialog.mode, p) {
+            app.new_dialog.focus_url = true;
         }
+        ui.add_space(GROUP_GAP);
 
-        let single_mode = app.new_dialog.mode == 0;
-        ui.columns(if single_mode { 2 } else { 1 }, |cols| {
-            let q_col = if single_mode {
-                cols[0].vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::t(app.lang, "Dosya adı (isteğe bağlı)", "Filename (optional)"))
-                            .size(12.0)
-                            .color(p.text_secondary),
-                    );
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut app.new_dialog.filename)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(crate::i18n::t(app.lang, "Otomatik", "Auto")),
-                        )
-                        .changed()
-                    {
-                        dup_changed = true;
-                    }
-                });
-                &mut cols[1]
-            } else {
-                &mut cols[0]
-            };
-            q_col.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(app.lang, "Kuyruk", "Queue"))
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                let qnames: Vec<String> = if app.queues.is_empty() {
-                    vec![crate::i18n::t(app.lang, "Genel", "General").into()]
-                } else {
-                    app.queues
-                        .iter()
-                        .map(|q| crate::i18n::queue_display_name(app.lang, &q.id, &q.name))
-                        .collect()
-                };
-                if app.new_dialog.queue_index >= qnames.len() {
-                    app.new_dialog.queue_index = 0;
-                }
-                egui::ComboBox::from_id_salt("new_dl_queue_cb")
-                    .width(248.0)
-                    .selected_text(&qnames[app.new_dialog.queue_index])
-                    .show_ui(ui, |ui| {
-                        for (i, n) in qnames.iter().enumerate() {
-                            ui.selectable_value(&mut app.new_dialog.queue_index, i, n);
-                        }
-                    });
-            });
-        });
+        ScrollArea::vertical()
+            .max_height(body_height)
+            // The modal sizes itself from the previous pass; without this it could not grow.
+            .min_scrolled_height(body_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| new_download_body(ui, app, p, &mut submit));
+        ui.add_space(GROUP_GAP);
 
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(crate::i18n::t(app.lang, "Kayıt klasörü", "Save folder"))
-                    .size(12.0)
-                    .color(p.text_secondary),
-            );
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 88.0).max(160.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.new_dialog.dest_dir).desired_width(w),
-                );
-                if secondary_button(
-                    ui,
-                    Some(icons::FOLDER),
-                    crate::i18n::t(app.lang, "Seç", "Browse"),
-                    p,
-                )
-                .clicked()
-                {
-                    app.pick_new_dest_folder();
-                }
-            });
-        });
-
-        // Collapsible advanced section
-        let adv_icon = if app.new_dialog.advanced_open {
-            icons::CARET_DOWN
-        } else {
-            icons::CARET_RIGHT
+        let has_input = match app.new_dialog.mode {
+            0 | 2 => !app.new_dialog.url_text.trim().is_empty(),
+            _ => !app.new_dialog.batch_text.trim().is_empty(),
         };
-        if ui
-            .add(
-                egui::Button::new(icon_text_job(
-                    adv_icon,
-                    crate::i18n::t(
-                        app.lang,
-                        "Gelişmiş (Bağlantı sayısı & Checksum)",
-                        "Advanced (Connections & Checksum)",
-                    ),
-                    12.0,
-                    12.0,
-                    medium_family(),
-                    p.text_secondary,
-                    p.text_secondary,
-                ))
-                .frame(false),
-            )
-            .clicked()
-        {
-            app.new_dialog.advanced_open = !app.new_dialog.advanced_open;
-        }
-        if app.new_dialog.advanced_open {
-            Frame::new()
-                .fill(p.surface_subtle)
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(if app.lang.is_en() {
-                                    format!("Connections: {}", app.new_dialog.connections)
-                                } else {
-                                    format!("Bağlantı sayısı: {}", app.new_dialog.connections)
-                                })
-                                .size(12.0)
-                                .color(p.text_secondary),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut app.new_dialog.connections, 1..=16)
-                                    .show_value(false),
-                            );
-                        });
-                        cols[1].vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(crate::i18n::t(app.lang, "Hız limiti (KB/s, 0 = limitsiz)", "Speed limit (KB/s, 0 = unlimited)"))
-                                    .size(12.0)
-                                    .color(p.text_secondary),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut app.new_dialog.speed_limit_kbps)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("0"),
-                            );
-                        });
-                    });
-                    if single_mode {
-                        ui.columns(2, |cols| {
-                            cols[0].vertical(|ui| {
-                                ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Kategori", "Category")).size(12.0).color(p.text_secondary));
-                                let mut cnames = vec![crate::i18n::t(app.lang, "Otomatik", "Auto").to_string()];
-                                cnames.extend(app.categories.iter().map(|c| crate::i18n::category_display_name(app.lang, &c.id, &c.name)));
-                                if app.new_dialog.category_index >= cnames.len() {
-                                    app.new_dialog.category_index = 0;
-                                }
-                                egui::ComboBox::from_id_salt("new_dl_cat_cb")
-                                    .width(210.0)
-                                    .selected_text(&cnames[app.new_dialog.category_index])
-                                    .show_ui(ui, |ui| {
-                                        for (i, n) in cnames.iter().enumerate() {
-                                            ui.selectable_value(&mut app.new_dialog.category_index, i, n);
-                                        }
-                                    });
-                            });
-                            cols[1].vertical(|ui| {
-                                ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Öncelik", "Priority")).size(12.0).color(p.text_secondary));
-                                let prios = [
-                                    crate::i18n::t(app.lang, "Düşük", "Low"),
-                                    crate::i18n::t(app.lang, "Normal", "Normal"),
-                                    crate::i18n::t(app.lang, "Yüksek", "High"),
-                                ];
-                                egui::ComboBox::from_id_salt("new_dl_prio_cb")
-                                    .width(180.0)
-                                    .selected_text(prios[app.new_dialog.priority_index.min(2)])
-                                    .show_ui(ui, |ui| {
-                                        for (i, n) in prios.iter().enumerate() {
-                                            ui.selectable_value(&mut app.new_dialog.priority_index, i, *n);
-                                        }
-                                    });
-                            });
-                        });
-                        ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Beklenen checksum", "Expected checksum")).size(12.0).color(p.text_secondary));
-                        ui.add(egui::TextEdit::singleline(&mut app.new_dialog.checksum).desired_width(f32::INFINITY).hint_text("sha256:... / md5:..."));
-                        ui.label(egui::RichText::new("Referer").size(12.0).color(p.text_secondary));
-                        ui.add(egui::TextEdit::singleline(&mut app.new_dialog.referer).desired_width(f32::INFINITY).hint_text("https://..."));
-                        ui.columns(2, |cols| {
-                            cols[0].vertical(|ui| {
-                                ui.label(egui::RichText::new("Cookie").size(12.0).color(p.text_secondary));
-                                ui.add(egui::TextEdit::singleline(&mut app.new_dialog.cookie).desired_width(f32::INFINITY).hint_text("sid=..."));
-                            });
-                            cols[1].vertical(|ui| {
-                                ui.label(egui::RichText::new("Authorization (RAM)").size(12.0).color(p.text_secondary));
-                                ui.add(egui::TextEdit::singleline(&mut app.new_dialog.authorization).password(true).desired_width(f32::INFINITY).hint_text("Bearer ..."));
-                            });
-                        });
-                        ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Özel başlıklar (Ad: Değer, satır başına)", "Custom headers (Name: Value, one per line)")).size(12.0).color(p.text_secondary));
-                        ui.add(egui::TextEdit::multiline(&mut app.new_dialog.custom_headers).desired_rows(2).desired_width(f32::INFINITY));
-                        ui.checkbox(&mut app.new_dialog.media_mode, crate::i18n::t(app.lang, "Akış/Medya modu (HLS/DASH)", "Stream/Media mode (HLS/DASH)"));
-                    }
-                });
-        }
-
-        if dup_changed {
-            app.trigger_duplicate_check();
-        }
-
-        if !app.new_dialog.duplicate_warning.is_empty() {
-            Frame::new()
-                .fill(p.warning_bg)
-                .stroke(Stroke::new(1.0, p.warning))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(icon_rich(icons::WARNING, 14.0, p.warning));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&app.new_dialog.duplicate_warning)
-                                    .size(12.0)
-                                    .color(p.warning),
-                            )
-                            .wrap(),
-                        );
-                    });
-                });
-        }
-
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(
-                    ui,
-                    Some(icons::DOWNLOAD_SIMPLE),
-                    crate::i18n::t(app.lang, "Başlat", "Start"),
-                    p,
-                )
-                .clicked()
-                {
-                    app.submit_new_dialog();
-                }
-                if secondary_button(
-                    ui,
-                    None,
-                    crate::i18n::t(app.lang, "Vazgeç", "Cancel"),
-                    p,
-                )
-                .clicked()
-                {
+                ui.add_enabled_ui(has_input, |ui| {
+                    if primary_button(ui, Some(icons::DOWNLOAD_SIMPLE), t(lang, "Başlat", "Start"), p).clicked() {
+                        submit = true;
+                    }
+                });
+                if secondary_button(ui, None, t(lang, "Vazgeç", "Cancel"), p).clicked() {
                     app.new_dialog.open = false;
+                }
+                // In the footer, because it arrives late and must not push anything around.
+                let warning = &app.new_dialog.duplicate_warning;
+                if matches!(app.new_dialog.mode, 0 | 2) && has_input && !warning.is_empty() {
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(icon_rich(icons::WARNING, 14.0, p.warning));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(warning).size(12.0).color(p.warning)).truncate(),
+                        );
+                    });
                 }
             });
         });
     });
 
-    if resp.should_close() {
+    if submit {
+        app.submit_new_dialog();
+    }
+    // No close on backdrop click: that would throw away the typed input.
+    if resp.is_top_modal
+        && !resp.any_popup_open
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         app.new_dialog.open = false;
+    }
+}
+
+fn new_download_body(ui: &mut egui::Ui, app: &mut MdmApp, p: &ThemePalette, submit: &mut bool) {
+    let lang = app.lang;
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let focus = app.new_dialog.focus_url && !ui.is_sizing_pass();
+
+    let mut dup_changed = false;
+    match app.new_dialog.mode {
+        0 | 2 => {
+            let is_wc = app.new_dialog.mode == 2;
+            field_label(
+                ui,
+                if is_wc {
+                    t(lang, "Wildcard URL (ör. https://ornek.com/parca_[01-10].rar)", "Wildcard URL (e.g. https://example.com/part_[01-10].rar)")
+                } else {
+                    t(lang, "İndirme bağlantısı (URL)", "Download URL")
+                },
+                p,
+            );
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(text) = paste_button(ui, app, p) {
+                        app.new_dialog.url_text = crate::platform::extract_http_url(&text)
+                            .unwrap_or_else(|| text.trim().to_string());
+                        app.new_dialog.focus_url = true;
+                        dup_changed = true;
+                    }
+                    let r = ui.add(line_edit(&mut app.new_dialog.url_text).hint_text(if is_wc {
+                        "https://example.com/file_[01-12].zip"
+                    } else {
+                        "https://example.com/file.zip"
+                    }));
+                    if focus {
+                        focus_field(ui.ctx(), &r, &app.new_dialog.url_text, app.new_dialog.select_all_url);
+                        app.new_dialog.focus_url = false;
+                        app.new_dialog.select_all_url = false;
+                    }
+                    if r.changed() {
+                        dup_changed = true;
+                    }
+                    if r.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !egui::Popup::is_any_open(ui.ctx())
+                        && !app.new_dialog.url_text.trim().is_empty()
+                    {
+                        *submit = true;
+                    }
+                });
+            });
+
+            let u_trim = app.new_dialog.url_text.trim();
+            if !is_wc
+                && (u_trim.contains(".m3u8") || u_trim.contains(".mpd"))
+                && secondary_button(
+                    ui,
+                    Some(icons::FILM_STRIP),
+                    t(lang, "Akış kalitelerini tara", "Inspect stream qualities"),
+                    p,
+                )
+                .clicked()
+            {
+                app.inspect_media_url_async();
+            }
+        }
+        1 | 3 => {
+            let lbl = if app.new_dialog.mode == 3 {
+                t(lang, "cURL komutu", "cURL command")
+            } else {
+                t(lang, "Her satıra bir http:// veya https:// bağlantısı", "One http:// or https:// URL per line")
+            };
+            ui.horizontal(|ui| {
+                field_label(ui, lbl, p);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(text) = paste_button(ui, app, p) {
+                        app.new_dialog.batch_text = text;
+                        app.new_dialog.focus_url = true;
+                    }
+                });
+            });
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut app.new_dialog.batch_text)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY),
+            );
+            if focus {
+                focus_field(ui.ctx(), &r, &app.new_dialog.batch_text, false);
+                app.new_dialog.focus_url = false;
+            }
+        }
+        _ => {}
+    }
+    ui.add_space(GROUP_GAP);
+
+    let single_mode = app.new_dialog.mode == 0;
+    ui.columns(if single_mode { 2 } else { 1 }, |cols| {
+        let q_col = if single_mode {
+            cols[0].vertical(|ui| {
+                field_label(ui, t(lang, "Dosya adı (isteğe bağlı)", "Filename (optional)"), p);
+                if ui
+                    .add(line_edit(&mut app.new_dialog.filename).hint_text(t(lang, "Otomatik", "Auto")))
+                    .changed()
+                {
+                    dup_changed = true;
+                }
+            });
+            &mut cols[1]
+        } else {
+            &mut cols[0]
+        };
+        q_col.vertical(|ui| {
+            field_label(ui, t(lang, "Kuyruk", "Queue"), p);
+            let qnames: Vec<String> = if app.queues.is_empty() {
+                vec![t(lang, "Genel", "General").into()]
+            } else {
+                app.queues
+                    .iter()
+                    .map(|q| crate::i18n::queue_display_name(lang, &q.id, &q.name))
+                    .collect()
+            };
+            if app.new_dialog.queue_index >= qnames.len() {
+                app.new_dialog.queue_index = 0;
+            }
+            egui::ComboBox::from_id_salt("new_dl_queue_cb")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(&qnames[app.new_dialog.queue_index])
+                .show_ui(ui, |ui| {
+                    for (i, n) in qnames.iter().enumerate() {
+                        ui.selectable_value(&mut app.new_dialog.queue_index, i, n);
+                    }
+                });
+        });
+    });
+    ui.add_space(GROUP_GAP);
+
+    field_label(ui, t(lang, "Kayıt klasörü", "Save folder"), p);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if secondary_button(ui, Some(icons::FOLDER), t(lang, "Seç", "Browse"), p).clicked() {
+                app.pick_new_dest_folder();
+            }
+            ui.add(line_edit(&mut app.new_dialog.dest_dir));
+        });
+    });
+    ui.add_space(GROUP_GAP);
+
+    if advanced_toggle(
+        ui,
+        app.new_dialog.advanced_open,
+        t(lang, "Gelişmiş (Bağlantı sayısı & Checksum)", "Advanced (Connections & Checksum)"),
+        p,
+    ) {
+        app.new_dialog.advanced_open = !app.new_dialog.advanced_open;
+    }
+    if app.new_dialog.advanced_open {
+        Frame::new()
+            .fill(p.surface_subtle)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        field_label(
+                            ui,
+                            if lang.is_en() {
+                                format!("Connections: {}", app.new_dialog.connections)
+                            } else {
+                                format!("Bağlantı sayısı: {}", app.new_dialog.connections)
+                            },
+                            p,
+                        );
+                        ui.spacing_mut().slider_width = ui.available_width();
+                        ui.add(egui::Slider::new(&mut app.new_dialog.connections, 1..=16).show_value(false));
+                    });
+                    cols[1].vertical(|ui| {
+                        field_label(ui, t(lang, "Hız limiti (KB/s, 0 = limitsiz)", "Speed limit (KB/s, 0 = unlimited)"), p);
+                        ui.add(line_edit(&mut app.new_dialog.speed_limit_kbps).hint_text("0"));
+                    });
+                });
+                if app.new_dialog.mode != 0 {
+                    return;
+                }
+                ui.add_space(GROUP_GAP);
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        field_label(ui, t(lang, "Kategori", "Category"), p);
+                        let mut cnames = vec![t(lang, "Otomatik", "Auto").to_string()];
+                        cnames.extend(app.categories.iter().map(|c| crate::i18n::category_display_name(lang, &c.id, &c.name)));
+                        if app.new_dialog.category_index >= cnames.len() {
+                            app.new_dialog.category_index = 0;
+                        }
+                        egui::ComboBox::from_id_salt("new_dl_cat_cb")
+                            .width(ui.available_width())
+                            .truncate()
+                            .selected_text(&cnames[app.new_dialog.category_index])
+                            .show_ui(ui, |ui| {
+                                for (i, n) in cnames.iter().enumerate() {
+                                    ui.selectable_value(&mut app.new_dialog.category_index, i, n);
+                                }
+                            });
+                    });
+                    cols[1].vertical(|ui| {
+                        field_label(ui, t(lang, "Öncelik", "Priority"), p);
+                        let prios = [
+                            t(lang, "Düşük", "Low"),
+                            t(lang, "Normal", "Normal"),
+                            t(lang, "Yüksek", "High"),
+                        ];
+                        egui::ComboBox::from_id_salt("new_dl_prio_cb")
+                            .width(ui.available_width())
+                            .truncate()
+                            .selected_text(prios[app.new_dialog.priority_index.min(2)])
+                            .show_ui(ui, |ui| {
+                                for (i, n) in prios.iter().enumerate() {
+                                    ui.selectable_value(&mut app.new_dialog.priority_index, i, *n);
+                                }
+                            });
+                    });
+                });
+                ui.add_space(GROUP_GAP);
+                field_label(ui, t(lang, "Beklenen checksum", "Expected checksum"), p);
+                ui.add(line_edit(&mut app.new_dialog.checksum).hint_text("sha256:... / md5:..."));
+                ui.add_space(GROUP_GAP);
+                field_label(ui, "Referer", p);
+                ui.add(line_edit(&mut app.new_dialog.referer).hint_text("https://..."));
+                ui.add_space(GROUP_GAP);
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        field_label(ui, "Cookie", p);
+                        ui.add(line_edit(&mut app.new_dialog.cookie).hint_text("sid=..."));
+                    });
+                    cols[1].vertical(|ui| {
+                        field_label(ui, "Authorization (RAM)", p);
+                        ui.add(line_edit(&mut app.new_dialog.authorization).password(true).hint_text("Bearer ..."));
+                    });
+                });
+                ui.add_space(GROUP_GAP);
+                field_label(ui, t(lang, "Özel başlıklar (Ad: Değer, satır başına)", "Custom headers (Name: Value, one per line)"), p);
+                ui.add(egui::TextEdit::multiline(&mut app.new_dialog.custom_headers).desired_rows(2).desired_width(f32::INFINITY));
+                ui.add_space(GROUP_GAP);
+                ui.checkbox(&mut app.new_dialog.media_mode, t(lang, "Akış/Medya modu (HLS/DASH)", "Stream/Media mode (HLS/DASH)"));
+            });
+    }
+
+    if dup_changed {
+        if app.new_dialog.url_text.trim().is_empty() {
+            app.new_dialog.duplicate_warning.clear();
+        }
+        app.trigger_duplicate_check();
     }
 }
 
@@ -1924,4 +1996,33 @@ fn speed_limit_combo(
             .response
             .on_hover_text(t(lang, "Hız sınırı", "Speed limit"));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{focus_field, line_edit};
+
+    fn pass(ctx: &egui::Context, events: Vec<egui::Event>, text: &mut String, focus: bool) {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let r = ui.add(line_edit(text));
+            if focus {
+                focus_field(ui.ctx(), &r, text, true);
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn paste_replaces_a_prefilled_url() {
+        let ctx = egui::Context::default();
+        let mut text = String::from("https://old.example/file.zip");
+        pass(&ctx, Vec::new(), &mut text, true);
+        pass(&ctx, Vec::new(), &mut text, false);
+        pass(&ctx, vec![egui::Event::Paste("https://new.example/a.zip".into())], &mut text, false);
+        assert_eq!(text, "https://new.example/a.zip");
+    }
 }

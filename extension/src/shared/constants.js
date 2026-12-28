@@ -1,5 +1,5 @@
 export const HOST = "com.mydownloadmanager.host";
-export const EXTENSION_VERSION = "0.4.2";
+export const EXTENSION_VERSION = "0.4.3";
 
 export const CAPTURE_TIMEOUT_MS = 20000;
 export const CAPTURE_DEADLINE_MARGIN_MS = 2000;

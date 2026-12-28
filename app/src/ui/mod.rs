@@ -171,6 +171,8 @@ pub struct StatusCounts {
 pub struct NewDownloadState {
     pub open: bool,
     pub focus_url: bool,
+    /// Select the whole prefilled URL on the next focus, so typing replaces it.
+    pub select_all_url: bool,
     pub mode: usize,
     pub url_text: String,
     pub batch_text: String,
@@ -196,6 +198,7 @@ impl Default for NewDownloadState {
         Self {
             open: false,
             focus_url: false,
+            select_all_url: false,
             mode: 0,
             url_text: String::new(),
             batch_text: String::new(),
@@ -1923,6 +1926,11 @@ impl MdmApp {
     }
 
     pub fn open_new_dialog(&mut self) {
+        let url = platform::read_clipboard().and_then(|t| platform::extract_http_url(&t));
+        self.open_new_dialog_with(url);
+    }
+
+    fn open_new_dialog_with(&mut self, url: Option<String>) {
         let s = self.manager.settings.lock().clone();
         self.new_dialog = NewDownloadState {
             open: true,
@@ -1932,12 +1940,22 @@ impl MdmApp {
             connections: s.connections,
             ..Default::default()
         };
-        if let Some(text) = platform::read_clipboard() {
-            if let Some(url) = platform::extract_http_url(&text) {
-                self.new_dialog.url_text = url;
-                self.trigger_duplicate_check();
-            }
+        if let Some(url) = url {
+            self.new_dialog.url_text = url;
+            self.new_dialog.select_all_url = true;
+            self.trigger_duplicate_check();
         }
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.new_dialog.open
+            || self.refresh_modal.open
+            || self.queue_modal.open
+            || self.category_modal.open
+            || self.confirm_quit_open
+            || self.confirm_delete.is_some()
+            || self.auth_modal.is_some()
+            || self.media_picker.is_some()
     }
 
     pub fn enqueue_quick_url(&mut self, url: String) {
@@ -3170,21 +3188,22 @@ impl MdmApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let modal_open = self.new_dialog.open
-            || self.refresh_modal.open
-            || self.queue_modal.open
-            || self.category_modal.open;
+        let modal_open = self.any_modal_open();
         let typing = ctx.egui_wants_keyboard_input();
 
-        let (ctrl_f, ctrl_n, ctrl_a, ctrl_v, ctrl_c, ctrl_comma, esc, del, space, enter, up, down) =
+        let (ctrl_f, ctrl_n, ctrl_a, pasted, ctrl_c, ctrl_comma, esc, del, space, enter, up, down) =
             ctx.input(|i| {
                 let cmd = i.modifiers.ctrl || i.modifiers.command;
                 (
                     cmd && i.key_pressed(Key::F),
                     cmd && i.key_pressed(Key::N),
                     cmd && i.key_pressed(Key::A),
-                    cmd && i.key_pressed(Key::V),
-                    cmd && i.key_pressed(Key::C),
+                    // egui-winit turns Ctrl+V / Ctrl+C into these events instead of key presses.
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Paste(text) => Some(text.clone()),
+                        _ => None,
+                    }),
+                    i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
                     cmd && i.key_pressed(Key::Comma),
                     i.key_pressed(Key::Escape),
                     i.key_pressed(Key::Delete),
@@ -3235,16 +3254,9 @@ impl MdmApp {
         if ctrl_n && !modal_open {
             self.open_new_dialog();
         }
-        if esc {
-            if self.new_dialog.open {
-                self.new_dialog.open = false;
-            } else if self.refresh_modal.open {
-                self.refresh_modal.open = false;
-            } else if self.queue_modal.open {
-                self.queue_modal.open = false;
-            } else if self.category_modal.open {
-                self.category_modal.open = false;
-            } else if self.confirm_open.is_some() {
+        // Open modals handle Esc themselves (popups and stacking included).
+        if esc && !modal_open {
+            if self.confirm_open.is_some() {
                 self.confirm_open = None;
             } else if self.inspector_open {
                 self.inspector_open = false;
@@ -3258,21 +3270,8 @@ impl MdmApp {
         if ctrl_a {
             self.select_all_visible();
         }
-        if ctrl_v {
-            if let Some(text) = platform::read_clipboard() {
-                if let Some(url) = platform::extract_http_url(&text) {
-                    self.new_dialog = NewDownloadState {
-                        open: true,
-                        focus_url: true,
-                        mode: 0,
-                        url_text: url,
-                        dest_dir: self.manager.settings.lock().download_dir.clone(),
-                        connections: self.manager.settings.lock().connections,
-                        ..Default::default()
-                    };
-                    self.trigger_duplicate_check();
-                }
-            }
+        if let Some(url) = pasted.as_deref().and_then(platform::extract_http_url) {
+            self.open_new_dialog_with(Some(url));
         }
         if del {
             if self.selected_ids.len() > 1 {

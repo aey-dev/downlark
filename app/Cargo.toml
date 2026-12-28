@@ -24,6 +24,7 @@ mdm-proto = { path = "../proto" }
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "accesskit",
+    "clipboard",
 ] }
 egui = "0.38"
 egui-phosphor = "0.15"

@@ -70,7 +70,7 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
   3. Beta sürecinde sürüm adı içinde `-beta` kullanılır (ör. `v0.3.0-beta`), ancak GitHub Release **`Pre-release` olarak işaretlenmez** (`Latest` olarak ana sayfada görünmesi için `.github/workflows/release.yml` varsayılanı `is_pre="false"`). Kararlı sürümde düz `vX.Y.Z` kullanılır.
   4. Annotated tag oluşturulup (`git tag -a vX.Y.Z-beta.N -m "..."`) push edilerek (`git push origin vX.Y.Z-beta.N`) GitHub Actions release hattı (`SHA256SUMS.txt` + `attest-build-provenance` + AMO imzalı `.xpi`) tetiklenir.
 
-## 8. Güncel Durum (`v0.4.2-beta`) ve İleriye Dönük Kurallar
+## 8. Güncel Durum (`v0.4.3-beta`) ve İleriye Dönük Kurallar
 
 - **Son durum (`v0.3.6-beta`):**
   - Masaüstü: Çift dil (`TR / EN`), tam Türkçe/Unicode dosya adı onarımı (`windows-1254`/`iso-8859-9`/mojibake/`PYTHONUTF8=1`), ayrı **Klasörler & Kategoriler** sekmesi, ortalanmış arama çubuğu, ana pencereyi kaldırmadan açılan IDM tarzı küçük **İndirme Yakalandı** ikincil native penceresi (`show_viewport_immediate`), `ITaskbarList3`, adaptif tepsi simgesi, `window_state_json`, sanallaştırılmış liste, gelişmiş Inspector, Zamanlayıcı v2, **Akıllı Eklenti Merkezi** (Firefox `.xpi` + Chromium yerinde güncelleme), sadeleştirilmiş **Araçlar & Veri** kartları + tek tıkla yönetilen `yt-dlp`/`ffmpeg`/`deno` kurulumu, **SemVer** + `SHA256SUMS.txt` doğrulamalı **uygulama içi otomatik güncelleyici** (`app/src/updater.rs`).
@@ -78,6 +78,7 @@ Bu dosya, bu depoda çalışan tüm yapay zekâ ajanları ve geliştiriciler iç
   - Eklenti & CI: 4 sekmeli popup, `contextMenus`, medya rozeti, `storage.session`, `repairMojibake` + percent-decode onarımı, YouTube/Vimeo/Twitch/Dailymotion sayfa videosu algılama (`recordPageVideo`), kapalı Shadow DOM **video üstü hover indirme butonu** (`video-overlay.js`, sıfır `backdrop-filter`/`filter` RTX VSR/HDR uyumlu, site bazlı/global kapatılabilir), 42 Node testi yeşil.
   - `v0.3.6-beta`: `yt-dlp` video/ses akışları `ytdlp_stream.rs` ile kaldığı yerden sürer (`.part` + `.part.meta`, `Range`/`If-Range`, `200` asla eklenmez) ve toplam boyut birleşik gösterilir; güncelleyici çalışan `mdm-native-host.exe`'yi yeniden adlandırarak değiştirir, hata olursa geri alır, `apply-update.ps1` UTF-8 BOM ile yazılır; Firefox için yalnızca `-signed.xpi` seçilir; dar pencerede başlık araçları alt satıra iner.
   - `v0.4.2-beta`: `setup.exe`, sade release varlıkları, ek Chromium kimliklerinin native host'ta geçerli olması, mağaza paketinde video üstü düğmenin kaldırılması.
+  - `v0.4.3-beta`: `eframe` `clipboard` özelliği açıldı (gerçek Windows panosu; kapatılmaz), Yeni İndirme penceresi yenilendi, modal açıkken arkadaki satırlar fareye tepki vermez.
 - **İlerisi için yapılacaklar:**
   - `release.yml` içindeki AMO `web-ext sign` adımına (ilk manuel inceleme sonrası timeout riski varsa) dayanıklılık/uyarı stratejisi eklemek.
   - Gerçek ortam beta saha testleri: Firefox (imzalı `.xpi`, Private / Containers), Chromium MV3, YouTube hover rozeti ve tek tık `ffmpeg` / `yt-dlp` / `deno` kurulumu.
