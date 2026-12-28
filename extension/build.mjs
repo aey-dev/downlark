@@ -20,6 +20,8 @@ export const CHROMIUM_PUBLIC_KEY_B64 =
 export const EXPECTED_CHROMIUM_EXTENSION_ID = "clfbglfpfmgfdfkpkdbakicjbbhjpeen";
 export const FIREFOX_EXTENSION_ID = "my-download-manager@aey-dev.github.io";
 
+const VIDEO_OVERLAY_SCRIPT = "content/video-overlay.js";
+
 function readWorkspaceVersion() {
   const cargoPath = path.join(REPO_ROOT, "Cargo.toml");
   const text = fs.readFileSync(cargoPath, "utf8");
@@ -223,7 +225,8 @@ function firefoxManifest() {
   };
 }
 
-function chromiumManifest({ includeKey = true } = {}) {
+// store: true builds the Chrome Web Store / Edge Add-ons upload (no key, no on-video overlay).
+function chromiumManifest({ store = false } = {}) {
   const m = {
     manifest_version: 3,
     name: "__MSG_extName__",
@@ -290,7 +293,9 @@ function chromiumManifest({ includeKey = true } = {}) {
       default_icon: iconsMap(),
     },
   };
-  if (includeKey) {
+  if (store) {
+    m.content_scripts = m.content_scripts.filter((cs) => !cs.js.includes(VIDEO_OVERLAY_SCRIPT));
+  } else {
     m.key = CHROMIUM_PUBLIC_KEY_B64;
   }
   return m;
@@ -322,7 +327,9 @@ function buildTarget(target, outDir, manifest) {
 
   copyFileEnsureDir(path.join(SRC_DIR, "content", "bypass.js"), path.join(outDir, "content", "bypass.js"));
   copyFileEnsureDir(path.join(SRC_DIR, "content", "track-watcher.js"), path.join(outDir, "content", "track-watcher.js"));
-  copyFileEnsureDir(path.join(SRC_DIR, "content", "video-overlay.js"), path.join(outDir, "content", "video-overlay.js"));
+  if (manifest.content_scripts.some((cs) => cs.js.includes(VIDEO_OVERLAY_SCRIPT))) {
+    copyFileEnsureDir(path.join(SRC_DIR, VIDEO_OVERLAY_SCRIPT), path.join(outDir, VIDEO_OVERLAY_SCRIPT));
+  }
 
   if (target === "chromium") {
     copyFileEnsureDir(path.join(SRC_DIR, "content", "hls-hook.js"), path.join(outDir, "content", "hls-hook.js"));
@@ -445,8 +452,8 @@ export function buildAll() {
   }
 
   buildTarget("firefox", DIST_FIREFOX, firefoxManifest());
-  buildTarget("chromium", DIST_CHROMIUM, chromiumManifest({ includeKey: true }));
-  buildTarget("chromium", DIST_CHROMIUM_STORE, chromiumManifest({ includeKey: false }));
+  buildTarget("chromium", DIST_CHROMIUM, chromiumManifest());
+  buildTarget("chromium", DIST_CHROMIUM_STORE, chromiumManifest({ store: true }));
   writeZipFromDir(DIST_FIREFOX, DIST_FIREFOX_XPI);
   copyFirefoxToRoot();
 

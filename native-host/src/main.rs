@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use mdm_proto::{
-    caller_allowed, read_frame_sync, write_frame_sync, IpcReply, RejectReason, MAX_IPC_FRAME,
+    caller_allowed_with_ids, read_frame_sync, write_frame_sync, IpcReply, RejectReason, MAX_IPC_FRAME,
     MAX_NATIVE_OUT_FRAME, PIPE_NAME,
 };
 use serde_json::{json, Value};
@@ -59,9 +59,20 @@ impl ActiveCounter {
     }
 }
 
+/// IDs the user added in Settings, read from the manifest the app registered
+/// (same folder rule as `manifest_dir()` in the app).
+fn extra_chromium_ids() -> Vec<String> {
+    let Some(local) = env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let installed = PathBuf::from(local).join("my-download-manager");
+    let dir = mdm_proto::portable::resolve_data_dir(installed);
+    mdm_proto::registration::extra_chromium_ids_in(&dir)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if !caller_allowed(&args) {
+    if !caller_allowed_with_ids(&args, &extra_chromium_ids()) {
         eprintln!("mdm-native-host: caller not allowed");
         process::exit(1);
     }

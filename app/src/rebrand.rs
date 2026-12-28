@@ -24,8 +24,11 @@ const PUBLISHER: &str = "Downlark Contributors";
 const SHORTCUT: &str = "Downlark.lnk";
 const LEGACY_SHORTCUT: &str = "My Download Manager.lnk";
 const LEGACY_AUMID: &str = "MyDownloadManager.App";
-const UNINSTALL_SUBKEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager";
+/// Installed Apps entries: one written by `Downlark-Setup-x64.exe`, one by `install-app.ps1`.
+const UNINSTALL_SUBKEYS: [&str; 2] = [
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager_is1",
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager",
+];
 const AUMID_ROOT: &str = r"Software\Classes\AppUserModelId";
 const UNINSTALLER: &[u8] = include_bytes!("../../scripts/uninstall-app.ps1");
 const ICON: &[u8] = include_bytes!("../icons/app.ico");
@@ -47,12 +50,13 @@ pub fn spawn_refresh() {
 fn refresh(version: &str) -> io::Result<bool> {
     let exe = std::env::current_exe()?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(entry) = hkcu.open_subkey_with_flags(UNINSTALL_SUBKEY, KEY_READ | KEY_WRITE) else {
+    let stale = UNINSTALL_SUBKEYS
+        .iter()
+        .filter_map(|subkey| hkcu.open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE).ok())
+        .find(|entry| needs_refresh(entry, &exe, version));
+    let Some(entry) = stale else {
         return Ok(false);
     };
-    if !needs_refresh(&entry, &exe, version) {
-        return Ok(false);
-    }
 
     {
         let _com = ComGuard::new()?;

@@ -647,6 +647,14 @@ describe("build artifacts: dist/firefox, dist/chromium, root mirror, CSS rules",
     );
     assert.equal("key" in storeManifest, false, "chromium-store manifest must omit key");
     assert.equal(storeManifest.default_locale, "en");
+
+    const overlay = "content/video-overlay.js";
+    for (const [target, expected] of [["firefox", true], ["chromium", true], ["chromium-store", false]]) {
+      const dir = path.join(EXT_DIR, "dist", target);
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+      assert.equal(manifest.content_scripts.some((cs) => cs.js.includes(overlay)), expected, `${target} manifest overlay`);
+      assert.equal(fs.existsSync(path.join(dir, overlay)), expected, `${target} overlay file`);
+    }
     assert.ok(fs.existsSync(path.join(EXT_DIR, "dist", "chromium-store", "icons", "icon-128.png")));
     assert.ok(fs.existsSync(path.join(EXT_DIR, "dist", "chromium-store", "_locales", "tr", "messages.json")));
     assert.ok(fs.existsSync(path.join(EXT_DIR, "dist", "chromium-store", "_locales", "en", "messages.json")));

@@ -296,7 +296,11 @@ pub fn run() {
         if let Some(host_exe) = find_sibling_native_host() {
             let mdir = manifest_dir();
             let _ = std::fs::create_dir_all(&mdir);
-            if let Err(err) = mdm_proto::registration::ensure_registered(&host_exe, &mdir) {
+            if let Err(err) = mdm_proto::registration::ensure_registered_with_ids(
+                &host_exe,
+                &mdir,
+                &settings.extra_chromium_ids,
+            ) {
                 platform::log_warn("native-host", format!("auto-register failed: {err}"));
             }
         }

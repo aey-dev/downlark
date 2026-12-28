@@ -1301,14 +1301,24 @@ mod tests {
         assert!(dir.path().join("my-download-manager.exe").is_file());
 
         let base = "https://github.com/aey-dev/downlark/releases/download/v0.4.0-beta/";
-        let assets: Vec<_> = ["mdm-portable-windows-x64.zip", "my-download-manager-windows-x64.zip"]
+        let assets: Vec<_> = [
+            "Downlark-Extension-Chromium.zip",
+            "Downlark-Extension-Firefox-signed.xpi",
+            "Downlark-Portable-x64.zip",
+            "Downlark-Setup-x64.exe",
+            "Downlark-Update-x64.zip",
+            "SHA256SUMS.txt",
+        ]
             .iter()
             .map(|n| serde_json::json!({"name": n, "browser_download_url": format!("{base}{n}"), "size": 1}))
             .collect();
         let release = serde_json::json!({"tag_name": "v0.4.0-beta", "assets": assets});
         let info = parse_release_json(&release).unwrap();
-        assert_eq!(info.app_asset_for_mode(false).unwrap().name, "my-download-manager-windows-x64.zip");
-        assert_eq!(info.app_asset_for_mode(true).unwrap().name, "mdm-portable-windows-x64.zip");
+        assert_eq!(info.app_asset_for_mode(false).unwrap().name, "Downlark-Update-x64.zip");
+        assert_eq!(info.app_asset_for_mode(true).unwrap().name, "Downlark-Portable-x64.zip");
+        assert_eq!(info.chromium_zip.unwrap().name, "Downlark-Extension-Chromium.zip");
+        assert_eq!(info.firefox_xpi.unwrap().name, "Downlark-Extension-Firefox-signed.xpi");
+        assert!(info.sha256sums_url.is_some());
     }
 
     #[test]

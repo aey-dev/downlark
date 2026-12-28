@@ -102,9 +102,12 @@ foreach ($aumid in @($AppAumid, $LegacyAppAumid)) {
     Remove-Item -Path $aumidKey -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
-$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager"
-if (Test-Path $uninstallKey) {
-  Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+# "_is1" is the entry of a copy installed by Downlark-Setup-x64.exe
+foreach ($entry in @("MyDownloadManager", "MyDownloadManager_is1")) {
+  $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$entry"
+  if (Test-Path $uninstallKey) {
+    Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 
 # Remove manifests (both %LOCALAPPDATA% and legacy %APPDATA%)

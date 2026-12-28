@@ -1743,8 +1743,12 @@ impl MdmApp {
         self.clipboard_enabled
             .store(next.clipboard_watch, Ordering::SeqCst);
 
+        let old_ids = self.manager.settings.lock().extra_chromium_ids.clone();
         match self.manager.update_settings(next) {
             Ok(saved) => {
+                if saved.extra_chromium_ids != old_ids {
+                    renew_browser_manifest(saved.extra_chromium_ids.clone());
+                }
                 self.lang = crate::i18n::resolve_lang(&saved.language);
                 self.speed_limit_index = format::speed_limit_index_for_bps(saved.speed_limit_bps);
                 self.settings_draft = SettingsDraft::from_settings(&saved);
@@ -3413,6 +3417,25 @@ impl MdmApp {
             }
         }
     }
+}
+
+/// Browsers and the native host both read the allowed extension IDs from the manifest, so a
+/// changed list is written there at once. Does nothing while the host is not registered.
+fn renew_browser_manifest(extra_ids: Vec<String>) {
+    std::thread::spawn(move || {
+        let dir = crate::manifest_dir();
+        if !mdm_proto::registration::chromium_manifest_path(&dir).is_file() {
+            return;
+        }
+        let Some(host) = crate::find_sibling_native_host() else {
+            return;
+        };
+        if let Err(err) =
+            mdm_proto::registration::ensure_registered_with_ids(&host, &dir, &extra_ids)
+        {
+            platform::log_warn("native-host", format!("manifest not renewed: {err}"));
+        }
+    });
 }
 
 impl eframe::App for MdmApp {

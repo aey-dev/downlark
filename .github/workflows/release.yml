@@ -172,31 +172,32 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
 
-          Copy-Item -Path "target\release\my-download-manager.exe" -Destination "release-assets\my-download-manager-windows-x64.exe" -Force
-          Copy-Item -Path "target\release\mdm-native-host.exe" -Destination "release-assets\mdm-native-host-windows-x64.exe" -Force
-
           & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable-pack.ps1 -BinDir target\release -OutDir dist\MyDownloadManager-portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path "dist\MyDownloadManager-portable\*" -DestinationPath "release-assets\mdm-portable-windows-x64.zip" -Force
+          Compress-Archive -Path "dist\MyDownloadManager-portable\*" -DestinationPath "release-assets\Downlark-Portable-x64.zip" -Force
 
-          # Installed copies update from this ZIP: portable.txt would move them to an empty data folder.
+          # Installed layout, for the in-app updater ZIP and the setup.
+          # portable.txt would move installed copies to an empty data folder.
           $installedDir = "dist\MyDownloadManager-installed"
           if (Test-Path $installedDir) { Remove-Item -Path $installedDir -Recurse -Force }
           Copy-Item -Path "dist\MyDownloadManager-portable" -Destination $installedDir -Recurse -Force
           Remove-Item -Path "$installedDir\portable.txt", "$installedDir\PORTABLE-README.txt" -Force
           Copy-Item -Path "scripts\uninstall-app.ps1" -Destination $installedDir -Force
-          Compress-Archive -Path "$installedDir\*" -DestinationPath "release-assets\my-download-manager-windows-x64.zip" -Force
+          Compress-Archive -Path "$installedDir\*" -DestinationPath "release-assets\Downlark-Update-x64.zip" -Force
 
-          if (Test-Path "extension\dist\mdm-extension-firefox.xpi") {
-            Copy-Item -Path "extension\dist\mdm-extension-firefox.xpi" -Destination "release-assets\mdm-extension-firefox.xpi" -Force
-          }
+          if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw "Missing workspace version" }
+          $version = $Matches[1]
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 is missing on this runner" }
+          & $iscc /Q "/DAppVersion=$version" "/DSourceDir=$((Resolve-Path $installedDir).Path)" "/DOutputDir=$((Resolve-Path release-assets).Path)" installer\downlark.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           if (Test-Path "extension\dist\signed") {
             Get-ChildItem -Path "extension\dist\signed" -Filter "*.xpi" | Select-Object -First 1 | ForEach-Object {
-              Copy-Item -Path $_.FullName -Destination "release-assets\mdm-extension-firefox-signed.xpi" -Force
+              Copy-Item -Path $_.FullName -Destination "release-assets\Downlark-Extension-Firefox-signed.xpi" -Force
             }
           }
-          Compress-Archive -Path "extension\dist\chromium\*" -DestinationPath "release-assets\mdm-extension-chromium.zip" -Force
-          Compress-Archive -Path "extension\dist\chromium-store\*" -DestinationPath "release-assets\mdm-extension-chromium-store.zip" -Force
+          Compress-Archive -Path "extension\dist\chromium\*" -DestinationPath "release-assets\Downlark-Extension-Chromium.zip" -Force
 
           $lines = Get-ChildItem -Path "release-assets" -File |
             Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
@@ -208,6 +209,32 @@ jobs:
           $utf8NoBom = New-Object System.Text.UTF8Encoding $false
           [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "release-assets").Path "SHA256SUMS.txt"), (($lines -join "`n") + "`n"), $utf8NoBom)
           Get-ChildItem -Path "release-assets" | Select-Object Name, Length
+
+      - name: Try the setup (silent install and uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $app = "$env:LOCALAPPDATA\Programs\MyDownloadManager"
+          $entry = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDownloadManager_is1"
+          $setup = Start-Process "release-assets\Downlark-Setup-x64.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Setup failed: $($setup.ExitCode)" }
+          foreach ($path in "$app\my-download-manager.exe", "$app\mdm-native-host.exe", $entry) {
+            if (-not (Test-Path $path)) { throw "Missing after setup: $path" }
+          }
+          if (Test-Path "$app\portable.txt") { throw "The setup must not install portable.txt" }
+          Start-Process "$app\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+          foreach ($path in "$app\my-download-manager.exe", $entry) {
+            if (Test-Path $path) { throw "Left after uninstall: $path" }
+          }
+
+      # For the Chrome Web Store and Edge Add-ons dashboards; of no use to people who download a release.
+      - name: Upload browser store package
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-package
+          path: extension/dist/chromium-store/
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Upload release assets artifact
         uses: actions/upload-artifact@v4
@@ -264,16 +291,33 @@ jobs:
           # actions/checkout replaces the annotated tag with its commit; restore the tag object.
           git fetch --force --no-tags origin "refs/tags/$tag:refs/tags/$tag" \
             || echo "::warning::Could not fetch tag $tag; release notes may be wrong."
-          git tag -l --format='%(contents)' "$tag" > release-notes.md || true
-          if [ ! -s release-notes.md ]; then
-            echo "Release $tag" > release-notes.md
-          fi
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          row() {
+            if [ -f "release-assets/$1" ]; then
+              echo "| $2 | [$1]($base/$1) |"
+            else
+              echo "::warning::$1 is missing from this release" >&2
+            fi
+          }
+          {
+            echo "### Which file do I need?"
+            echo
+            echo "| For | Download |"
+            echo "| --- | --- |"
+            row Downlark-Setup-x64.exe "**Windows (recommended)**"
+            row Downlark-Portable-x64.zip "Windows, without installing"
+            row Downlark-Extension-Firefox-signed.xpi "Firefox extension"
+            row Downlark-Extension-Chromium.zip "Chrome, Edge, Brave, Vivaldi extension"
+            echo
+            echo "\`Downlark-Update-x64.zip\` is used by the in-app updater, and \`SHA256SUMS.txt\` lists the checksums."
+            echo
+            git tag -l --format='%(contents)' "$tag"
+          } > release-notes.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
-          generate_release_notes: true
           body_path: release-notes.md
           files: release-assets/*

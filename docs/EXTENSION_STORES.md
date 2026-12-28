@@ -11,7 +11,7 @@ node extension/build.mjs
 | `extension/dist/firefox` | Unpacked Firefox build | ID: `my-download-manager@aey-dev.github.io`, `data_collection_permissions.required = ["none"]` |
 | `extension/dist/mdm-extension-firefox.xpi` | Firefox package | Deterministic ZIP built with `node:zlib` |
 | `extension/dist/chromium` | Unpacked Chromium sideload build | Includes fixed RSA `"key"` (`clfbglfpfmgfdfkpkdbakicjbbhjpeen`) |
-| `extension/dist/chromium-store` | Chrome Web Store / Edge Add-ons upload | Omits `"key"` (assigned by store) |
+| `extension/dist/chromium-store` | Chrome Web Store / Edge Add-ons upload | Omits `"key"` (assigned by store) and the on-video hover button |
 
 ## Firefox (Mozilla Add-ons / Unlisted Signing)
 
@@ -22,7 +22,37 @@ node extension/build.mjs
 
 ## Chrome Web Store & Microsoft Edge Add-ons
 
-Upload a ZIP of `extension/dist/chromium-store/`. After publishing, copy the store-assigned 32-character Extension ID into `Settings -> Browser -> Extra Chromium IDs` or register it via `mdm-proto`.
+### Store package
+
+The upload package is not attached to the GitHub Release. Download the `store-package` artifact from the release workflow run (Actions tab), or zip the contents of `extension/dist/chromium-store/` after a local build.
+
+The store build differs from the other builds in one feature: it does not include `content/video-overlay.js` (the hover button on video players), neither in the manifest nor in the files, and the popup hides the related setting. The Firefox and sideload Chromium builds keep it.
+
+### Accounts
+
+- **Microsoft Edge Add-ons:** registration is free.
+- **Chrome Web Store:** registration requires a one-time fee.
+
+### Publishing order
+
+The store assigns its own 32-character extension ID, which the native host must allow.
+
+1. Get the ID from the store dashboard after uploading a draft.
+2. Test it by adding it to `Settings -> Browser -> Extra Chromium IDs` in the desktop app.
+3. Add it to the `mdm_proto` constants.
+4. Release the app with that change **before** publishing the store listing, so store users can connect without manual setup.
+
+### Listing description
+
+State that the desktop app is required in the first lines of the description.
+
+**English**
+
+> Requires the free Downlark desktop app for Windows. This extension sends your browser downloads, detected media streams, and collected links to Downlark. It communicates only with the app on your computer: no analytics, ads, or external servers.
+
+**Türkçe**
+
+> Windows için ücretsiz Downlark masaüstü uygulaması gerekir. Bu eklenti tarayıcı indirmelerinizi, algılanan medya akışlarını ve topladığınız bağlantıları Downlark uygulamasına gönderir. Yalnızca bilgisayarınızdaki uygulamayla iletişim kurar: analiz, reklam veya harici sunucu yoktur.
 
 ### Permission Justifications
 

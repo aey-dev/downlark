@@ -202,6 +202,13 @@ const holdToggle = document.getElementById("holdToggle");
 const incognitoToggle = document.getElementById("incognitoToggle");
 const overlayToggle = document.getElementById("overlayToggle");
 const langSelect = document.getElementById("langSelect");
+
+// Store builds ship without the on-video overlay, so its setting is hidden there.
+// Firefox may report absolute script URLs, hence endsWith.
+const hasVideoOverlay = api.runtime
+  .getManifest()
+  .content_scripts.some((cs) => cs.js.some((js) => js.endsWith("content/video-overlay.js")));
+if (!hasVideoOverlay) overlayToggle?.closest("label")?.classList.add("hidden");
 const activeHostEl = document.getElementById("activeHost");
 const excludeSiteBtn = document.getElementById("excludeSiteBtn");
 const sizeForm = document.getElementById("sizeForm");

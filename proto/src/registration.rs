@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::{chromium_origins, FIREFOX_EXTENSION_IDS, HOST_NAME};
+use crate::{
+    chromium_origins, is_valid_chromium_id, CHROMIUM_EXTENSION_ID, FIREFOX_EXTENSION_IDS, HOST_NAME,
+};
 
 pub const FIREFOX_MANIFEST_NAME: &str = "com.mydownloadmanager.host.json";
 pub const CHROMIUM_MANIFEST_NAME: &str = "com.mydownloadmanager.host.chromium.json";
@@ -95,6 +97,31 @@ pub fn firefox_manifest_path(data_dir: &Path) -> PathBuf {
 
 pub fn chromium_manifest_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CHROMIUM_MANIFEST_NAME)
+}
+
+/// Extra Chromium extension IDs the app wrote into the manifest in `manifest_dir`.
+/// The native host reads them back so its own caller check agrees with the browser's.
+/// Invalid origins are ignored; a missing or broken manifest yields no extra IDs.
+pub fn extra_chromium_ids_in(manifest_dir: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(chromium_manifest_path(manifest_dir)) else {
+        return Vec::new();
+    };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    manifest["allowed_origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|origin| origin.as_str())
+        .filter_map(|origin| {
+            origin
+                .strip_prefix("chrome-extension://")?
+                .strip_suffix('/')
+        })
+        .filter(|id| is_valid_chromium_id(id) && *id != CHROMIUM_EXTENSION_ID)
+        .map(String::from)
+        .collect()
 }
 
 /// Writes UTF-8 (without BOM) only when the existing file differs or does not exist.
@@ -461,5 +488,38 @@ mod tests {
         assert_eq!(cr["name"], HOST_NAME);
         assert_eq!(cr["allowed_origins"].as_array().unwrap().len(), 2);
         assert!(cr.get("allowed_extensions").is_none());
+    }
+
+    #[test]
+    fn extra_ids_in_manifest_let_their_extension_call_the_host() {
+        let dir = unique_temp_dir("extra");
+        assert!(extra_chromium_ids_in(&dir).is_empty());
+
+        let id = "abcdefghijklmnopabcdefghijklmnop".to_string();
+        let caller = [format!("chrome-extension://{id}/")];
+        let host = Path::new(r"C:\Programs\MyDownloadManager\mdm-native-host.exe");
+        let path = chromium_manifest_path(&dir);
+
+        write_if_changed(&path, &chromium_manifest_json(host)).unwrap();
+        let none = extra_chromium_ids_in(&dir);
+        assert!(none.is_empty());
+        assert!(!crate::caller_allowed_with_ids(&caller, &none));
+
+        let json = chromium_manifest_json_with_ids(host, std::slice::from_ref(&id));
+        write_if_changed(&path, &json).unwrap();
+        let extra = extra_chromium_ids_in(&dir);
+        assert_eq!(extra, vec![id]);
+        assert!(crate::caller_allowed_with_ids(&caller, &extra));
+
+        write_if_changed(
+            &path,
+            r#"{"allowed_origins":["chrome-extension://*/","https://example.com/",7]}"#,
+        )
+        .unwrap();
+        assert!(extra_chromium_ids_in(&dir).is_empty());
+        write_if_changed(&path, "not json").unwrap();
+        assert!(extra_chromium_ids_in(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
