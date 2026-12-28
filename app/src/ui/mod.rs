@@ -31,6 +31,7 @@ use theme::{AccentPreset, ThemeMode, ThemePalette};
 use widgets::{ToastItem, ToastKind};
 
 const TRAY_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+const HIDDEN_PAINT_INTERVAL: Duration = Duration::from_millis(700);
 const SPEED_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_SPEED_SAMPLES: usize = 60;
 const APP_ICON_PNG: &[u8] = include_bytes!("../../icons/256x256.png");
@@ -50,6 +51,10 @@ pub enum UiEvent {
     PickedYtdlpPath(String),
     PickedDenoPath(String),
     CapturePrompt(Box<DownloadRequest>),
+    CaptureStarted {
+        probe_id: u64,
+        result: Result<Box<DownloadView>, String>,
+    },
     CapturePreProbeDone {
         probe_id: u64,
         filename: Option<String>,
@@ -137,6 +142,7 @@ pub enum RowAction {
     Resume,
     Retry,
     Refresh,
+    SpeedLimit(u64),
     Checksum,
     MoveTop,
     MoveUp,
@@ -345,6 +351,31 @@ pub struct CapturePromptState {
     pub queue: VecDeque<DownloadRequest>,
     pub active: Option<CapturePromptItem>,
     pub next_probe_id: u64,
+    pub windows: Vec<ProgressWindow>,
+}
+
+/// Small window of a download started from the capture prompt; same OS window as the prompt.
+pub struct ProgressWindow {
+    pub probe_id: u64,
+    pub download_id: Option<String>,
+    pub filename: String,
+    pub site: String,
+    pub view: Option<DownloadView>,
+    pub segments: Vec<SegmentRecord>,
+    pub error: Option<String>,
+    pub confirm_cancel: bool,
+    pub confirm_open: bool,
+}
+
+pub fn capture_viewport_id(probe_id: u64) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("mdm_capture_prompt", probe_id))
+}
+
+pub fn url_site(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| url.to_string())
 }
 
 impl SettingsDraft {
@@ -409,6 +440,8 @@ pub struct UiBridge {
     needs_reveal_sync: AtomicBool,
     dirty: AtomicBool,
     snapshot_dirty: AtomicBool,
+    /// Progress windows need repaints even while the main window is hidden.
+    progress_open: AtomicBool,
     event_tx: mpsc::Sender<UiEvent>,
     tray: Mutex<Option<tray::TrayHandle>>,
     manager: Arc<QueueManager>,
@@ -481,7 +514,7 @@ impl UiBridge {
             return;
         }
 
-        if !self.is_visible_live() {
+        if !self.progress_open.load(Ordering::Acquire) && !self.is_visible_live() {
             self.dirty.store(false, Ordering::Release);
             return;
         }
@@ -554,7 +587,6 @@ impl UiBridge {
         let _ = self.event_tx.send(UiEvent::CapturePrompt(Box::new(req)));
         if let Some(ctx) = self.egui_ctx.lock().as_ref() {
             ctx.request_repaint();
-            ctx.request_repaint_of(egui::ViewportId::from_hash_of("mdm_capture_prompt"));
         }
         platform::wake_hwnd(self.hwnd.load(Ordering::SeqCst));
     }
@@ -597,10 +629,14 @@ pub struct MdmApp {
     pub tool_install_progress: HashMap<String, (f32, String)>,
     pub extension_action_busy: bool,
     pub capture_prompt: CapturePromptState,
+    capture_kick: bool,
+    last_hidden_paint: Option<Instant>,
     pub category_drafts: HashMap<String, CategoryDraft>,
     pub error_banner_target_id: Option<String>,
     pub inspector_edit_checksum: String,
     pub inspector_edit_speed_kbps: String,
+    /// Download and limit the speed field was last filled from.
+    pub inspector_speed_source: Option<(String, u64)>,
     pub inspector_show_raw_error: bool,
     last_selected_id_for_segs: Option<String>,
 
@@ -686,7 +722,9 @@ impl MdmApp {
         theme::apply_egui_style(&cc.egui_ctx, &palette);
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
-        let should_start_visible = !start_hidden || bridge.show_requested.swap(false, Ordering::SeqCst);
+        // Always consume the request: a leftover one would raise the window on the first download.
+        let show_requested = bridge.show_requested.swap(false, Ordering::SeqCst);
+        let should_start_visible = !start_hidden || show_requested;
         if !should_start_visible {
             bridge.hide_window();
         } else {
@@ -762,10 +800,13 @@ impl MdmApp {
             tool_install_progress: HashMap::new(),
             extension_action_busy: false,
             capture_prompt: CapturePromptState::default(),
+            capture_kick: false,
+            last_hidden_paint: None,
             category_drafts: HashMap::new(),
             error_banner_target_id: None,
             inspector_edit_checksum: String::new(),
             inspector_edit_speed_kbps: String::new(),
+            inspector_speed_source: None,
             inspector_show_raw_error: false,
             last_selected_id_for_segs: None,
             nav: NavSection::Downloads,
@@ -1251,7 +1292,6 @@ impl MdmApp {
                 }
                 if let Some(ctx) = ctx_opt {
                     ctx.request_repaint();
-                    ctx.request_repaint_of(egui::ViewportId::from_hash_of("mdm_capture_prompt"));
                 }
             });
         } else if should_probe {
@@ -1298,6 +1338,7 @@ impl MdmApp {
             });
         }
 
+        self.capture_kick = true;
         self.capture_prompt.active = Some(CapturePromptItem {
             request: req,
             filename,
@@ -1350,20 +1391,45 @@ impl MdmApp {
         let mgr = self.manager.clone();
         let tx = self.event_tx.clone();
         let lang = self.lang;
+        if start_now {
+            let probe_id = item.probe_id;
+            self.capture_prompt.windows.push(ProgressWindow {
+                probe_id,
+                download_id: None,
+                filename: req.filename.clone().unwrap_or(item.filename),
+                site: url_site(&req.url),
+                view: None,
+                segments: Vec::new(),
+                error: None,
+                confirm_cancel: false,
+                confirm_open: false,
+            });
+            self.sync_progress_open();
+            let ctx_opt = self.bridge.egui_ctx.lock().clone();
+            let hwnd = self.bridge.hwnd.load(Ordering::SeqCst);
+            mgr.clone().spawn(async move {
+                let result = mgr
+                    .enqueue_fast(req)
+                    .await
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(UiEvent::CaptureStarted { probe_id, result });
+                if let Some(ctx) = ctx_opt {
+                    ctx.request_repaint();
+                }
+                platform::wake_hwnd(hwnd);
+            });
+            self.enqueue_next_capture_prompt();
+            return;
+        }
         mgr.clone().spawn(async move {
             match mgr.enqueue_fast(req).await {
                 Ok(v) => {
-                    if !start_now {
+                    {
                         let _ = mgr.pause(&v.id).await;
                     }
                     let msg = if lang.is_en() {
-                        if start_now {
-                            format!("Started: {}", v.filename)
-                        } else {
-                            format!("Queued: {}", v.filename)
-                        }
-                    } else if start_now {
-                        format!("Başlatıldı: {}", v.filename)
+                        format!("Queued: {}", v.filename)
                     } else {
                         format!("Kuyruğa eklendi: {}", v.filename)
                     };
@@ -1380,6 +1446,60 @@ impl MdmApp {
     pub fn dismiss_capture_prompt(&mut self) {
         self.capture_prompt.active = None;
         self.enqueue_next_capture_prompt();
+    }
+
+    fn sync_progress_open(&self) {
+        self.bridge
+            .progress_open
+            .store(!self.capture_prompt.windows.is_empty(), Ordering::Release);
+    }
+
+    /// Re-reads only the downloads that have a progress window.
+    fn refresh_progress_windows(&mut self) {
+        let before = self.capture_prompt.windows.len();
+        if before == 0 {
+            return;
+        }
+        let manager = self.manager.clone();
+        self.capture_prompt.windows.retain_mut(|w| {
+            let Some(id) = w.download_id.as_deref() else {
+                return true;
+            };
+            match manager.download_view(id) {
+                Some(view) if view.status != "cancelled" => {
+                    w.segments = manager.segments_snapshot(id);
+                    w.view = Some(view);
+                    true
+                }
+                _ => false,
+            }
+        });
+        if self.capture_prompt.windows.len() != before {
+            self.sync_progress_open();
+            // One more pass so eframe closes the window that is no longer shown.
+            self.capture_kick = true;
+        }
+    }
+
+    /// eframe skips `ui` while the main window is hidden and no child counts as visible
+    /// (none yet, or minimized), so ask for a frame. Throttled: the command itself
+    /// triggers another `logic` call.
+    fn paint_child_windows_while_hidden(&mut self, ctx: &egui::Context) {
+        let kick = std::mem::take(&mut self.capture_kick);
+        if self.bridge.is_visible_live() {
+            return;
+        }
+        let has_child =
+            self.capture_prompt.active.is_some() || !self.capture_prompt.windows.is_empty();
+        let due = has_child
+            && self
+                .last_hidden_paint
+                .is_none_or(|t| t.elapsed() >= HIDDEN_PAINT_INTERVAL);
+        if kick || due {
+            self.last_hidden_paint = Some(Instant::now());
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
     }
 
     pub fn retry_all_failed(&mut self) {
@@ -2174,6 +2294,13 @@ impl MdmApp {
         }
     }
 
+    pub fn set_row_speed_limit(&mut self, id: &str, bps: u64) {
+        if let Err(err) = self.manager.set_download_speed_limit(id, bps) {
+            self.push_toast(ToastKind::Error, err.to_string());
+        }
+        self.refresh_snapshot_now();
+    }
+
     pub fn perform_row_action(&mut self, id: &str, action: RowAction) {
         let Some(item) = self.snapshot.iter().find(|d| d.id == id).cloned() else {
             return;
@@ -2193,6 +2320,7 @@ impl MdmApp {
                     ..Default::default()
                 };
             }
+            RowAction::SpeedLimit(bps) => self.set_row_speed_limit(id, bps),
             RowAction::Checksum => self.run_checksum_verify(item),
             RowAction::MoveTop => self.run_queue_move(id, QueueMoveOp::Top),
             RowAction::MoveUp => self.run_queue_move(id, QueueMoveOp::Up),
@@ -2793,6 +2921,24 @@ impl MdmApp {
                     self.capture_prompt.queue.push_back(*req);
                     self.enqueue_next_capture_prompt();
                 }
+                UiEvent::CaptureStarted { probe_id, result } => {
+                    let found = self
+                        .capture_prompt
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.probe_id == probe_id);
+                    if let Some(w) = found {
+                        match result {
+                            Ok(view) => {
+                                w.download_id = Some(view.id.clone());
+                                w.filename = view.filename.clone();
+                                w.view = Some(*view);
+                            }
+                            Err(err) => w.error = Some(err),
+                        }
+                    }
+                    self.refresh_progress_windows();
+                }
                 UiEvent::CapturePreProbeDone {
                     probe_id,
                     filename,
@@ -2864,8 +3010,12 @@ impl MdmApp {
                     }
                 }
                 UiEvent::RefreshNeeded => {
-                    self.refresh_snapshot_now();
-                    self.reload_management_lists();
+                    // A progress-window action while hidden must not read the whole list.
+                    if self.capture_prompt.windows.is_empty() || self.bridge.is_visible_live() {
+                        self.refresh_snapshot_now();
+                        self.reload_management_lists();
+                    }
+                    self.refresh_progress_windows();
                 }
                 UiEvent::HashesComputed {
                     id,
@@ -2992,7 +3142,6 @@ impl MdmApp {
                                         }
                                         if let Some(ctx) = ctx_q {
                                             ctx.request_repaint();
-                                            ctx.request_repaint_of(egui::ViewportId::from_hash_of("mdm_capture_prompt"));
                                         }
                                     });
                                 }
@@ -3314,9 +3463,13 @@ impl eframe::App for MdmApp {
             self.apply_palette(ctx);
         }
 
-        if self.bridge.take_snapshot_dirty() && self.bridge.is_visible_live() {
-            self.refresh_snapshot_now();
+        if self.bridge.take_snapshot_dirty() {
+            if self.bridge.is_visible_live() {
+                self.refresh_snapshot_now();
+            }
+            self.refresh_progress_windows();
         }
+        self.paint_child_windows_while_hidden(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3331,6 +3484,8 @@ impl eframe::App for MdmApp {
         }
 
         if !self.bridge.is_visible_live() {
+            // Progress windows first: a prompt accepted below becomes one next pass.
+            modals::show_progress_windows(&ctx, self);
             if self.capture_prompt.active.is_some() {
                 modals::show_capture_prompt_viewport(&ctx, self);
             }
@@ -3446,6 +3601,7 @@ impl eframe::App for MdmApp {
 
         // Modals, secondary capture viewport & floating toasts
         modals::show_modals(&ctx, self);
+        modals::show_progress_windows(&ctx, self);
         if self.capture_prompt.active.is_some() {
             modals::show_capture_prompt_viewport(&ctx, self);
         }
@@ -3554,6 +3710,7 @@ pub fn run_ui(
         needs_reveal_sync: AtomicBool::new(false),
         dirty: AtomicBool::new(false),
         snapshot_dirty: AtomicBool::new(true),
+        progress_open: AtomicBool::new(false),
         event_tx: event_tx.clone(),
         tray: Mutex::new(None),
         manager: manager.clone(),

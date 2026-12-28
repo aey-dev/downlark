@@ -184,6 +184,9 @@ pub struct DownloadView {
     pub priority: i32,
     #[serde(default)]
     pub total_speed_ready: bool,
+    /// The download failed for a temporary reason and will be tried again by itself.
+    #[serde(default)]
+    pub auto_retry: bool,
     #[serde(default)]
     pub speed_limit_bps: u64,
     #[serde(default)]
@@ -594,6 +597,19 @@ impl JobControl {
         self.pause.load(Ordering::SeqCst)
             || self.cancel.load(Ordering::SeqCst)
             || self.fatal_cancel.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the job is asked to stop, even if the request arrived before this call.
+    pub async fn wait_stopped(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.stopped() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -1414,16 +1430,53 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
     if segments.is_empty() && current_record.total_size.is_none() {
         let now_unix = chrono::Utc::now().timestamp();
         let single_only = site::one_request_only(&current_record.final_url, now_unix);
-        let outcome = probe::probe_with_stream(
-            &client,
-            &current_record.final_url,
-            &headers,
-            single_only,
-            true,
-        )
-        .await?;
+        let probe_res = tokio::select! {
+            _ = control.wait_stopped() => None,
+            res = probe::probe_with_stream(
+                &client,
+                &current_record.final_url,
+                &headers,
+                single_only,
+                true,
+            ) => Some(res),
+        };
+        let Some(probe_res) = probe_res else {
+            let cancelled = control.cancel.load(Ordering::SeqCst);
+            if cancelled {
+                sensitive_headers.remove(&id);
+            }
+            let store_c = store.clone();
+            let id_c = id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let db = store_c.lock();
+                if cancelled {
+                    let _ = db.clear_cookies_for_download(&id_c);
+                    let _ = db.set_status(&id_c, "cancelled", None);
+                } else {
+                    let _ = db.set_status(&id_c, "paused", None);
+                }
+            })
+            .await;
+            emit_snapshot_async(&store, &id, 0, None, &on_progress).await;
+            return Ok(());
+        };
+        let outcome = probe_res?;
         let probed = outcome.result;
-        initial_response = outcome.initial_response;
+        // A probe stream always starts at byte 0, so it can never continue saved bytes.
+        initial_response = outcome
+            .initial_response
+            .filter(|_| current_record.downloaded == 0);
+        if current_record.downloaded > 0
+            && probed.size.is_none()
+            && validators_differ(
+                current_record.etag.as_deref(),
+                current_record.last_modified.as_deref(),
+                probed.etag.as_deref(),
+                probed.last_modified.as_deref(),
+            )
+        {
+            return Err(EngineError::Message("Uzak dosya değişmiş".into()));
+        }
 
         if probed.is_browser_check {
             return Err(EngineError::Message("Tarayıcı doğrulaması gerekli".into()));
@@ -1704,9 +1757,9 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
         },
     )));
     let active_url = Arc::new(Mutex::new(current_record.final_url.clone()));
-    let via_final_url = Arc::new(AtomicBool::new(
-        current_record.final_url != current_record.url,
-    ));
+    // Bumped whenever `active_url` is replaced, so answers for an older link are not trusted.
+    let link_generation = Arc::new(AtomicU64::new(0));
+    let refresh_gate = Arc::new(tokio::sync::Mutex::new(()));
     let ignored_ranges = Arc::new(AtomicU32::new(0));
     let strong_etag = current_record
         .etag
@@ -1741,12 +1794,14 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
         let mirror_w = mirror_pool.clone();
         let refresher_w = refresher.clone();
         let active_url_w = active_url.clone();
-        let via_final_w = via_final_url.clone();
+        let link_gen_w = link_generation.clone();
+        let refresh_gate_w = refresh_gate.clone();
         let ignored_w = ignored_ranges.clone();
         let first_err_w = first_error.clone();
         let peers_w = peers_reading.clone();
         let orig_url = current_record.url.clone();
         let strong_etag_w = strong_etag.clone();
+        let etag_w = current_record.etag.clone();
         let last_mod_w = current_record.last_modified.clone();
         let whole_md5_w = whole_md5.clone();
         let allow_ranges = current_record.accept_ranges;
@@ -1778,7 +1833,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         break;
                     }
                     tokio::select! {
-                        _ = control_w.notify.notified() => break,
+                        _ = control_w.wait_stopped() => break,
                         _ = tokio::time::sleep(Duration::from_millis(40)) => continue,
                     }
                 };
@@ -1794,6 +1849,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     Assignment::TailRacer { seg_idx, pos, end } => (seg_idx, pos, end, true, pos),
                 };
 
+                let link_gen = link_gen_w.load(Ordering::Acquire);
                 let target_url = if mirror_w.lock().mirrors.is_empty() {
                     active_url_w.lock().clone()
                 } else {
@@ -1813,12 +1869,14 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     seg_end
                 };
 
-                let need_overlap = allow_ranges
+                // Without Range support the body restarts at byte 0, so saved bytes are
+                // skipped and the tail of the skipped part is compared with the disk.
+                let need_overlap = start_pos > seg_orig_start
                     && !is_racer
-                    && start_pos > seg_orig_start
-                    && strong_etag_w.is_none()
-                    && last_mod_w.is_none()
-                    && whole_md5_w.is_none();
+                    && (!allow_ranges
+                        || (strong_etag_w.is_none()
+                            && last_mod_w.is_none()
+                            && whole_md5_w.is_none()));
                 let overlap_len = if need_overlap {
                     start_pos.saturating_sub(seg_orig_start).min(OVERLAP_VERIFY_BYTES)
                 } else {
@@ -1875,7 +1933,13 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     if allow_ranges {
                         req = req.header(RANGE, format!("bytes={fetch_start}-{bounded_end}"));
                     }
-                    req.send().await
+                    tokio::select! {
+                        _ = control_w.wait_stopped() => {
+                            table_w.release(seg_idx, worker_id);
+                            break;
+                        }
+                        res = req.send() => res,
+                    }
                 };
 
                 let response = match response_res {
@@ -1888,7 +1952,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         match retry_policy.next_delay(false, None) {
                             RetryOutcome::Delay(d) => {
                                 tokio::select! {
-                                    _ = control_w.notify.notified() => break,
+                                    _ = control_w.wait_stopped() => break,
                                     _ = tokio::time::sleep(d) => continue,
                                 }
                             }
@@ -1911,10 +1975,19 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         || rh.contains_key(reqwest::header::PROXY_AUTHENTICATE);
                     let peers = peers_w.load(Ordering::Relaxed) > 0;
                     let stalled = clock_w.is_stalled();
-                    let via_final = via_final_w.load(Ordering::Relaxed);
+                    let via_final = !is_mirror && target_url != orig_url;
                     let trouble = classify_http(status, &rh, has_auth, peers, stalled, via_final, false);
                     let retry_after = parse_retry_after(&rh, std::time::SystemTime::now());
                     table_w.release(seg_idx, worker_id);
+
+                    // Another worker already replaced the link this request used.
+                    if matches!(
+                        trouble,
+                        Trouble::RefreshRedirect | Trouble::LinkExpired | Trouble::Fatal(_)
+                    ) && link_gen_w.load(Ordering::Acquire) != link_gen
+                    {
+                        continue;
+                    }
 
                     match trouble {
                         Trouble::AuthChallenge => {
@@ -1970,8 +2043,11 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                             break;
                         }
                         Trouble::RefreshRedirect => {
-                            *active_url_w.lock() = orig_url.clone();
-                            via_final_w.store(false, Ordering::Release);
+                            let mut active = active_url_w.lock();
+                            if *active == target_url {
+                                *active = orig_url.clone();
+                                link_gen_w.fetch_add(1, Ordering::AcqRel);
+                            }
                             continue;
                         }
                         Trouble::RefusedWait => {
@@ -1983,7 +2059,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                             match retry_policy.next_delay(false, retry_after) {
                                 RetryOutcome::Delay(d) => {
                                     tokio::select! {
-                                        _ = control_w.notify.notified() => break,
+                                        _ = control_w.wait_stopped() => break,
                                         _ = tokio::time::sleep(d.max(Duration::from_millis(500))) => continue,
                                     }
                                 }
@@ -1998,6 +2074,14 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                             }
                         }
                         Trouble::LinkExpired => {
+                            // One refresh at a time; the others reuse its result.
+                            let _gate = tokio::select! {
+                                _ = control_w.wait_stopped() => break,
+                                gate = refresh_gate_w.lock() => gate,
+                            };
+                            if link_gen_w.load(Ordering::Acquire) != link_gen {
+                                continue;
+                            }
                             let dl_now = table_w.downloaded_bytes();
                             let can_refresh = refresher_w.lock().can_auto_refresh(dl_now);
                             if can_refresh {
@@ -2018,6 +2102,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                                     .await
                                     {
                                         *active_url_w.lock() = refreshed.final_url;
+                                        link_gen_w.fetch_add(1, Ordering::AcqRel);
                                         continue;
                                     }
                                 }
@@ -2033,7 +2118,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                             match retry_policy.next_delay(false, Some(wait_d)) {
                                 RetryOutcome::Delay(d) => {
                                     tokio::select! {
-                                        _ = control_w.notify.notified() => break,
+                                        _ = control_w.wait_stopped() => break,
                                         _ = tokio::time::sleep(d) => continue,
                                     }
                                 }
@@ -2052,7 +2137,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                             match retry_policy.next_delay(false, retry_after) {
                                 RetryOutcome::Delay(d) => {
                                     tokio::select! {
-                                        _ = control_w.notify.notified() => break,
+                                        _ = control_w.wait_stopped() => break,
                                         _ = tokio::time::sleep(d) => continue,
                                     }
                                 }
@@ -2090,6 +2175,14 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         whole_md5_w.as_deref(),
                         is_mirror,
                     )
+                } else if start_pos > 0 && !full_body_matches(
+                    status,
+                    response.headers(),
+                    total_size,
+                    etag_w.as_deref(),
+                    last_mod_w.as_deref(),
+                ) {
+                    Err(EngineError::Message("Uzak dosya değişmiş".into()))
                 } else {
                     Ok(probe::PartialCheck {
                         range: None,
@@ -2117,6 +2210,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                 let mut cur_pos = start_pos;
                 let cur_seg_idx = seg_idx;
                 let mut cur_seg_end = seg_end;
+                let mut skip_rem = if allow_ranges { 0 } else { fetch_start };
                 let mut overlap_rem = overlap_len as usize;
                 let mut overlap_buf = if overlap_rem > 0 {
                     Vec::with_capacity(overlap_rem)
@@ -2135,7 +2229,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         break;
                     }
                     let next_item = tokio::select! {
-                        _ = control_w.notify.notified() => break,
+                        _ = control_w.wait_stopped() => break,
                         res = tokio::time::timeout(read_timeout, stream.next()) => {
                             match res {
                                 Ok(opt) => opt,
@@ -2146,7 +2240,13 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                             }
                         }
                     };
-                    let Some(chunk_res) = next_item else { break };
+                    let Some(chunk_res) = next_item else {
+                        if !progressed {
+                            stream_err =
+                                Some(EngineError::Message("Bağlantı veri gelmeden kapandı".into()));
+                        }
+                        break;
+                    };
                     let chunk = match chunk_res {
                         Ok(c) => c,
                         Err(err) => {
@@ -2156,6 +2256,21 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     };
 
                     let mut slice: Bytes = chunk;
+                    if skip_rem > 0 {
+                        let take = (slice.len() as u64).min(skip_rem) as usize;
+                        if !limiters_w.is_empty() {
+                            tokio::select! {
+                                _ = control_w.wait_stopped() => break,
+                                _ = acquire_chain(&limiters_w, take) => {}
+                            }
+                        }
+                        skip_rem -= take as u64;
+                        clock_w.record_data();
+                        slice = slice.slice(take..);
+                        if slice.is_empty() {
+                            continue;
+                        }
+                    }
                     if overlap_rem > 0 {
                         let take = slice.len().min(overlap_rem);
                         overlap_buf.extend_from_slice(&slice[..take]);
@@ -2173,9 +2288,12 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                             .unwrap_or(Ok(false))
                             .unwrap_or(false);
                             if !ok {
-                                stream_err = Some(EngineError::Message(
-                                    "Uzak dosya değişmiş (overlap doğrulama hatası)".into(),
-                                ));
+                                set_first_error(
+                                    &first_err_w,
+                                    EngineError::Message(
+                                        "Uzak dosya değişmiş (overlap doğrulama hatası)".into(),
+                                    ),
+                                );
                                 control_w.request_fatal_cancel();
                                 break;
                             }
@@ -2215,7 +2333,10 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     };
 
                     if !limiters_w.is_empty() {
-                        acquire_chain(&limiters_w, take).await;
+                        tokio::select! {
+                            _ = control_w.wait_stopped() => break,
+                            _ = acquire_chain(&limiters_w, take) => {}
+                        }
                     }
                     let Ok(permit) = budget_w.acquire(take).await else {
                         break;
@@ -2233,7 +2354,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         permit,
                     };
                     if let Err(err) = writer_w.enqueue(pkt) {
-                        stream_err = Some(EngineError::from(err));
+                        set_first_error(&first_err_w, EngineError::from(err));
                         control_w.request_fatal_cancel();
                         break;
                     }
@@ -2292,7 +2413,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                         RetryOutcome::Delay(d) => {
                             if !d.is_zero() {
                                 tokio::select! {
-                                    _ = control_w.notify.notified() => break,
+                                    _ = control_w.wait_stopped() => break,
                                     _ = tokio::time::sleep(d) => continue,
                                 }
                             }
@@ -2351,6 +2472,7 @@ async fn run_download_inner(ctx: RunContext) -> Result<(), EngineError> {
                     error_action: None,
                     priority: rec_r.priority,
                     total_speed_ready: true,
+                    auto_retry: false,
                     speed_limit_bps: rec_r.speed_limit_bps,
                     final_url: rec_r.final_url.clone(),
                     source_url: rec_r.source_url.clone(),
@@ -2706,6 +2828,40 @@ async fn finalize_zero_byte_download(
     Ok(())
 }
 
+/// True when both sides carry the same kind of validator and the values differ.
+fn validators_differ(
+    saved_etag: Option<&str>,
+    saved_modified: Option<&str>,
+    etag: Option<&str>,
+    modified: Option<&str>,
+) -> bool {
+    let strong = |v: Option<&str>| v.and_then(probe::extract_strong_etag);
+    if let (Some(a), Some(b)) = (strong(saved_etag), strong(etag)) {
+        return a != b;
+    }
+    matches!((saved_modified, modified), (Some(a), Some(b)) if a.trim() != b.trim())
+}
+
+/// Checks that a full `200` body can replace the one saved bytes came from.
+fn full_body_matches(
+    status: u16,
+    headers: &HeaderMap,
+    total_size: u64,
+    saved_etag: Option<&str>,
+    saved_modified: Option<&str>,
+) -> bool {
+    let text = |name| headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    let length = text(reqwest::header::CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
+    status == 200
+        && length.is_none_or(|len| len == total_size)
+        && !validators_differ(
+            saved_etag,
+            saved_modified,
+            text(reqwest::header::ETAG),
+            text(reqwest::header::LAST_MODIFIED),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_unknown_size(
     store: Arc<Mutex<Store>>,
@@ -2733,19 +2889,33 @@ async fn run_unknown_size(
         if control.stopped() {
             break Ok(());
         }
+        // Re-read the tail of the saved bytes to prove the remote file is still the same.
+        let overlap_len = downloaded.min(OVERLAP_VERIFY_BYTES);
         let resp = if let Some(r) = pending_initial.take() {
             r
         } else {
             let mut builder = client.get(&record.final_url).headers(headers.clone());
             if downloaded > 0 {
-                builder = builder.header(RANGE, format!("bytes={downloaded}-"));
+                builder = builder.header(RANGE, format!("bytes={}-", downloaded - overlap_len));
+                let validator = record
+                    .etag
+                    .as_deref()
+                    .and_then(probe::extract_strong_etag)
+                    .or_else(|| record.last_modified.clone());
+                if let Some(v) = validator.and_then(|v| HeaderValue::from_str(&v).ok()) {
+                    builder = builder.header(IF_RANGE, v);
+                }
             }
-            match builder.send().await {
+            let sent = tokio::select! {
+                _ = control.wait_stopped() => break Ok(()),
+                res = builder.send() => res,
+            };
+            match sent {
                 Ok(r) => r,
                 Err(err) => match retry_policy.next_delay(false, None) {
                     RetryOutcome::Delay(d) => {
                         tokio::select! {
-                            _ = control.notify.notified() => break Ok(()),
+                            _ = control.wait_stopped() => break Ok(()),
                             _ = tokio::time::sleep(d) => continue,
                         }
                     }
@@ -2755,14 +2925,47 @@ async fn run_unknown_size(
         };
 
         let status = resp.status().as_u16();
-        if downloaded > 0 && status != 206 {
+        if downloaded > 0 && status == 200 {
             break Err(EngineError::Message(
                 "Sunucu Range isteğini yok saydı".into(),
             ));
         }
+        if matches!(status, 408 | 429 | 500..=599) {
+            let retry_after = parse_retry_after(resp.headers(), std::time::SystemTime::now());
+            match retry_policy.next_delay(false, retry_after) {
+                RetryOutcome::Delay(d) => {
+                    tokio::select! {
+                        _ = control.wait_stopped() => break Ok(()),
+                        _ = tokio::time::sleep(d.max(Duration::from_millis(500))) => continue,
+                    }
+                }
+                RetryOutcome::Exhausted(_) => {
+                    break Err(EngineError::Message(format!("HTTP {status}")));
+                }
+            }
+        }
+        if status == 416 && downloaded > 0 {
+            break Err(EngineError::Message("Uzak dosya değişmiş".into()));
+        }
         if status != 200 && status != 206 {
             break Err(EngineError::Message(format!("HTTP {status}")));
         }
+        let mut expected_total = None;
+        if status == 206 {
+            let range = probe::parse_content_range(resp.headers());
+            match range {
+                Some(cr) if cr.start == downloaded - overlap_len => expected_total = cr.total,
+                None if downloaded == 0 => {}
+                _ => {
+                    break Err(EngineError::Message(
+                        "Uzak dosya değişmiş (Content-Range uyuşmuyor)".into(),
+                    ));
+                }
+            }
+        }
+        let mut overlap_rem = overlap_len as usize;
+        let mut overlap_buf: Vec<u8> = Vec::with_capacity(overlap_rem);
+        let mut changed = false;
 
         let open_dest = dest.clone();
         let start_at = downloaded;
@@ -2789,7 +2992,7 @@ async fn run_unknown_size(
                 break;
             }
             let next_chunk = tokio::select! {
-                _ = control.notify.notified() => break,
+                _ = control.wait_stopped() => break,
                 item = tokio::time::timeout(read_timeout, stream.next()) => {
                     match item {
                         Ok(opt) => opt,
@@ -2800,25 +3003,62 @@ async fn run_unknown_size(
                     }
                 }
             };
-            let Some(chunk_res) = next_chunk else { break };
-            let chunk = match chunk_res {
+            let Some(chunk_res) = next_chunk else {
+                if overlap_rem > 0 || expected_total.is_some_and(|t| downloaded < t) {
+                    stream_err = Some(EngineError::Message("Bağlantı erken kapandı".into()));
+                }
+                break;
+            };
+            let mut chunk = match chunk_res {
                 Ok(c) => c,
                 Err(err) => {
                     stream_err = Some(EngineError::from(err));
                     break;
                 }
             };
+            if overlap_rem > 0 {
+                let take = chunk.len().min(overlap_rem);
+                overlap_buf.extend_from_slice(&chunk[..take]);
+                overlap_rem -= take;
+                chunk = chunk.slice(take..);
+                if overlap_rem == 0 {
+                    let dest_chk = filename::long_path(&dest);
+                    let offset = downloaded - overlap_len;
+                    let data = std::mem::take(&mut overlap_buf);
+                    let same = tokio::task::spawn_blocking(move || {
+                        verify_overlap_64k(&dest_chk, offset, &data)
+                    })
+                    .await
+                    .unwrap_or(Ok(false))
+                    .unwrap_or(false);
+                    if !same {
+                        changed = true;
+                        break;
+                    }
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
+            }
             if !limiters.is_empty() {
-                acquire_chain(&limiters, chunk.len()).await;
+                tokio::select! {
+                    _ = control.wait_stopped() => break,
+                    _ = acquire_chain(&limiters, chunk.len()) => {}
+                }
             }
             let write_off = downloaded;
             let chunk_len = chunk.len() as u64;
             let chunk_c = chunk.clone();
+            // Progress is only recorded for bytes that already reached the disk.
+            let sync_now = last_db_flush.elapsed() >= CHECKPOINT_INTERVAL;
             file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
                 use std::io::{Seek, SeekFrom, Write};
                 let mut f = file;
                 f.seek(SeekFrom::Start(write_off))?;
                 f.write_all(&chunk_c)?;
+                if sync_now {
+                    f.sync_data()?;
+                }
                 Ok(f)
             })
             .await
@@ -2828,7 +3068,7 @@ async fn run_unknown_size(
             progressed = true;
             speed_meter.record(chunk_len);
 
-            if last_db_flush.elapsed() >= CHECKPOINT_INTERVAL {
+            if sync_now {
                 last_db_flush = Instant::now();
                 let store_c = store.clone();
                 let id_c = record.id.clone();
@@ -2852,6 +3092,14 @@ async fn run_unknown_size(
         })
         .await;
 
+        if changed {
+            break Err(EngineError::Message(
+                "Uzak dosya değişmiş (overlap doğrulama hatası)".into(),
+            ));
+        }
+        if progressed {
+            retry_policy.reset();
+        }
         if let Some(err) = stream_err {
             if control.stopped() {
                 break Ok(());
@@ -2860,7 +3108,7 @@ async fn run_unknown_size(
                 RetryOutcome::Delay(d) => {
                     if !d.is_zero() {
                         tokio::select! {
-                            _ = control.notify.notified() => break Ok(()),
+                            _ = control.wait_stopped() => break Ok(()),
                             _ = tokio::time::sleep(d) => continue,
                         }
                     }
@@ -2901,6 +3149,14 @@ async fn run_unknown_size(
         return Ok(());
     }
 
+    if res.is_err() {
+        let store_c = store.clone();
+        let id_c = record.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store_c.lock().set_downloaded(&id_c, downloaded);
+        })
+        .await;
+    }
     res?;
 
     let content_enc = record.content_encoding.clone();
@@ -3080,6 +3336,7 @@ fn emit_live(
             .map(|g| error_action_label(g.action).to_string()),
         priority: record.priority,
         total_speed_ready: speed > 0,
+        auto_retry: false,
         speed_limit_bps: record.speed_limit_bps,
         final_url: record.final_url.clone(),
         source_url: record.source_url.clone(),
@@ -3422,7 +3679,7 @@ async fn fetch_manifest_text(
         headers.remove(reqwest::header::AUTHORIZATION);
     }
     let resp = tokio::select! {
-        _ = control.notify.notified() => return Ok(String::new()),
+        _ = control.wait_stopped() => return Ok(String::new()),
         r = tokio::time::timeout(read_timeout, client.get(url).headers(headers).send()) => {
             r.map_err(|_| EngineError::Message("Medya bildirimi zaman aşımına uğradı".into()))??
         }
@@ -3440,7 +3697,7 @@ async fn fetch_manifest_text(
             return Ok(String::new());
         }
         let next = tokio::select! {
-            _ = control.notify.notified() => return Ok(String::new()),
+            _ = control.wait_stopped() => return Ok(String::new()),
             item = tokio::time::timeout(read_timeout, stream.next()) => {
                 item.map_err(|_| EngineError::Message("Medya bildirimi okuma zaman aşımı".into()))?
             }
@@ -3605,7 +3862,7 @@ async fn download_media_segments(
             }
 
             let resp_res = tokio::select! {
-                _ = control.notify.notified() => return Ok(out_paths),
+                _ = control.wait_stopped() => return Ok(out_paths),
                 r = tokio::time::timeout(read_timeout, client.get(&seg.url).headers(req_headers).send()) => r
             };
             let resp = match resp_res {
@@ -3613,7 +3870,7 @@ async fn download_media_segments(
                 Ok(Err(e)) => {
                     if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, None) {
                         tokio::select! {
-                            _ = control.notify.notified() => return Ok(out_paths),
+                            _ = control.wait_stopped() => return Ok(out_paths),
                             _ = tokio::time::sleep(d) => continue,
                         }
                     }
@@ -3622,7 +3879,7 @@ async fn download_media_segments(
                 Err(_) => {
                     if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, None) {
                         tokio::select! {
-                            _ = control.notify.notified() => return Ok(out_paths),
+                            _ = control.wait_stopped() => return Ok(out_paths),
                             _ = tokio::time::sleep(d) => continue,
                         }
                     }
@@ -3635,7 +3892,7 @@ async fn download_media_segments(
                     let retry_after = parse_retry_after(resp.headers(), std::time::SystemTime::now());
                     if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, retry_after) {
                         tokio::select! {
-                            _ = control.notify.notified() => return Ok(out_paths),
+                            _ = control.wait_stopped() => return Ok(out_paths),
                             _ = tokio::time::sleep(d) => continue,
                         }
                     }
@@ -3662,7 +3919,7 @@ async fn download_media_segments(
                     return Ok(out_paths);
                 }
                 let next = tokio::select! {
-                    _ = control.notify.notified() => {
+                    _ = control.wait_stopped() => {
                         drop(part_file);
                         let _ = std::fs::remove_file(filename::long_path(&tmp_part));
                         return Ok(out_paths);
@@ -3738,7 +3995,7 @@ async fn download_media_segments(
                 let _ = std::fs::remove_file(filename::long_path(&tmp_part));
                 if let RetryOutcome::Delay(d) = seg_retry.next_delay(false, None) {
                     tokio::select! {
-                        _ = control.notify.notified() => return Ok(out_paths),
+                        _ = control.wait_stopped() => return Ok(out_paths),
                         _ = tokio::time::sleep(d) => continue,
                     }
                 }

@@ -10,6 +10,7 @@ use super::format::{
 use super::theme::{bold_family, icon_rich, semibold_family};
 use super::widgets::{
     card_frame, danger_button, file_type_badge, icon_button, progress_bar, secondary_button,
+    smooth_ratio,
     segment_bar, speed_sparkline, status_pill,
 };
 use super::{MdmApp, RowAction};
@@ -202,7 +203,14 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                             });
                         });
                         ui.add_space(4.0);
-                        progress_bar(ui, ui.available_width(), 4.5, ratio, status_color, &p);
+                        let bar_w = ui.available_width();
+                        let shown = smooth_ratio(
+                            ui.ctx(),
+                            egui::Id::unique(("inspector_bar", item.id.as_str())),
+                            ratio,
+                            bar_w,
+                        );
+                        progress_bar(ui, bar_w, 4.5, shown, status_color, &p);
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -509,13 +517,18 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                         }
 
                         ui.add_space(6.0);
+                        let speed_source = (item.id.clone(), item.speed_limit_bps);
+                        if app.inspector_speed_source.as_ref() != Some(&speed_source) {
+                            app.inspector_edit_speed_kbps = (item.speed_limit_bps / 1024).to_string();
+                            app.inspector_speed_source = Some(speed_source);
+                        }
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Hız limiti (KB/s):", "Speed limit (KB/s):")).size(11.5).color(p.text_muted));
-                            ui.add(egui::TextEdit::singleline(&mut app.inspector_edit_speed_kbps).desired_width(68.0).hint_text("0"));
+                            ui.add(egui::TextEdit::singleline(&mut app.inspector_edit_speed_kbps).desired_width(68.0).hint_text("0"))
+                                .on_hover_text(crate::i18n::t(app.lang, "0 = limitsiz", "0 = unlimited"));
                             if secondary_button(ui, None, crate::i18n::t(app.lang, "Uygula", "Apply"), &p).clicked() {
                                 if let Ok(kb) = app.inspector_edit_speed_kbps.trim().parse::<u64>() {
-                                    let _ = app.manager.set_download_speed_limit(&item.id, kb.saturating_mul(1024));
-                                    app.refresh_snapshot_now();
+                                    app.set_row_speed_limit(&item.id, kb.saturating_mul(1024));
                                 }
                             }
                         });

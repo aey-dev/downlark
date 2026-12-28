@@ -492,11 +492,37 @@ pub fn describe_error_text(msg: &str) -> ErrorGuidance {
 }
 
 pub fn describe_error_text_lang(msg: &str, lang: Lang) -> ErrorGuidance {
+    describe_failure_lang(&failure_from_text(msg, lang), lang)
+}
+
+/// True for failures that usually go away on their own (network down, busy server).
+pub fn is_transient(err: &super::EngineError) -> bool {
+    let text = match err {
+        super::EngineError::Http(e) => return !e.is_builder() && !e.is_redirect(),
+        super::EngineError::Message(text) => text,
+        _ => return false,
+    };
+    match failure_from_text(text, Lang::Tr) {
+        DownloadFailure::Timeout | DownloadFailure::ServerBusy | DownloadFailure::TooManyRetries => {
+            true
+        }
+        DownloadFailure::Http(code) => matches!(code, 408 | 429 | 500..=599),
+        DownloadFailure::Network => {
+            let lower = text.to_lowercase();
+            ["bağlantı", "connection", "network", "dns"]
+                .iter()
+                .any(|word| lower.contains(word))
+        }
+        _ => false,
+    }
+}
+
+fn failure_from_text(msg: &str, lang: Lang) -> DownloadFailure {
     let lower = lang.lowercase(msg);
     let ascii = msg.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle) || ascii.contains(needle);
 
-    let failure = if has("not enough space")
+    if has("not enough space")
         || has("no space left")
         || has("disk full")
         || has("disk alanı")
@@ -568,8 +594,7 @@ pub fn describe_error_text_lang(msg: &str, lang: Lang) -> ErrorGuidance {
         DownloadFailure::Network
     } else {
         DownloadFailure::Other(msg.to_string())
-    };
-    describe_failure_lang(&failure, lang)
+    }
 }
 
 /// Anchored HTTP status code extractor: matches `HTTP 403`, `HTTP/1.1 503`, `status 404`

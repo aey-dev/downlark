@@ -81,6 +81,8 @@ fn proxy_has_credentials(raw: &str) -> bool {
         .is_some_and(|(_, rest)| rest.contains('@'))
 }
 
+const RESUME_ON_START_KEY: &str = "resume_on_start";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRecord {
     pub id: String,
@@ -159,6 +161,7 @@ impl DownloadRecord {
                 .map(|g| super::error_action_label(g.action).to_string()),
             priority: self.priority,
             total_speed_ready: speed_bps > 0,
+            auto_retry: false,
             speed_limit_bps: self.speed_limit_bps,
             final_url: self.final_url.clone(),
             source_url: self.source_url.clone(),
@@ -955,12 +958,47 @@ impl Store {
         Ok(count.max(0) as u32)
     }
 
+    /// Downloads left running by a crash are paused and remembered for the next app start.
     pub fn mark_interrupted_as_paused(&self) -> Result<(), EngineError> {
+        self.remember_for_next_start(&self.ids_with_status("downloading")?)?;
         self.conn.execute(
             "UPDATE downloads SET status = 'paused', updated_at = ?1 WHERE status = 'downloading'",
             params![chrono::Utc::now().timestamp()],
         )?;
         Ok(())
+    }
+
+    /// Remembers downloads that were stopped by the app closing, not by the user.
+    pub fn remember_for_next_start(&self, ids: &[String]) -> Result<(), EngineError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut all = self.remembered_for_next_start()?;
+        all.extend(ids.iter().cloned());
+        all.sort();
+        all.dedup();
+        self.save_setting_raw(RESUME_ON_START_KEY, &all.join(","))
+    }
+
+    fn remembered_for_next_start(&self) -> Result<Vec<String>, EngineError> {
+        let raw = self.load_setting_raw(RESUME_ON_START_KEY)?.unwrap_or_default();
+        Ok(raw.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
+    }
+
+    /// Queues the remembered downloads again and forgets the list.
+    pub fn queue_interrupted(&self) -> Result<(), EngineError> {
+        let ids = self.remembered_for_next_start()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            if let Some(rec) = self.get_download(&id)? {
+                if matches!(rec.status.as_str(), "paused" | "error") {
+                    self.set_status(&id, "queued", None)?;
+                }
+            }
+        }
+        self.save_setting_raw(RESUME_ON_START_KEY, "")
     }
 
     pub fn delete_download(&self, id: &str) -> Result<(), EngineError> {

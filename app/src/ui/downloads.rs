@@ -18,7 +18,8 @@ use super::theme::{
 };
 use super::widgets::{
     danger_button, filter_chip, icon_button, paint_checkbox, paint_file_type_badge,
-    paint_progress_bar, paint_status_pill, primary_button, secondary_button,
+    paint_indeterminate_bar, paint_progress_bar, paint_status_pill, primary_button,
+    secondary_button, smooth_ratio,
 };
 use super::{MdmApp, NavSection, RowAction, SortCol};
 
@@ -840,12 +841,18 @@ fn draw_download_card(
             .layout_no_wrap(item.filename.clone(), name_font, p.text_primary);
 
     let meta_text = if item.status == "error" {
-        item.error_title
+        let reason = item
+            .error_title
             .as_deref()
             .filter(|s| !s.is_empty())
             .or(item.error.as_deref())
-            .unwrap_or(crate::i18n::t(lang, "İndirme hatası", "Download error"))
-            .to_string()
+            .unwrap_or(crate::i18n::t(lang, "İndirme hatası", "Download error"));
+        if item.auto_retry {
+            let note = crate::i18n::t(lang, "otomatik yeniden denenecek", "will retry automatically");
+            format!("{reason}  ·  {note}")
+        } else {
+            reason.to_string()
+        }
     } else if is_completed {
         format_bytes(item.total_size.or(Some(item.downloaded)))
     } else {
@@ -862,6 +869,13 @@ fn draw_download_card(
                     format!("{} parça", item.connections)
                 });
             }
+        }
+        if item.speed_limit_bps > 0 {
+            parts.push(format!(
+                "{} {}",
+                crate::i18n::t(lang, "Sınır", "Limit"),
+                super::format::speed_limit_display_label(item.speed_limit_bps, "on", lang)
+            ));
         }
         parts.join("  ·  ")
     };
@@ -892,7 +906,17 @@ fn draw_download_card(
             _ => p.accent_solid,
         };
         let bar_rect = Rect::from_min_size(Pos2::new(mid_left, bar_y), Vec2::new(mid_w, 4.0));
-        paint_progress_bar(ui.painter(), bar_rect, progress_ratio(item), bar_color, p);
+        if item.status == "downloading" && item.total_size.is_none() {
+            paint_indeterminate_bar(ui, bar_rect, bar_color, p);
+        } else {
+            let ratio = smooth_ratio(
+                ui.ctx(),
+                Id::unique(("row_bar", item.id.as_str())),
+                progress_ratio(item),
+                mid_w,
+            );
+            paint_progress_bar(ui.painter(), bar_rect, ratio, bar_color, p);
+        }
     } else {
         let block_h = name_galley.size().y + 3.0 + meta_galley.size().y;
         let name_y = card_rect.center().y - block_h * 0.5;
@@ -949,6 +973,9 @@ fn draw_download_card(
                 add_quick(icons::PLAY, crate::i18n::t(lang, "Sürdür", "Resume"), RowAction::Resume);
             }
             "error" => {
+                if item.auto_retry {
+                    add_quick(icons::PAUSE, crate::i18n::t(lang, "Duraklat", "Pause"), RowAction::Pause);
+                }
                 add_quick(icons::ARROW_CLOCKWISE, crate::i18n::t(lang, "Yeniden dene", "Retry"), RowAction::Retry);
                 add_quick(icons::ARROWS_CLOCKWISE, crate::i18n::t(lang, "Linki yenile", "Refresh link"), RowAction::Refresh);
             }
@@ -998,7 +1025,7 @@ fn render_row_menu(
     pending_action: &mut Option<(String, RowAction)>,
 ) {
     ui.set_min_width(214.0);
-    let can_pause = matches!(item.status.as_str(), "downloading" | "queued");
+    let can_pause = matches!(item.status.as_str(), "downloading" | "queued") || item.auto_retry;
     let can_resume = matches!(item.status.as_str(), "paused" | "error");
     let is_completed = item.status == "completed";
 
@@ -1029,6 +1056,27 @@ fn render_row_menu(
     }
     if menu_item(ui, true, icons::ARROWS_CLOCKWISE, crate::i18n::t(lang, "Linki yenile…", "Refresh link…"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Refresh));
+    }
+    if !is_completed {
+        let label = crate::i18n::t(lang, "Hız sınırı", "Speed limit");
+        let fg = p.text_primary;
+        let job = icon_text_job(icons::GAUGE, label, 13.5, 12.5, medium_family(), fg, fg);
+        ui.menu_button(job, |ui| {
+            let current = super::format::speed_limit_index_for_bps(item.speed_limit_bps);
+            if current < 0 {
+                let custom =
+                    super::format::speed_limit_display_label(item.speed_limit_bps, "on", lang);
+                let _ = ui.selectable_label(true, custom);
+            }
+            for i in 0..=4 {
+                let text = super::format::speed_limit_label_lang(i, lang);
+                if ui.selectable_label(current == i, text).clicked() {
+                    let bps = super::format::speed_limit_bps_for_index(i);
+                    *pending_action = Some((item.id.clone(), RowAction::SpeedLimit(bps)));
+                    ui.close();
+                }
+            }
+        });
     }
     if menu_item(ui, is_completed, icons::SHIELD_CHECK, crate::i18n::t(lang, "Checksum doğrula", "Verify checksum"), false) {
         *pending_action = Some((item.id.clone(), RowAction::Checksum));

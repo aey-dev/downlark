@@ -444,6 +444,58 @@ pub fn paint_progress_bar(
     }
 }
 
+const SMOOTH_TAU_SECS: f64 = 0.30;
+
+/// Next shown ratio and whether it is still moving. `previous` is `(shown, drawn_at)`.
+fn smooth_step(previous: Option<(f32, f64)>, target: f32, width: f32, now: f64) -> (f32, bool) {
+    let Some((shown, last)) = previous else {
+        return (target, false);
+    };
+    let dt = (now - last).max(0.0);
+    if dt > 1.0 {
+        return (target, false);
+    }
+    // A settled bar was not redrawn; do not cover that idle time in one visible jump.
+    let dt = dt.min(0.05);
+    let next = shown + (target - shown) * (1.0 - (-dt / SMOOTH_TAU_SECS).exp()) as f32;
+    if (target - next).abs() * width < 0.25 {
+        (target, false)
+    } else {
+        (next, true)
+    }
+}
+
+/// Eases a progress bar towards `target`; asks for repaints only while it moves.
+pub fn smooth_ratio(ctx: &egui::Context, id: egui::Id, target: f32, width: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let previous = ctx.data(|d| d.get_temp::<(f32, f64)>(id));
+    let (shown, moving) = smooth_step(previous, target, width, now);
+    ctx.data_mut(|d| d.insert_temp(id, (shown, now)));
+    if moving {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    shown
+}
+
+/// Sliding chunk for a running download of unknown size.
+pub fn paint_indeterminate_bar(ui: &Ui, rect: Rect, fill_color: Color32, p: &ThemePalette) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    paint_progress_bar(ui.painter(), rect, 0.0, fill_color, p);
+    let chunk = rect.width() * 0.25;
+    let phase = (ui.input(|i| i.time) / 1.5).fract() as f32;
+    let left = rect.left() - chunk + (rect.width() + chunk) * phase;
+    let fill = Rect::from_min_max(
+        Pos2::new(left.max(rect.left()), rect.top()),
+        Pos2::new((left + chunk).min(rect.right()), rect.bottom()),
+    );
+    let cr = CornerRadius::same((rect.height() * 0.5).ceil() as u8);
+    ui.painter().rect_filled(fill, cr, fill_color);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+}
+
 pub fn speed_sparkline(
     ui: &mut Ui,
     samples: &VecDeque<u64>,
@@ -890,4 +942,28 @@ pub fn draw_checkbox(ui: &mut Ui, checked: &mut bool, p: &ThemePalette) -> Respo
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     resp
+}
+
+#[cfg(test)]
+mod smooth_tests {
+    use super::smooth_step;
+
+    #[test]
+    fn approaches_without_overshoot_settles_and_jumps_after_a_gap() {
+        assert_eq!(smooth_step(None, 0.4, 400.0, 0.0), (0.4, false));
+        let (mut shown, mut now, mut moving) = (0.0_f32, 0.0_f64, true);
+        for _ in 0..200 {
+            now += 0.033;
+            let (next, still) = smooth_step(Some((shown, now - 0.033)), 1.0, 400.0, now);
+            assert!(next > shown || !moving);
+            assert!(next <= 1.0);
+            shown = next;
+            moving = still;
+            if !moving {
+                break;
+            }
+        }
+        assert_eq!((shown, moving), (1.0, false));
+        assert_eq!(smooth_step(Some((0.1, 0.0)), 0.9, 400.0, 1.5), (0.9, false));
+    }
 }

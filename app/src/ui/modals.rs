@@ -2,10 +2,17 @@ use egui::epaint::Shadow;
 use egui::{Align, CornerRadius, FontId, Frame, Id, Margin, Modal, ScrollArea, Stroke};
 use egui_phosphor::regular as icons;
 
-use super::format::format_speed;
+use super::format::{
+    format_bytes, format_eta_lang, format_speed, percent_text_lang, progress_ratio,
+    speed_limit_bps_for_index, speed_limit_index_for_bps, speed_limit_label_lang,
+};
 use super::theme::{bold_family, icon_rich, icon_text_job, medium_family, semibold_family, ThemePalette};
-use super::widgets::{icon_button, primary_button, secondary_button, segmented_tabs};
-use super::MdmApp;
+use super::widgets::{
+    danger_button, file_type_badge, icon_button, paint_indeterminate_bar, paint_progress_bar,
+    primary_button, secondary_button, segment_bar, segmented_tabs, smooth_ratio,
+};
+use super::{MdmApp, ProgressWindow};
+use crate::i18n::{t, Lang};
 
 fn modal_frame(p: &ThemePalette) -> Frame {
     Frame::new()
@@ -1097,11 +1104,36 @@ fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) 
     }
 }
 
+/// Frame shared by the frameless capture and progress windows.
+fn window_frame(p: &ThemePalette) -> Frame {
+    Frame::new()
+        .fill(p.canvas)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .inner_margin(Margin::same(18))
+}
+
+/// Drags a frameless window by its header, leaving the buttons on the right clickable.
+fn drag_window_by(ui: &mut egui::Ui, header: egui::Rect, buttons_w: f32, id: Id) {
+    let rect = egui::Rect::from_min_max(
+        header.min,
+        egui::pos2(header.right() - buttons_w, header.bottom()),
+    );
+    if ui
+        .interact(rect, id, egui::Sense::click_and_drag())
+        .drag_started_by(egui::PointerButton::Primary)
+    {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+
 pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
     let p = app.palette;
     let lang = app.lang;
     let title = crate::i18n::t(lang, "İndirme Yakalandı — Downlark", "Download Captured — Downlark").to_string();
-    let vp_id = egui::ViewportId::from_hash_of("mdm_capture_prompt");
+    let Some(probe_id) = app.capture_prompt.active.as_ref().map(|i| i.probe_id) else {
+        return;
+    };
+    let vp_id = super::capture_viewport_id(probe_id);
     let init_h = if app.capture_prompt.active.as_ref().is_some_and(|i| i.is_ytdlp) {
         396.0
     } else {
@@ -1114,7 +1146,8 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
         .with_resizable(false)
         .with_always_on_top()
         .with_visible(true)
-        .with_minimize_button(false)
+        // Must match the progress window: egui recreates the native window if it changes.
+        .with_minimize_button(true)
         .with_maximize_button(false);
 
     let mut action_download = false;
@@ -1135,12 +1168,7 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
             action_cancel = true;
         }
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(p.canvas)
-                    .stroke(Stroke::new(1.0, p.border_strong))
-                    .inner_margin(Margin::same(18)),
-            )
+            .frame(window_frame(&p))
             .show(ui, |ui| {
                 let Some(item) = app.capture_prompt.active.as_mut() else {
                     return;
@@ -1171,12 +1199,8 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
                                 .font(FontId::new(15.0, bold_family()))
                                 .color(p.text_primary),
                         );
-                        let host = url::Url::parse(&item.request.url)
-                            .ok()
-                            .and_then(|u| u.host_str().map(str::to_string))
-                            .unwrap_or_else(|| item.request.url.clone());
                         ui.label(
-                            egui::RichText::new(host)
+                            egui::RichText::new(super::url_site(&item.request.url))
                                 .size(11.5)
                                 .color(p.text_muted),
                         );
@@ -1215,18 +1239,12 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
                             });
                     });
                 });
-                let drag_rect = egui::Rect::from_min_max(
-                    header_resp.response.rect.min,
-                    egui::pos2(header_resp.response.rect.right() - 34.0, header_resp.response.rect.bottom()),
+                drag_window_by(
+                    ui,
+                    header_resp.response.rect,
+                    34.0,
+                    Id::unique(("mdm_capture_prompt_drag", probe_id)),
                 );
-                let drag = ui.interact(
-                    drag_rect,
-                    Id::unique("mdm_capture_prompt_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag.drag_started_by(egui::PointerButton::Primary) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
 
                 // Filename
                 ui.vertical(|ui| {
@@ -1274,7 +1292,7 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
                                     .unwrap_or_else(|| crate::i18n::t(lang, "Otomatik", "Auto").into())
                             };
                             let mut new_q: Option<usize> = None;
-                            egui::ComboBox::from_id_salt("capture_prompt_quality_cb")
+                            egui::ComboBox::from_id_salt(("capture_prompt_quality_cb", probe_id))
                                 .width(ui.available_width())
                                 .selected_text(cur_q_label)
                                 .show_ui(ui, |ui| {
@@ -1330,7 +1348,7 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
                             .map(|c| crate::i18n::category_display_name(lang, &c.id, &c.name))
                             .unwrap_or_else(|| crate::i18n::t(lang, "Genel", "General").into())
                     };
-                    egui::ComboBox::from_id_salt("capture_prompt_cat_cb")
+                    egui::ComboBox::from_id_salt(("capture_prompt_cat_cb", probe_id))
                         .width(ui.available_width())
                         .selected_text(cur_label)
                         .show_ui(ui, |ui| {
@@ -1490,6 +1508,9 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
     if action_install_tools {
         app.install_all_missing_tools_async();
     }
+    if action_download || action_queue || action_cancel {
+        ctx.request_repaint();
+    }
     if action_download {
         app.accept_capture_prompt(true);
     } else if action_queue {
@@ -1497,4 +1518,410 @@ pub fn show_capture_prompt_viewport(ctx: &egui::Context, app: &mut MdmApp) {
     } else if action_cancel {
         app.dismiss_capture_prompt();
     }
+}
+
+const PROGRESS_WINDOW_SIZE: [f32; 2] = [500.0, 256.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressAction {
+    Close,
+    Pause,
+    Resume,
+    Retry,
+    Cancel,
+    Reveal,
+    Open,
+    OpenConfirmed,
+    Limit(u64),
+}
+
+pub fn show_progress_windows(ctx: &egui::Context, app: &mut MdmApp) {
+    if app.capture_prompt.windows.is_empty() {
+        return;
+    }
+    let mut windows = std::mem::take(&mut app.capture_prompt.windows);
+    let before = windows.len();
+    windows.retain_mut(|w| show_progress_window(ctx, app, w));
+    if windows.len() != before {
+        ctx.request_repaint();
+    }
+    app.capture_prompt.windows = windows;
+    app.sync_progress_open();
+}
+
+/// Draws one window and applies its action. Returns `false` once it should close;
+/// closing never stops the download.
+fn show_progress_window(ctx: &egui::Context, app: &mut MdmApp, w: &mut ProgressWindow) -> bool {
+    let p = app.palette;
+    let lang = app.lang;
+    let name = w.view.as_ref().map_or(w.filename.as_str(), |v| v.filename.as_str());
+    let title = match w.view.as_ref() {
+        Some(v) if v.total_size.is_some_and(|t| t > 0) || v.status == "completed" => {
+            let pct = (progress_ratio(v) * 100.0).floor();
+            let pct = if lang.is_en() {
+                format!("{pct}%")
+            } else {
+                format!("%{pct}")
+            };
+            format!("{pct} — {name} — Downlark")
+        }
+        _ => format!("{name} — Downlark"),
+    };
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size(PROGRESS_WINDOW_SIZE)
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_window_level(egui::WindowLevel::Normal)
+        .with_visible(true)
+        .with_minimize_button(true)
+        .with_maximize_button(false);
+
+    let mut action = None;
+    ctx.show_viewport_immediate(super::capture_viewport_id(w.probe_id), builder, |ui, _class| {
+        if ui.input(|i| i.viewport().close_requested()) {
+            action = Some(ProgressAction::Close);
+        }
+        egui::CentralPanel::default()
+            .frame(window_frame(&p))
+            .show(ui, |ui| progress_window_body(ui, w, &p, lang, &mut action));
+    });
+
+    let Some(action) = action else {
+        return true;
+    };
+    ctx.request_repaint();
+    let dest = w.view.as_ref().map(|v| v.dest_path.clone());
+    let id = w.download_id.clone();
+    match (action, id, dest) {
+        (ProgressAction::Close, _, _) => return false,
+        (ProgressAction::Pause, Some(id), _) => app.run_id_op(&id, "pause"),
+        (ProgressAction::Resume, Some(id), _) => app.run_id_op(&id, "resume"),
+        (ProgressAction::Retry, Some(id), _) => app.run_id_op(&id, "retry"),
+        (ProgressAction::Cancel, Some(id), _) => app.run_id_op(&id, "cancel"),
+        (ProgressAction::Limit(bps), Some(id), _) => {
+            match app.manager.set_download_speed_limit(&id, bps) {
+                Ok(()) => {
+                    if let Some(view) = w.view.as_mut() {
+                        view.speed_limit_bps = bps;
+                    }
+                }
+                Err(err) => app.push_toast(super::widgets::ToastKind::Error, err.to_string()),
+            }
+        }
+        (ProgressAction::Reveal, _, Some(dest)) => super::platform::reveal_path(&dest),
+        (ProgressAction::Open, _, Some(dest)) => {
+            if super::platform::is_executable_extension(&dest) {
+                w.confirm_open = true;
+            } else {
+                super::platform::open_path(&dest);
+            }
+        }
+        (ProgressAction::OpenConfirmed, _, Some(dest)) => {
+            w.confirm_open = false;
+            super::platform::open_path(&dest);
+        }
+        _ => {}
+    }
+    true
+}
+
+fn progress_window_body(
+    ui: &mut egui::Ui,
+    w: &mut ProgressWindow,
+    p: &ThemePalette,
+    lang: Lang,
+    action: &mut Option<ProgressAction>,
+) {
+    ui.spacing_mut().item_spacing.y = 8.0;
+    let view = w.view.as_ref();
+    let status = view.map_or("", |v| v.status.as_str());
+    let name = view.map_or(w.filename.as_str(), |v| v.filename.as_str());
+
+    let header = ui.horizontal(|ui| {
+        file_type_badge(ui, name, 30.0, p);
+        let text_w = (ui.available_width() - 70.0).max(80.0);
+        ui.vertical(|ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(name)
+                        .font(FontId::new(14.0, bold_family()))
+                        .color(p.text_primary),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(&w.site).size(11.5).color(p.text_muted))
+                    .truncate(),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if icon_button(ui, icons::X, t(lang, "Kapat", "Close"), false, 26.0, p).clicked() {
+                *action = Some(ProgressAction::Close);
+            }
+            if icon_button(ui, icons::MINUS, t(lang, "Küçült", "Minimize"), false, 26.0, p)
+                .clicked()
+            {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        });
+    });
+    drag_window_by(
+        ui,
+        header.response.rect,
+        62.0,
+        Id::unique(("mdm_progress_drag", w.probe_id)),
+    );
+
+    // Percent and byte counts
+    ui.horizontal(|ui| {
+        let percent = view.map_or_else(|| "—".to_string(), |v| percent_text_lang(v, lang));
+        ui.label(
+            egui::RichText::new(percent)
+                .font(FontId::new(22.0, bold_family()))
+                .color(p.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let amounts = view.map_or_else(String::new, |v| {
+                format!(
+                    "{} / {}",
+                    format_bytes(Some(v.downloaded)),
+                    format_bytes(v.total_size)
+                )
+            });
+            ui.label(
+                egui::RichText::new(amounts)
+                    .font(FontId::new(12.0, medium_family()))
+                    .color(p.text_secondary),
+            );
+        });
+    });
+
+    let color = match status {
+        "completed" => p.success,
+        "paused" => p.warning,
+        "error" => p.danger,
+        _ => p.accent_solid,
+    };
+    let width = ui.available_width();
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
+    match view {
+        Some(v) if status == "downloading" && v.total_size.is_none() => {
+            paint_indeterminate_bar(ui, bar, color, p);
+        }
+        _ => {
+            let ratio = smooth_ratio(
+                ui.ctx(),
+                Id::unique(("win_bar", w.probe_id)),
+                view.map_or(0.0, progress_ratio),
+                width,
+            );
+            paint_progress_bar(ui.painter(), bar, ratio, color, p);
+        }
+    }
+    match view.and_then(|v| v.total_size) {
+        Some(total) if total > 0 && !w.segments.is_empty() => {
+            segment_bar(ui, total, &w.segments, width, 6.0, color, p);
+        }
+        _ => {
+            ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+        }
+    }
+
+    // Fixed-height middle area: telemetry, or the message that needs attention.
+    let auto_retry = view.is_some_and(|v| v.auto_retry);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 40.0),
+        egui::Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, 40.0));
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let line = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate(),
+                )
+                .on_hover_text(text);
+            };
+            let failure = w.error.clone().or_else(|| {
+                view.filter(|v| v.status == "error" && !v.auto_retry)
+                    .and_then(|v| v.error.clone())
+            });
+            if w.confirm_cancel {
+                line(
+                    ui,
+                    t(
+                        lang,
+                        "İptal edilsin mi? İnen kısım silinir.",
+                        "Cancel download? The downloaded part is deleted.",
+                    ),
+                    p.danger,
+                );
+            } else if w.confirm_open {
+                line(
+                    ui,
+                    t(
+                        lang,
+                        "Bu dosya bir program çalıştırabilir. Açılsın mı?",
+                        "This file can run a program. Open it?",
+                    ),
+                    p.warning,
+                );
+            } else if let Some(err) = failure {
+                let guide = crate::engine::errors::describe_error_text_lang(&err, lang);
+                line(ui, &guide.title, p.danger);
+                line(ui, &guide.solution, p.text_secondary);
+            } else if let Some(v) = view {
+                ui.horizontal(|ui| {
+                    stat(ui, t(lang, "Hız", "Speed"), &format_speed(v.speed_bps), p);
+                    stat(
+                        ui,
+                        t(lang, "Kalan süre", "Remaining"),
+                        &format_eta_lang(v.eta_secs, lang),
+                        p,
+                    );
+                    stat(
+                        ui,
+                        t(lang, "Bağlantı", "Connections"),
+                        &if v.status == "downloading" {
+                            v.connections.to_string()
+                        } else {
+                            "—".to_string()
+                        },
+                        p,
+                    );
+                    if auto_retry {
+                        line(
+                            ui,
+                            t(lang, "otomatik yeniden denenecek", "will retry automatically"),
+                            p.warning,
+                        );
+                    } else if v.status != "completed" {
+                        speed_limit_combo(ui, w.probe_id, v.speed_limit_bps, lang, action);
+                    }
+                });
+            } else {
+                line(ui, t(lang, "Başlatılıyor…", "Starting…"), p.text_secondary);
+            }
+        },
+    );
+
+    ui.add_space((ui.available_height() - 32.0).max(0.0));
+    ui.horizontal(|ui| {
+        let ready = w.download_id.is_some();
+        if w.error.is_some() {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, None, t(lang, "Kapat", "Close"), p).clicked() {
+                    *action = Some(ProgressAction::Close);
+                }
+            });
+        } else if w.confirm_cancel {
+            if secondary_button(ui, None, t(lang, "Vazgeç", "Keep downloading"), p).clicked() {
+                w.confirm_cancel = false;
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if danger_button(ui, None, t(lang, "Evet, iptal et", "Yes, cancel"), p).clicked() {
+                    w.confirm_cancel = false;
+                    *action = Some(ProgressAction::Cancel);
+                }
+            });
+        } else if w.confirm_open {
+            if secondary_button(ui, None, t(lang, "Vazgeç", "Back"), p).clicked() {
+                w.confirm_open = false;
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, None, t(lang, "Evet, aç", "Yes, open"), p).clicked() {
+                    *action = Some(ProgressAction::OpenConfirmed);
+                }
+            });
+        } else if status == "completed" {
+            if secondary_button(ui, None, t(lang, "Kapat", "Close"), p).clicked() {
+                *action = Some(ProgressAction::Close);
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, Some(icons::FILE), t(lang, "Aç", "Open"), p).clicked() {
+                    *action = Some(ProgressAction::Open);
+                }
+                let reveal = t(lang, "Klasörde Göster", "Show in Folder");
+                if secondary_button(ui, Some(icons::FOLDER), reveal, p).clicked() {
+                    *action = Some(ProgressAction::Reveal);
+                }
+            });
+        } else {
+            ui.add_enabled_ui(ready, |ui| {
+                if secondary_button(ui, None, t(lang, "İptal", "Cancel"), p).clicked() {
+                    w.confirm_cancel = true;
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(ready, |ui| {
+                    let (icon, label, next) =
+                        if matches!(status, "downloading" | "queued" | "") || auto_retry {
+                            (icons::PAUSE, t(lang, "Duraklat", "Pause"), ProgressAction::Pause)
+                        } else if status == "error" {
+                            (
+                                icons::ARROW_CLOCKWISE,
+                                t(lang, "Yeniden Dene", "Retry"),
+                                ProgressAction::Retry,
+                            )
+                        } else {
+                            (icons::PLAY, t(lang, "Sürdür", "Resume"), ProgressAction::Resume)
+                        };
+                    if primary_button(ui, Some(icon), label, p).clicked() {
+                        *action = Some(next);
+                    }
+                });
+                let background = t(lang, "Arka Plana Al", "Run in Background");
+                if secondary_button(ui, None, background, p).clicked() {
+                    *action = Some(ProgressAction::Close);
+                }
+            });
+        }
+    });
+}
+
+fn stat(ui: &mut egui::Ui, label: &str, value: &str, p: &ThemePalette) {
+    ui.vertical(|ui| {
+        ui.set_width(74.0);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(egui::RichText::new(label).size(10.5).color(p.text_muted));
+        ui.label(
+            egui::RichText::new(value)
+                .font(FontId::new(12.5, semibold_family()))
+                .color(p.text_primary),
+        );
+    });
+}
+
+fn speed_limit_combo(
+    ui: &mut egui::Ui,
+    probe_id: u64,
+    bps: u64,
+    lang: Lang,
+    action: &mut Option<ProgressAction>,
+) {
+    let current = speed_limit_index_for_bps(bps);
+    let text = if current < 0 {
+        format_speed(bps)
+    } else {
+        speed_limit_label_lang(current, lang).to_string()
+    };
+    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        egui::ComboBox::from_id_salt(("mdm_progress_limit", probe_id))
+            .width(110.0)
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for i in 0..=4 {
+                    let label = speed_limit_label_lang(i, lang);
+                    if ui.selectable_label(current == i, label).clicked() {
+                        *action = Some(ProgressAction::Limit(speed_limit_bps_for_index(i)));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(t(lang, "Hız sınırı", "Speed limit"));
+    });
 }

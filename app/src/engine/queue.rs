@@ -47,6 +47,19 @@ struct ActiveJob {
     serial: u64,
 }
 
+/// Waiting times between automatic retries, as multiples of the base delay (15 s).
+const AUTO_RETRY_STEPS: [u32; 5] = [1, 2, 4, 8, 20];
+const AUTO_RETRY_BASE: Duration = Duration::from_secs(15);
+/// Retries without any new byte before giving up (about five hours).
+const AUTO_RETRY_LIMIT: u32 = 60;
+
+struct AutoRetry {
+    attempt: u32,
+    downloaded: u64,
+    serial: u64,
+    waiting: bool,
+}
+
 type BoolHook = Arc<dyn Fn(bool) + Send + Sync>;
 type IdleHook = Arc<dyn Fn() -> bool + Send + Sync>;
 type PowerHook = Arc<dyn Fn(&str, bool) + Send + Sync>;
@@ -73,6 +86,8 @@ pub struct QueueManager {
     pub settings: Arc<Mutex<Settings>>,
     jobs: Mutex<HashMap<String, ActiveJob>>,
     pub speeds: Mutex<HashMap<String, (u64, Option<u64>)>>,
+    /// `(downloaded, total)` of running jobs; the store only has 2.5 s checkpoints.
+    live_progress: Mutex<HashMap<String, (u64, Option<u64>)>>,
     client: Mutex<Client>,
     global_limiter: Arc<GcraLimiter>,
     queue_limiters: Mutex<HashMap<String, Arc<GcraLimiter>>>,
@@ -97,6 +112,8 @@ pub struct QueueManager {
     busy_monitor_notify: Arc<Notify>,
     pending_power: Arc<Mutex<Option<(String, u64)>>>,
     shake_pending: Arc<AtomicBool>,
+    auto_retries: Mutex<HashMap<String, AutoRetry>>,
+    auto_retry_base: Mutex<Duration>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -169,6 +186,7 @@ impl QueueManager {
             settings: Arc::new(Mutex::new(clamped)),
             jobs: Mutex::new(HashMap::new()),
             speeds: Mutex::new(HashMap::new()),
+            live_progress: Mutex::new(HashMap::new()),
             client: Mutex::new(client),
             global_limiter: GcraLimiter::new(init_rate),
             queue_limiters: Mutex::new(queue_limiters),
@@ -193,6 +211,8 @@ impl QueueManager {
             busy_monitor_notify: Arc::new(Notify::new()),
             pending_power: Arc::new(Mutex::new(None)),
             shake_pending: Arc::new(AtomicBool::new(false)),
+            auto_retries: Mutex::new(HashMap::new()),
+            auto_retry_base: Mutex::new(AUTO_RETRY_BASE),
             runtime,
         });
         mgr.refresh_summary_counters();
@@ -250,15 +270,44 @@ impl QueueManager {
     pub fn snapshot(&self) -> Result<Vec<DownloadView>, EngineError> {
         let store = self.store.lock();
         let mut views = views_from_store(&store)?;
-        let speeds = self.speeds.lock();
-        for view in &mut views {
-            if let Some((speed, eta)) = speeds.get(&view.id) {
-                view.speed_bps = *speed;
-                view.eta_secs = *eta;
-                view.total_speed_ready = true;
+        drop(store);
+        {
+            let retries = self.auto_retries.lock();
+            for view in views.iter_mut().filter(|v| v.status == "error") {
+                view.auto_retry = retries.get(&view.id).is_some_and(|r| r.waiting);
             }
         }
+        for view in &mut views {
+            self.overlay_live(view);
+        }
         Ok(views)
+    }
+
+    /// One record with live progress, without reading the whole list.
+    pub fn download_view(&self, id: &str) -> Option<DownloadView> {
+        let record = self.store.lock().get_download(id).ok().flatten()?;
+        let mut view = record.to_view(0, None);
+        if view.status == "error" {
+            view.auto_retry = self.auto_retries.lock().get(id).is_some_and(|r| r.waiting);
+        }
+        self.overlay_live(&mut view);
+        Some(view)
+    }
+
+    fn overlay_live(&self, view: &mut DownloadView) {
+        let speed = self.speeds.lock().get(&view.id).copied();
+        if let Some((speed, eta)) = speed {
+            view.speed_bps = speed;
+            view.eta_secs = eta;
+            view.total_speed_ready = true;
+        }
+        if view.status == "downloading" {
+            let live = self.live_progress.lock().get(&view.id).copied();
+            if let Some((downloaded, total)) = live {
+                view.downloaded = downloaded;
+                view.total_size = view.total_size.or(total);
+            }
+        }
     }
 
     /// Returns a live snapshot of segment progress if the download is currently active,
@@ -721,7 +770,87 @@ impl QueueManager {
         (request.category_id.clone(), settings.download_dir.clone())
     }
 
+    /// Shortens the automatic retry delays (tests only).
+    #[doc(hidden)]
+    pub fn set_auto_retry_base(&self, base: Duration) {
+        *self.auto_retry_base.lock() = base;
+    }
+
+    /// Continues downloads that were running when the app last closed or crashed.
+    pub async fn resume_interrupted(self: &Arc<Self>) -> Result<(), EngineError> {
+        let store_c = self.store.clone();
+        tokio::task::spawn_blocking(move || store_c.lock().queue_interrupted())
+            .await
+            .map_err(|e| EngineError::Message(e.to_string()))??;
+        self.refresh_summary_counters();
+        self.emit_snapshot();
+        self.pump().await
+    }
+
+    /// Plans another try after a temporary failure. The download does not hold a slot meanwhile.
+    fn schedule_auto_retry(self: &Arc<Self>, id: &str, downloaded: u64, serial: u64) -> bool {
+        let attempt = {
+            let mut retries = self.auto_retries.lock();
+            let entry = retries.entry(id.to_string()).or_insert(AutoRetry {
+                attempt: 0,
+                downloaded,
+                serial,
+                waiting: false,
+            });
+            if downloaded > entry.downloaded {
+                entry.attempt = 0;
+            }
+            if entry.attempt >= AUTO_RETRY_LIMIT {
+                retries.remove(id);
+                return false;
+            }
+            entry.attempt += 1;
+            entry.downloaded = downloaded;
+            entry.serial = serial;
+            entry.waiting = true;
+            entry.attempt
+        };
+        let step = (attempt as usize - 1).min(AUTO_RETRY_STEPS.len() - 1);
+        let delay = *self.auto_retry_base.lock() * AUTO_RETRY_STEPS[step];
+        let mgr = self.clone();
+        let id = id.to_string();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let mgr_c = mgr.clone();
+            let queued = tokio::task::spawn_blocking(move || {
+                // Held during the update so a pause cannot slip in between.
+                let mut retries = mgr_c.auto_retries.lock();
+                let Some(entry) = retries.get_mut(&id).filter(|r| r.waiting && r.serial == serial)
+                else {
+                    return false;
+                };
+                entry.waiting = false;
+                let db = mgr_c.store.lock();
+                let failed = matches!(db.get_download(&id), Ok(Some(r)) if r.status == "error");
+                failed && db.set_status(&id, "queued", None).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if queued {
+                mgr.emit_snapshot();
+                mgr.pump_sync();
+            }
+        });
+        true
+    }
+
+    /// Drops every planned retry and returns the downloads that were waiting for one.
+    fn take_waiting_retries(&self) -> Vec<String> {
+        self.auto_retries
+            .lock()
+            .drain()
+            .filter(|(_, r)| r.waiting)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     pub async fn pause(&self, id: &str) -> Result<(), EngineError> {
+        let was_waiting = self.auto_retries.lock().remove(id).is_some_and(|r| r.waiting);
         let maybe_ctrl = self.jobs.lock().get(id).map(|j| j.control.clone());
         if let Some(control) = maybe_ctrl {
             control.request_pause();
@@ -732,7 +861,7 @@ impl QueueManager {
         tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
             let db = store_c.lock();
             if let Some(record) = db.get_download(&id_c)? {
-                if record.status == "queued" {
+                if record.status == "queued" || (was_waiting && record.status == "error") {
                     db.set_status(&id_c, "paused", None)?;
                 }
             }
@@ -753,6 +882,7 @@ impl QueueManager {
     }
 
     pub async fn resume(self: &Arc<Self>, id: &str) -> Result<(), EngineError> {
+        self.auto_retries.lock().remove(id);
         // Wait for any exiting old task for this ID before restarting (H-1).
         let maybe_ctrl = self.jobs.lock().get(id).map(|j| j.control.clone());
         if let Some(ctrl) = maybe_ctrl {
@@ -796,10 +926,13 @@ impl QueueManager {
         for ctrl in active_ctrls {
             ctrl.request_pause();
         }
+        let waiting = self.take_waiting_retries();
         let store_c = self.store.clone();
         tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
             let db = store_c.lock();
-            let ids = db.ids_with_status("queued")?;
+            let mut ids = db.ids_with_status("queued")?;
+            let failed = db.ids_with_status("error")?;
+            ids.extend(waiting.into_iter().filter(|id| failed.contains(id)));
             for id in ids {
                 let _ = db.set_status(&id, "paused", None);
             }
@@ -876,10 +1009,32 @@ impl QueueManager {
         for (_, ctrl) in active_ids {
             ctrl.request_pause();
         }
+        let waiting: Vec<String> = {
+            let retries = self.auto_retries.lock();
+            retries.iter().filter(|(_, r)| r.waiting).map(|(id, _)| id.clone()).collect()
+        };
+        let mut waiting_here = Vec::new();
+        {
+            let db = self.store.lock();
+            for id in waiting {
+                if let Ok(Some(rec)) = db.get_download(&id) {
+                    if rec.queue_id.as_deref().unwrap_or("default") == target {
+                        waiting_here.push(id);
+                    }
+                }
+            }
+        }
+        {
+            let mut retries = self.auto_retries.lock();
+            waiting_here.retain(|id| retries.remove(id).is_some_and(|r| r.waiting));
+        }
         let store_c = self.store.clone();
         let qid_c = target;
         tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
             let db = store_c.lock();
+            for id in waiting_here {
+                let _ = db.set_status(&id, "paused", None);
+            }
             for id in db.queued_records_for_queue(&qid_c)? {
                 let _ = db.set_status(&id, "paused", None);
             }
@@ -926,6 +1081,7 @@ impl QueueManager {
     }
 
     pub async fn cancel(self: &Arc<Self>, id: &str) -> Result<(), EngineError> {
+        self.auto_retries.lock().remove(id);
         let maybe_ctrl = self.jobs.lock().get(id).map(|j| j.control.clone());
         if let Some(control) = maybe_ctrl {
             control.request_cancel();
@@ -987,6 +1143,7 @@ impl QueueManager {
 
     /// Removes a download entry from the list AND explicitly deletes its file from disk (including completed files).
     pub async fn delete_from_disk(self: &Arc<Self>, id: &str) -> Result<(), EngineError> {
+        self.auto_retries.lock().remove(id);
         let maybe_ctrl = self.jobs.lock().get(id).map(|j| j.control.clone());
         if let Some(control) = maybe_ctrl {
             control.request_cancel();
@@ -1863,10 +2020,19 @@ impl QueueManager {
     /// Signals pause on all jobs, awaits worker handles up to `timeout`,
     /// truncates the WAL cleanly, and clears keep-awake.
     pub async fn shutdown_graceful(&self, timeout: Duration) {
-        let jobs: Vec<ActiveJob> = self.jobs.lock().drain().map(|(_, j)| j).collect();
-        for j in &jobs {
-            j.control.request_pause();
-        }
+        let jobs: Vec<(String, ActiveJob)> = self.jobs.lock().drain().collect();
+        // Remember what the user did not stop, so the next start continues it.
+        let mut interrupted = self.take_waiting_retries();
+        let jobs: Vec<ActiveJob> = jobs
+            .into_iter()
+            .map(|(id, job)| {
+                if !job.control.stopped() {
+                    interrupted.push(id);
+                }
+                job.control.request_pause();
+                job
+            })
+            .collect();
         let deadline = Instant::now() + timeout;
         for mut j in jobs {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -1893,6 +2059,7 @@ impl QueueManager {
             for r in &host_recs {
                 let _ = db.upsert_host_limit(r);
             }
+            let _ = db.remember_for_next_start(&interrupted);
             let _ = db.wal_checkpoint_truncate();
         })
         .await;
@@ -1969,23 +2136,30 @@ impl QueueManager {
         let serial = self.serial_counter.fetch_add(1, Ordering::Relaxed);
         let control = JobControl::with_serial(serial);
         let settings = self.settings.lock().clone();
-        let queue_id = {
+        self.live_progress.lock().remove(&id);
+        let (queue_id, job_bps) = {
             let db = self.store.lock();
             let _ = db.set_status(&id, "downloading", None);
-            db.get_download(&id)
-                .ok()
-                .flatten()
+            let record = db.get_download(&id).ok().flatten();
+            let job_bps = record.as_ref().map_or(0, |r| r.speed_limit_bps);
+            let queue_id = record
                 .and_then(|r| r.queue_id)
-                .unwrap_or_else(|| "default".into())
+                .unwrap_or_else(|| "default".into());
+            (queue_id, job_bps)
         };
         let client = self.client.lock().clone();
         let mut limiters = vec![self.global_limiter.clone()];
         if let Some(qlim) = self.queue_limiters.lock().get(&queue_id).cloned() {
             limiters.push(qlim);
         }
-        if let Some(jlim) = self.job_limiters.lock().get(&id).cloned() {
-            limiters.push(jlim);
-        }
+        // Every job gets one (0 = unlimited) so a limit set later reaches it.
+        limiters.push(
+            self.job_limiters
+                .lock()
+                .entry(id.clone())
+                .or_insert_with(|| GcraLimiter::new(job_bps))
+                .clone(),
+        );
 
         let manager = self.clone();
         let store = self.store.clone();
@@ -2014,8 +2188,15 @@ impl QueueManager {
                             .total_speed_bps
                             .store(total_spd, Ordering::Relaxed);
                     }
+                    if view.status == "downloading" {
+                        progress_manager
+                            .live_progress
+                            .lock()
+                            .insert(view.id.clone(), (view.downloaded, view.total_size));
+                    }
                     progress_manager.emit_snapshot();
                 });
+                let ctrl_end = ctrl_run.clone();
                 let ctx = RunContext {
                     store,
                     client,
@@ -2031,7 +2212,10 @@ impl QueueManager {
                     manifest_body,
                     on_progress,
                 };
-                let _ = run_download_with_ctx(ctx).await;
+                let result = run_download_with_ctx(ctx).await;
+                let transient = matches!(&result, Err(e) if super::errors::is_transient(e))
+                    && !ctrl_end.pause.load(Ordering::SeqCst)
+                    && !ctrl_end.cancel.load(Ordering::SeqCst);
 
                 // Serial-guarded cleanup so a stale exiting job never removes a restarted replacement (H-1).
                 let removed_self = {
@@ -2045,6 +2229,7 @@ impl QueueManager {
                 };
                 if removed_self {
                     manager.speeds.lock().remove(&id_run);
+                    manager.live_progress.lock().remove(&id_run);
                     let store_c = manager.store.clone();
                     let id_c = id_run.clone();
                     let finished = tokio::task::spawn_blocking(move || {
@@ -2065,7 +2250,14 @@ impl QueueManager {
                         if status == "completed" || status == "cancelled" {
                             manager.media_hints.lock().remove(&id_run);
                         }
+                        let will_retry = status == "error"
+                            && transient
+                            && manager.schedule_auto_retry(&id_run, view.downloaded, serial);
+                        if !will_retry {
+                            manager.auto_retries.lock().remove(&id_run);
+                        }
                         if matches!(status.as_str(), "completed" | "error")
+                            && !will_retry
                             && manager.settings.lock().notify_on_complete
                         {
                             (manager.on_complete)(view);

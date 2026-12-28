@@ -438,6 +438,13 @@ pub fn run() {
     });
     ipc::spawn_pipe_server(manager.clone(), handle.clone(), on_show, Some(on_capture_prompt));
 
+    {
+        let mgr = manager.clone();
+        handle.spawn(async move {
+            let _ = mgr.resume_interrupted().await;
+        });
+    }
+
     if let Some(url) = cli.add_url {
         let mgr = manager.clone();
         let req = DownloadRequest {

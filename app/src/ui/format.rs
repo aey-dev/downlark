@@ -267,6 +267,7 @@ mod tests {
             error_action: None,
             priority: 0,
             total_speed_ready: true,
+            auto_retry: false,
             speed_limit_bps: 0,
             final_url: "https://example.com/a.zip".into(),
             source_url: None,
