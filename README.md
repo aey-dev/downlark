@@ -1,26 +1,180 @@
-![Downlark: segmented downloads with live progress](docs/images/demo.gif)
+<div align="center">
+
+<img src="app/icons/128x128.png" width="96" alt="Downlark logo">
 
 # Downlark
 
-A fast, native, segmented download manager for Windows, written in Rust.
+**A fast, native download manager for Windows, written in Rust.**<br>
+Segmented downloads, browser capture, streaming video, queues and schedules, in a setup file under 7 MB.
 
 [![Release](https://img.shields.io/github/v/release/aey-dev/downlark?include_prereleases)](https://github.com/aey-dev/downlark/releases/latest)
 [![CI](https://github.com/aey-dev/downlark/actions/workflows/ci.yml/badge.svg)](https://github.com/aey-dev/downlark/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#installation)
 
-## [Download Downlark for Windows](https://github.com/aey-dev/downlark/releases/latest/download/Downlark-Setup-x64.exe)
+### [⬇ Download for Windows](https://github.com/aey-dev/downlark/releases/latest/download/Downlark-Setup-x64.exe)
+
+[Features](#features) · [Installation](#installation) · [Browser extension](#browser-extension) · [Command line](#command-line) · [Building](#building-and-contributing)
+
+<img src="docs/images/demo.gif" alt="Adding a download in Downlark and watching its segments fill in the inspector">
+
+</div>
 
 Downlark was formerly My Download Manager, so the executable is still `my-download-manager.exe`. It is currently in beta.
 
 ## Why Downlark
 
-- **Native and quiet:** no WebView2, Electron, Node runtime, or JVM. When hidden or minimized, it does no UI redraws and no database reads.
-- **Guards against corrupted files:** range responses are validated, a server that ignores a range request is rejected, and checksums can be verified.
-- **Browser integration without a localhost port:** the extension talks to the app through Native Messaging and a per-user Named Pipe.
-- **Streaming media:** built-in HLS and DASH downloads, plus optional `yt-dlp` support.
-- **Resumes where it left off:** after network drops and app restarts.
-- **Turkish and English:** in both the app and the browser extension.
+| | |
+| --- | --- |
+| ⚡ **Fast** | Up to 16 connections per file, split dynamically while the download runs. |
+| 🪶 **Native and quiet** | No WebView2, Electron, Node runtime, or JVM. Hidden in the tray, it does no UI redraws and no database reads. |
+| 🛡️ **Guards against corrupted files** | Every range response is validated, and checksums can be verified before the file gets its final name. |
+| 🌐 **Works with your browser** | Firefox and Chromium extensions that need no open localhost port. |
+| 🎬 **Streaming media** | Built-in HLS and DASH downloads, plus optional `yt-dlp` support. |
+| ⏯️ **Resumes** | Continues after network drops and app restarts. |
+| 🌍 **Turkish and English** | In both the app and the browser extension. |
+
+## Features
+
+[Downloads](#fast-segmented-downloads) · [Adding](#add-downloads-your-way) · [Browser](#browser-capture) · [Media](#video-and-audio-streams) · [Queues and scheduler](#queues-categories-and-scheduler) · [Integrity](#file-integrity) · [Privacy](#privacy-and-security) · [Interface](#an-interface-that-feels-at-home) · [Tools](#tools-and-updates)
+
+### Fast, segmented downloads
+
+<img src="docs/images/inspector.png" alt="Inspector showing live speed and the segments of an active download">
+
+- **Dynamic segmentation:** when a connection finishes, it takes over part of the remaining work from a slower one.
+- **Tail racing:** a slow final segment is raced by a second connection, so downloads do not get stuck at 99%.
+- **No merge step:** segments are written straight to their place in the target file.
+- **Speed limits:** globally, per queue, per download, or only while you are using the PC.
+- **Smart retries:** backoff, `Retry-After` support, and automatic per-host connection limits.
+- **Expired links:** give a download a fresh URL and continue instead of starting over.
+- **Inspector:** live speed graph, segment map, server details, checksums, and per-download settings in one panel.
+
+### Add downloads your way
+
+<img src="docs/images/new-download.png" alt="New Download dialog">
+
+- Paste with **Ctrl+V**, drop a link file on the window, or turn on clipboard watching.
+- Add many at once: a list of URLs, or ranges such as `file[01-10].zip`.
+- Paste a `cURL` command, including its headers.
+- Set the file name, folder, queue, category, priority, connections, speed limit, expected checksum, referrer, cookies, and headers for each download.
+- Sign in to servers that use HTTP Basic or Digest authentication, and use HTTP or SOCKS proxies.
+- Choose what happens to duplicates: rename, overwrite, or skip.
+
+### Browser capture
+
+<p align="center">
+  <img src="docs/images/ext-video-menu.png" width="820" alt="Download button over a web video, with its list of detected streams">
+</p>
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><img src="docs/images/ext-downloads.png" alt="Extension popup: running and paused downloads"></td>
+    <td width="33%" valign="top"><img src="docs/images/ext-media.png" alt="Extension popup: media found on the page"></td>
+    <td width="33%" valign="top"><img src="docs/images/ext-batch.png" alt="Extension popup: links collected from the page"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Downloads</b><br>Follow, pause and resume</td>
+    <td align="center"><b>Media</b><br>Streams found on the page</td>
+    <td align="center"><b>Batch</b><br>Collect, filter and send links</td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/images/capture-prompt.png" alt="Small window asking where to save a download captured from the browser"></td>
+    <td width="50%" valign="top"><img src="docs/images/progress-window.png" alt="Compact progress window with speed, remaining time and segments"></td>
+  </tr>
+</table>
+
+- **Automatic capture:** downloads started in the browser open in a small Downlark window, where you pick the folder and category, then start or queue. Hold **Alt** while clicking to leave one to the browser.
+- **Popup:** follow and control desktop downloads, send detected media, collect all links on a page, and change capture rules.
+- **Video button:** hover over a video on a page to download it. It can be turned off for one site or everywhere.
+- **Context menu:** right-click a link, image, video, audio, page, or selected text and choose **Download with Downlark**.
+- **Per-site rules:** a minimum file size and a list of excluded sites.
+
+### Video and audio streams
+
+- **HLS (`.m3u8`)** with quality selection, AES-128 streams, and WebVTT subtitles converted to `.srt`.
+- **DASH (`.mpd`)** for on-demand streams.
+- **Video pages** through optional `yt-dlp`, with a quality picker and interrupted downloads that resume.
+- DRM-protected streams are rejected. Downlark contains no DRM circumvention code.
+
+### Queues, categories, and scheduler
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/scheduler.png" alt="Scheduler with recurring queue rules"></td>
+<td width="50%"><img src="docs/images/settings-categories.png" alt="Folder, extension and URL rules for each category"></td>
+</tr>
+</table>
+
+- **Queues:** each with its own number of parallel downloads and speed limit, and items you can reorder.
+- **Categories:** files are sorted into folders by extension or URL pattern, and you can add your own.
+- **Scheduler:** start and stop a queue on chosen weekdays or on one date.
+- **When finished:** sleep, hibernate, lock, or shut down the PC. You can also run your own command after each download.
+
+### File integrity
+
+- A server that ignores a range request is rejected instead of silently corrupting the file.
+- Resumed downloads are checked against `ETag`, `Last-Modified`, or a 64 KiB overlap, so a file that changed on the server is not stitched together.
+- Expected `MD5`, `SHA-1`, `SHA-256`, and `SHA-512` checksums are verified before the finished file replaces anything.
+- Login and error pages are detected instead of being saved under your file's name.
+- Removing a completed download from the list keeps the file, unless you choose to delete it too.
+
+### Privacy and security
+
+- **No open port:** the extension talks to the app through Native Messaging and a Named Pipe that only your Windows user can open.
+- **Protected secrets:** login details stay in memory only. Stored cookies and proxy credentials are encrypted with Windows DPAPI.
+- **Mark of the Web:** finished files are tagged, so Windows can apply its usual protection. An optional Microsoft Defender scan can run after each download.
+- **Clean exports:** exported download lists have secrets removed.
+
+### An interface that feels at home
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/main-dark.png" alt="Download list in the dark theme"></td>
+<td width="50%"><img src="docs/images/main-light.png" alt="Download list in the light theme"></td>
+</tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/settings-appearance.png" width="820" alt="Appearance settings with themes, accent colors and the Mica effect">
+</p>
+
+- System, light, and dark themes, five accent colors, and optional Mica on Windows 11.
+- Search, status filters, sorting, and multi-selection, with a list that stays smooth when it gets long.
+- Taskbar progress, tray icon, and notifications.
+- Turkish and other non-English file names are repaired when a server sends them garbled.
+
+<details>
+<summary><b>Keyboard shortcuts</b></summary>
+
+| Shortcut | Action |
+| --- | --- |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd> | New download |
+| <kbd>Ctrl</kbd>+<kbd>V</kbd> | New download from the copied link |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the selected download's URL |
+| <kbd>Ctrl</kbd>+<kbd>A</kbd> | Select all |
+| <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
+| <kbd>Space</kbd> | Pause or resume |
+| <kbd>Enter</kbd> | Open a completed file |
+| <kbd>Delete</kbd> | Remove |
+| <kbd>↑</kbd> <kbd>↓</kbd> | Move the selection |
+| <kbd>Shift</kbd>+click | Select a range |
+
+</details>
+
+### Tools and updates
+
+<img src="docs/images/settings-tools.png" alt="Tools and Data settings with one-click tool installation">
+
+- **In-app updates**, verified with SHA-256 before they are installed.
+- **One-click tools:** `yt-dlp`, `FFmpeg`, and `Deno` are never bundled. If you want them, install them from **Settings → Tools & Data**; they come from their official GitHub releases.
+- **Extension hub:** install and update the browser extension from the app.
+- **Import and export** of your download list, a diagnostics log, and database maintenance.
+- **Portable mode** and a [command line](#command-line) with headless downloads.
 
 ## Installation
 
@@ -49,18 +203,11 @@ The extension needs the desktop app, so install that first.
 
 If the popup does not show **Connected**, open **Settings → Browser → Register / Repair Native Host** in the app.
 
-Once connected, you can:
+See [Browser capture](#browser-capture) for what it can do.
 
-- let Downlark capture browser downloads automatically (hold **Alt** while clicking to leave one to the browser),
-- send detected video and audio streams from the **Media** tab,
-- collect and queue all links on a page from the **Batch** tab,
-- right-click a link, image, video, or selection and choose **Download with Downlark**.
+## Legal notice
 
-## Optional tools and legal notice
-
-`yt-dlp`, `FFmpeg`, and `Deno` are never bundled. You can install them on demand from **Settings → Tools & Data**; they are downloaded from their official GitHub releases.
-
-Use Downlark only for content you own or have permission to download. DRM-protected streams are rejected, and Downlark contains no DRM circumvention code.
+Use Downlark only for content you own or have permission to download.
 
 ## Verification and SmartScreen
 
