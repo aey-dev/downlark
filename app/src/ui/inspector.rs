@@ -310,22 +310,13 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                         err_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(icon_rich(icons::WARNING_CIRCLE, 15.0, p.danger));
-                                let title = item
-                                    .error_title
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&guidance.title);
                                 ui.label(
-                                    egui::RichText::new(title)
+                                    egui::RichText::new(&guidance.title)
                                         .font(FontId::new(12.5, semibold_family()))
                                         .color(p.danger),
                                 );
                             });
-                            let sol = item
-                                .error_solution
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&guidance.solution);
+                            let sol = &guidance.solution;
                             if !sol.is_empty() {
                                 ui.add_space(4.0);
                                 ui.add(

@@ -347,7 +347,8 @@ pub fn run() {
         let active_lang = *lang_hook.lock();
         if view.status == "error" {
             let err_msg = view.error.as_deref().unwrap_or("");
-            platform::notify_failed(&view.filename, err_msg, active_lang);
+            let reason = engine::errors::describe_error_text_lang(err_msg, active_lang).title;
+            platform::notify_failed(&view.filename, &reason, active_lang);
             platform::log_warn("download", format!("Failed: {} ({err_msg})", view.filename));
         } else {
             platform::notify_complete_with_action(&view.filename, &view.dest_path, active_lang);

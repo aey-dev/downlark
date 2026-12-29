@@ -705,6 +705,19 @@ mod tests {
     }
 
     #[test]
+    fn stored_turkish_errors_get_english_titles() {
+        for (raw, title) in [
+            ("HTTP 404", "File not found (HTTP 404)"),
+            ("Dosya bulunamadı (HTTP 404)", "File not found (HTTP 404)"),
+            ("Dosya boyutu uyuşmuyor", "Remote file changed"),
+            ("Bağlantı hatası", "Connection error"),
+            ("", "Download error"),
+        ] {
+            assert_eq!(describe_error_text_lang(raw, Lang::En).title, title);
+        }
+    }
+
+    #[test]
     fn other_preserves_custom_message() {
         let g = describe_failure(&DownloadFailure::Other("Özel hata detayı".into()));
         assert_eq!(g.description, "Özel hata detayı");

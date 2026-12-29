@@ -5,7 +5,7 @@ use egui::{
 };
 use egui_phosphor::regular as icons;
 
-use crate::engine::errors::ErrorAction;
+use crate::engine::errors::{describe_error_text_lang, ErrorAction};
 use crate::engine::DownloadView;
 
 use super::format::{
@@ -30,7 +30,11 @@ const HEADER_CONTROLS_W: f32 = 560.0;
 /// Room for the tools plus a usable search box on the second row.
 const HEADER_SECOND_ROW_W: f32 = 400.0;
 /// Room for the sort dropdown and direction button.
-const SORT_CONTROLS_W: f32 = 160.0;
+const SORT_CONTROLS_W: f32 = 140.0;
+/// Room for the sort controls when the dropdown shrinks to an icon.
+const SORT_COMPACT_W: f32 = 64.0;
+/// Room for the labelled "Retry failed" button in the longer language.
+const RETRY_FAILED_W: f32 = 190.0;
 
 pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
     let p = app.palette;
@@ -207,19 +211,25 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                         app.status_filter = id.to_string();
                     }
                 }
-                if counts.error > 1
-                    && secondary_button(
-                        ui,
-                        Some(icons::ARROW_CLOCKWISE),
-                        crate::i18n::t(app.lang, "Hataları yeniden dene", "Retry failed"),
-                        &p,
-                    )
-                    .clicked()
-                {
-                    app.retry_all_failed();
+                if counts.error > 1 {
+                    let label = crate::i18n::t(app.lang, "Hataları yeniden dene", "Retry failed");
+                    let roomy =
+                        ui.available_size_before_wrap().x >= RETRY_FAILED_W + SORT_CONTROLS_W;
+                    let retry = if roomy {
+                        secondary_button(ui, Some(icons::ARROW_CLOCKWISE), label, &p)
+                    } else {
+                        icon_button(ui, icons::ARROW_CLOCKWISE, label, false, 28.0, &p)
+                    };
+                    if retry.clicked() {
+                        app.retry_all_failed();
+                    }
                 }
 
-                if ui.available_size_before_wrap().x < SORT_CONTROLS_W {
+                // Tight row (open inspector): the dropdown becomes an icon menu
+                // instead of dropping to a line of its own.
+                let sort_room = ui.available_size_before_wrap().x;
+                let compact_sort = (SORT_COMPACT_W..SORT_CONTROLS_W).contains(&sort_room);
+                if sort_room < SORT_COMPACT_W {
                     ui.end_row();
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -238,18 +248,22 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                     if icon_button(ui, dir_icon, dir_tip, false, 28.0, &p).clicked() {
                         app.sort_asc = !app.sort_asc;
                     }
-                    egui::ComboBox::from_id_salt("sort_col_cb")
-                        .width(102.0)
-                        .selected_text(egui::RichText::new(app.sort_col.label_lang(app.lang)).size(12.0))
-                        .show_ui(ui, |ui| {
-                            for col in SortCol::ALL {
-                                ui.selectable_value(
-                                    &mut app.sort_col,
-                                    col,
-                                    col.label_lang(app.lang),
-                                );
-                            }
-                        });
+                    let current = app.sort_col.label_lang(app.lang);
+                    let mut sort_options = |ui: &mut Ui| {
+                        for col in SortCol::ALL {
+                            ui.selectable_value(&mut app.sort_col, col, col.label_lang(app.lang));
+                        }
+                    };
+                    if compact_sort {
+                        let tip = format!("{}: {current}", crate::i18n::t(lang, "Sırala", "Sort by"));
+                        let sort_btn = icon_button(ui, icons::ARROWS_DOWN_UP, &tip, false, 28.0, &p);
+                        Popup::menu(&sort_btn).show(|ui| sort_options(ui));
+                    } else {
+                        egui::ComboBox::from_id_salt("sort_col_cb")
+                            .width(102.0)
+                            .selected_text(egui::RichText::new(current).size(12.0))
+                            .show_ui(ui, |ui| sort_options(ui));
+                    }
                 });
             });
 
@@ -841,17 +855,12 @@ fn draw_download_card(
             .layout_no_wrap(item.filename.clone(), name_font, p.text_primary);
 
     let meta_text = if item.status == "error" {
-        let reason = item
-            .error_title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(item.error.as_deref())
-            .unwrap_or(crate::i18n::t(lang, "İndirme hatası", "Download error"));
+        let reason = describe_error_text_lang(item.error.as_deref().unwrap_or(""), lang).title;
         if item.auto_retry {
             let note = crate::i18n::t(lang, "otomatik yeniden denenecek", "will retry automatically");
             format!("{reason}  ·  {note}")
         } else {
-            reason.to_string()
+            reason
         }
     } else if is_completed {
         format_bytes(item.total_size.or(Some(item.downloaded)))

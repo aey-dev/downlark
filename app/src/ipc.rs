@@ -628,6 +628,7 @@ async fn process_payload(
         IpcRequest::ListDownloads { limit } => {
             let cap = limit.unwrap_or(20).clamp(1, 50);
             let (dl_cnt, _q_cnt, total_speed) = manager.active_summary();
+            let lang = crate::i18n::resolve_lang(&manager.settings.lock().language);
             let list = manager
                 .snapshot()
                 .unwrap_or_default()
@@ -641,7 +642,9 @@ async fn process_payload(
                     total_size: v.total_size,
                     speed_bps: v.speed_bps,
                     eta_secs: v.eta_secs,
-                    error: v.error_title.or(v.error),
+                    error: v
+                        .error
+                        .map(|e| crate::engine::errors::describe_error_text_lang(&e, lang).title),
                 })
                 .collect();
             IpcReply::ok_downloads(list, dl_cnt, total_speed)
