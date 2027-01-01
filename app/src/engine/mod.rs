@@ -225,6 +225,9 @@ fn default_duplicate_strategy() -> String {
 fn default_theme_mode() -> String {
     "system".into()
 }
+fn default_ui_motion() -> String {
+    "system".into()
+}
 fn default_accent_color() -> String {
     "blue".into()
 }
@@ -293,10 +296,23 @@ pub struct Settings {
     pub extra_chromium_ids: Vec<String>,
     #[serde(default)]
     pub check_updates_on_start: bool,
+    /// "off", "startup" or "daily"; empty until the user has chosen.
+    #[serde(default)]
+    pub update_check_mode: String,
+    #[serde(default)]
+    pub update_skipped_tag: String,
+    /// Last successful update check, Unix seconds; 0 if never.
+    #[serde(default)]
+    pub update_last_check: i64,
+    #[serde(default)]
+    pub update_last_attempt: i64,
     #[serde(default = "default_true")]
     pub confirm_browser_capture: bool,
     #[serde(default)]
     pub window_state_json: String,
+    /// "system", "full" or "reduced".
+    #[serde(default = "default_ui_motion")]
+    pub ui_motion: String,
 }
 
 impl Default for Settings {
@@ -340,8 +356,13 @@ impl Default for Settings {
             custom_deno_path: String::new(),
             extra_chromium_ids: Vec::new(),
             check_updates_on_start: false,
+            update_check_mode: String::new(),
+            update_skipped_tag: String::new(),
+            update_last_check: 0,
+            update_last_attempt: 0,
             confirm_browser_capture: true,
             window_state_json: String::new(),
+            ui_motion: default_ui_motion(),
         }
     }
 }
@@ -378,6 +399,19 @@ impl Settings {
             "coral" => "coral".into(),
             "amber" => "amber".into(),
             _ => "blue".into(),
+        };
+        let mode = self.update_check_mode.trim().to_ascii_lowercase();
+        self.update_check_mode = match mode.as_str() {
+            "off" | "startup" | "daily" => mode,
+            // Saved before there was a mode: the checkbox meant "on startup".
+            _ if self.check_updates_on_start => "startup".into(),
+            _ => String::new(),
+        };
+        let motion = self.ui_motion.trim().to_ascii_lowercase();
+        self.ui_motion = match motion.as_str() {
+            "full" => "full".into(),
+            "reduced" => "reduced".into(),
+            _ => "system".into(),
         };
         let lang = self.language.trim().to_ascii_lowercase();
         self.language = match lang.as_str() {
@@ -470,8 +504,13 @@ impl Settings {
                     }
                 }
                 "check_updates_on_start" => s.check_updates_on_start = parse_flag(value),
+                "update_check_mode" => s.update_check_mode = value.clone(),
+                "update_skipped_tag" => s.update_skipped_tag = value.clone(),
+                "update_last_check" => s.update_last_check = value.trim().parse().unwrap_or(0),
+                "update_last_attempt" => s.update_last_attempt = value.trim().parse().unwrap_or(0),
                 "confirm_browser_capture" => s.confirm_browser_capture = parse_flag(value),
                 "window_state_json" => s.window_state_json = value.clone(),
+                "ui_motion" => s.ui_motion = value.clone(),
                 _ => {}
             }
         }
@@ -530,11 +569,16 @@ impl Settings {
                 "check_updates_on_start",
                 flag_text(self.check_updates_on_start).into(),
             ),
+            ("update_check_mode", self.update_check_mode.clone()),
+            ("update_skipped_tag", self.update_skipped_tag.clone()),
+            ("update_last_check", self.update_last_check.to_string()),
+            ("update_last_attempt", self.update_last_attempt.to_string()),
             (
                 "confirm_browser_capture",
                 flag_text(self.confirm_browser_capture).into(),
             ),
             ("window_state_json", self.window_state_json.clone()),
+            ("ui_motion", self.ui_motion.clone()),
         ]
     }
 }

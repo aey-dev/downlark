@@ -6,9 +6,34 @@ import {
   MISSING_HOST_BACKOFF_MS,
   WATCHDOG_PERIOD_MINUTES,
 } from "../shared/constants.js";
+import { classifyConnectionError } from "../shared/connection.js";
 
 const WATCHDOG_ALARM = "mdm-watchdog";
 const IDLE_PORT_CLOSE_MS = 60000;
+
+/**
+ * Short id of the browser for the app's connection status, or undefined when
+ * unsure. Only Firefox has runtime.getBrowserInfo.
+ */
+export async function detectBrowser(runtime, nav) {
+  try {
+    if (typeof runtime?.getBrowserInfo === "function") {
+      const name = String((await runtime.getBrowserInfo())?.name || "").toLowerCase();
+      return name === "librewolf" || name === "waterfox" ? name : "firefox";
+    }
+    if (nav?.brave) return "brave";
+    const ua = String(nav?.userAgent || "");
+    const brands = (nav?.userAgentData?.brands || []).map((b) => b.brand);
+    if (ua.includes("Vivaldi/") || brands.includes("Vivaldi")) return "vivaldi";
+    if (ua.includes("Edg/") || brands.includes("Microsoft Edge")) return "edge";
+    if (/\bOPR\//.test(ua)) return undefined;
+    if (brands.includes("Google Chrome")) return "chrome";
+    if (brands.includes("Chromium")) return "chromium";
+  } catch {
+    // The hello goes out without a browser name.
+  }
+  return undefined;
+}
 
 export function createNativeClient({
   runtime,
@@ -18,7 +43,9 @@ export function createNativeClient({
   prefix = Math.random().toString(36).slice(2, 8),
   onStatusChange = null,
   onRulesSync = null,
+  navigator: nav = globalThis.navigator,
 }) {
+  let browserName = null;
   let port = null;
   let idleTimer = null;
   let seq = 0;
@@ -129,9 +156,11 @@ export function createNativeClient({
     emitStatus();
   }
 
-  function handleReplyOutcome(reply) {
+  function handleReplyOutcome(reply, type) {
     if (reply && reply.ok === true) {
       markSuccess(reply);
+    } else if (type === "downloadAction" && reply && classifyConnectionError(reply.error) === "other") {
+      // The app refused this one action (say, a download that is gone); the link itself is fine.
     } else {
       const reason = reply && reply.error ? reply.error : "native_error";
       markFailure(reason, false);
@@ -160,7 +189,7 @@ export function createNativeClient({
     } else if (pending.size > 0) {
       key = pending.keys().next().value;
     }
-    handleReplyOutcome(reply);
+    handleReplyOutcome(reply, key === null ? undefined : pending.get(key).type);
     if (key !== null) {
       const entry = pending.get(key);
       pending.delete(key);
@@ -180,7 +209,8 @@ export function createNativeClient({
       created.onMessage.addListener(handlePortMessage);
       created.onDisconnect.addListener(() => {
         clearIdleTimer();
-        const errMsg = (runtime.lastError && runtime.lastError.message) || "disconnected";
+        // Firefox reports the reason on the port, Chromium in runtime.lastError.
+        const errMsg = created.error?.message || runtime.lastError?.message || "disconnected";
         if (port === created) port = null;
         failAllPending(errMsg);
       });
@@ -213,7 +243,7 @@ export function createNativeClient({
         Promise.resolve(runtime.sendNativeMessage(HOST, message))
           .then((reply) => {
             if (reply && typeof reply === "object") {
-              handleReplyOutcome(reply);
+              handleReplyOutcome(reply, message.type);
               finish(reply);
             } else {
               markFailure("empty_reply", false);
@@ -272,7 +302,7 @@ export function createNativeClient({
         finish(null);
       }, timeoutMs);
 
-      pending.set(requestId, { resolve: finish, timer });
+      pending.set(requestId, { resolve: finish, timer, type: message.type });
       try {
         activePort.postMessage(payload);
       } catch (err) {
@@ -285,12 +315,15 @@ export function createNativeClient({
     });
   }
 
-  function probeHello({ forceProbe = false } = {}) {
+  async function probeHello({ forceProbe = false } = {}) {
+    browserName ??= detectBrowser(runtime, nav);
+    const browser = await browserName;
     return send(
       {
         type: "hello",
         noLaunch: true,
         extensionVersion,
+        ...(browser ? { browser } : {}),
       },
       { timeoutMs: 5000, forceProbe }
     );

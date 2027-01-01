@@ -3,7 +3,7 @@
 
 // --- src/shared/constants.js ---
 const HOST = "com.mydownloadmanager.host";
-const EXTENSION_VERSION = "0.4.3";
+const EXTENSION_VERSION = "0.5.0";
 
 const CAPTURE_TIMEOUT_MS = 20000;
 const CAPTURE_DEADLINE_MARGIN_MS = 2000;
@@ -47,9 +47,57 @@ const DEFAULT_SETTINGS = Object.freeze({
 // --- src/shared/i18n.js ---
 const STRINGS = Object.freeze({
   tr: {
+    checking: "Denetleniyor…",
+    refresh: "Yenile",
+    tabsLabel: "Bölümler",
+    retry: "Yeniden dene",
+    help: {
+      hostMissing: ["Downlark tarayıcıya kayıtlı değil", "Tarayıcı, Downlark'ın bağlantı yardımcısını bulamadı."],
+      appUnavailable: ["Downlark yanıt vermiyor", "Uygulama kapalı veya meşgul olabilir."],
+      forbidden: ["Bu eklentiye izin verilmiyor", "Downlark'ın tarayıcı kaydı bu eklentiyi tanımıyor."],
+      other: ["Bağlantı kurulamadı", "Downlark ile iletişim kurulurken bir sorun oluştu."],
+    },
+    helpStepOpen: "Downlark'ı açın (kurulu değilse kurun).",
+    helpStepPage: "Uygulamada Eklenti sayfasına gidin.",
+    helpStepRepair: "“Bağlantıyı test et” veya “Onar” düğmesini kullanın.",
+    extensionOld: (e, a) => `Eklenti eski (${e}, uygulama ${a}). Uygulamadaki Eklenti sayfasından güncelleyin.`,
+    appOld: (e, a) => `Uygulama eski (${a}, eklenti ${e}). Downlark'ı güncelleyin.`,
+    statuses: {
+      queued: "Sırada",
+      downloading: "İndiriliyor",
+      paused: "Duraklatıldı",
+      completed: "Tamamlandı",
+      error: "Hata",
+      failed: "Başarısız",
+      cancelled: "İptal edildi",
+      unknown: "Bilinmiyor",
+    },
+    downloadsOffline: "Bağlantı kurulunca indirmeler burada görünür.",
+    downloadsLoading: "Yükleniyor…",
+    downloadsError: "İndirme listesi alınamadı.",
+    actionFailed: "İşlem yapılamadı.",
+    openExecutableBlocked: "Çalıştırılabilir dosyayı Downlark içinden açın.",
+    copyFailed: "Kopyalanamadı.",
+    optionsError: "Ayarlar sayfası açılamadı.",
+    optionsTitle: "Downlark Ayarları",
+    optionsSub: "Değişiklikler hemen kaydedilir.",
+    secCapture: "Yakalama",
+    secGeneral: "Görünüm ve dil",
+    minSizeSub: "Daha küçük dosyalar tarayıcıda kalır. 0: sınır yok.",
+    invalidSize: "0 veya daha büyük bir tam sayı girin.",
+    excludedSitesSub: "Bu sitelerdeki indirmeler tarayıcıda kalır.",
+    invalidSite: "Geçerli bir alan adı girin (ör. ornek.com).",
+    siteExists: "Bu site zaten listede.",
+    noSites: "Henüz site yok.",
+    hiddenSitesTitle: "Video düğmesi gizlenen siteler",
+    hiddenSitesSub: "Bir siteyi kaldırırsanız düğme orada yeniden görünür.",
+    settingsLoadError: "Ayarlar okunamadı. Sayfayı yenileyin.",
+    syncNote: "Bağlantı yokken yapılan değişikliklerin yerini, uygulama bağlanınca uygulamadaki ayarlar alabilir.",
+    diagExtVersion: "Eklenti sürümü",
+    diagNote: "Uyarı",
     connected: "Bağlı",
-    disconnected: "Uygulamaya bağlı değil",
-    openApp: "Aç",
+    disconnected: "Bağlı değil",
+    openApp: "Uygulamayı aç",
     tabDownloads: "İndirmeler",
     tabMedia: "Medya",
     tabBatch: "Toplu",
@@ -60,7 +108,7 @@ const STRINGS = Object.freeze({
     holdAltSub: "Kapalıyken Alt basılı tutmak tarayıcıya bırakır",
     incognito: "Gizli pencerede yakala",
     incognitoSub: "Varsayılan kapalı; izole çerez deposu kullanır",
-    videoOverlay: "Video üstü hover indirme butonu",
+    videoOverlay: "Video üstünde indirme düğmesi",
     videoOverlaySub: "Video oynatıcının sağ üstünde hızlı Downlark butonu göster",
     activeSite: "Aktif site",
     exclude: "Hariç tut",
@@ -70,7 +118,6 @@ const STRINGS = Object.freeze({
     add: "Ekle",
     remove: "Sil",
     minSizeKb: "Minimum boyut (KB)",
-    save: "Kaydet",
     language: "Dil",
     langSystem: "Sistem",
     mediaEmpty: "Bu sekmede henüz HLS, DASH, video veya ses akışı algılanmadı.",
@@ -110,10 +157,10 @@ const STRINGS = Object.freeze({
     sendingBatch: (n) => `${n} bağlantı gönderiliyor…`,
     batchSent: (a, s, c) => `${a}/${s} bağlantı gönderildi (${c} parça).`,
     batchError: "Toplu gönderim başarısız.",
-    diagTitle: "Bağlantı Tanılama",
-    diagHost: "Native Host",
+    diagTitle: "Bağlantı tanılama",
+    diagHost: "Bağlantı",
     diagLastPing: "Son ping",
-    diagVersion: "Sürüm",
+    diagVersion: "Uygulama sürümü",
     diagError: "Son hata",
     diagRefresh: "Bağlantıyı test et",
     pause: "Duraklat",
@@ -124,9 +171,57 @@ const STRINGS = Object.freeze({
     never: "Henüz yok",
   },
   en: {
+    checking: "Checking…",
+    refresh: "Refresh",
+    tabsLabel: "Sections",
+    retry: "Try again",
+    help: {
+      hostMissing: ["Downlark is not registered with this browser", "The browser could not find Downlark's connection helper."],
+      appUnavailable: ["Downlark is not responding", "The app may be closed or busy."],
+      forbidden: ["This extension is not allowed", "Downlark's browser registration does not include this extension."],
+      other: ["Could not connect", "Something went wrong while talking to Downlark."],
+    },
+    helpStepOpen: "Open Downlark (install it first if needed).",
+    helpStepPage: "In the app, go to the Extension page.",
+    helpStepRepair: "Use “Test connection” or “Repair”.",
+    extensionOld: (e, a) => `The extension is out of date (${e}, app ${a}). Update it from the app's Extension page.`,
+    appOld: (e, a) => `The app is out of date (${a}, extension ${e}). Update Downlark.`,
+    statuses: {
+      queued: "Queued",
+      downloading: "Downloading",
+      paused: "Paused",
+      completed: "Completed",
+      error: "Error",
+      failed: "Failed",
+      cancelled: "Cancelled",
+      unknown: "Unknown",
+    },
+    downloadsOffline: "Downloads appear here once connected.",
+    downloadsLoading: "Loading…",
+    downloadsError: "Could not get the download list.",
+    actionFailed: "The action failed.",
+    openExecutableBlocked: "Open executable files from within Downlark.",
+    copyFailed: "Could not copy.",
+    optionsError: "Could not open the settings page.",
+    optionsTitle: "Downlark Settings",
+    optionsSub: "Changes are saved immediately.",
+    secCapture: "Capture",
+    secGeneral: "Appearance and language",
+    minSizeSub: "Smaller files stay in the browser. 0: no limit.",
+    invalidSize: "Enter a whole number, 0 or greater.",
+    excludedSitesSub: "Downloads from these sites stay in the browser.",
+    invalidSite: "Enter a valid domain (e.g. example.com).",
+    siteExists: "This site is already listed.",
+    noSites: "No sites yet.",
+    hiddenSitesTitle: "Sites with the video button hidden",
+    hiddenSitesSub: "Remove a site to show the button there again.",
+    settingsLoadError: "Could not read the settings. Reload the page.",
+    syncNote: "Changes made while disconnected may be replaced by the app's settings once it connects.",
+    diagExtVersion: "Extension version",
+    diagNote: "Warning",
     connected: "Connected",
-    disconnected: "Desktop app not connected",
-    openApp: "Open",
+    disconnected: "Not connected",
+    openApp: "Open app",
     tabDownloads: "Downloads",
     tabMedia: "Media",
     tabBatch: "Batch",
@@ -137,7 +232,7 @@ const STRINGS = Object.freeze({
     holdAltSub: "When off, holding Alt lets the browser handle it",
     incognito: "Capture in incognito",
     incognitoSub: "Off by default; uses an isolated cookie store",
-    videoOverlay: "On-video hover download button",
+    videoOverlay: "Download button on videos",
     videoOverlaySub: "Show a quick Downlark button on the top-right of video players",
     activeSite: "Active site",
     exclude: "Exclude",
@@ -147,7 +242,6 @@ const STRINGS = Object.freeze({
     add: "Add",
     remove: "Remove",
     minSizeKb: "Minimum size (KB)",
-    save: "Save",
     language: "Language",
     langSystem: "System",
     mediaEmpty: "No HLS, DASH, video, or audio stream detected on this tab yet.",
@@ -187,10 +281,10 @@ const STRINGS = Object.freeze({
     sendingBatch: (n) => `Sending ${n} link${n === 1 ? "" : "s"}…`,
     batchSent: (a, s, c) => `Sent ${a}/${s} link(s) (${c} chunk(s)).`,
     batchError: "Batch capture failed.",
-    diagTitle: "Connection Diagnostics",
-    diagHost: "Native Host",
+    diagTitle: "Connection diagnostics",
+    diagHost: "Connection",
     diagLastPing: "Last ping",
-    diagVersion: "Version",
+    diagVersion: "App version",
     diagError: "Last error",
     diagRefresh: "Test connection",
     pause: "Pause",
@@ -2004,9 +2098,83 @@ class MediaSniffer {
   }
 }
 
+// --- src/shared/connection.js ---
+// Pure helpers that turn native-messaging results into what the pages show.
+
+const FORBIDDEN_ERROR = /is forbidden|does not have permission|caller not allowed/i;
+const HOST_MISSING_ERROR =
+  /host not found|no such native application|failed to start native messaging host|invalid native messaging host name/i;
+const APP_UNAVAILABLE_ERROR =
+  /^(timeout|empty_reply)$|Uygulama (çalışmıyor|bağlantısı kapandı|meşgul|bulunamadı)|Uygulamaya bağlanılamadı|too many concurrent/i;
+
+/** "forbidden" | "hostMissing" | "appUnavailable" | "other" */
+function classifyConnectionError(error) {
+  const text = String(error || "");
+  if (FORBIDDEN_ERROR.test(text)) return "forbidden";
+  if (HOST_MISSING_ERROR.test(text)) return "hostMissing";
+  if (APP_UNAVAILABLE_ERROR.test(text)) return "appUnavailable";
+  return "other";
+}
+
+/**
+ * "connected", "checking" or one of the error kinds. Before the first ping has
+ * returned (probed = false) a cached failure is not shown.
+ */
+function connectionState(native, probed) {
+  if (native && native.connected) return "connected";
+  if (!probed) return "checking";
+  return classifyConnectionError(native && native.error);
+}
+
+function versionParts(version) {
+  const m = /^\s*v?(\d+(?:\.\d+)*)/.exec(String(version || ""));
+  return m ? m[1].split(".").map(Number) : null;
+}
+
+/** Numeric comparison that ignores suffixes: "extensionOld", "appOld" or null. */
+function versionSkew(extensionVersion, appVersion) {
+  const ext = versionParts(extensionVersion);
+  const app = versionParts(appVersion);
+  if (!ext || !app) return null;
+  for (let i = 0; i < Math.max(ext.length, app.length); i += 1) {
+    const diff = (ext[i] || 0) - (app[i] || 0);
+    if (diff !== 0) return diff < 0 ? "extensionOld" : "appOld";
+  }
+  return null;
+}
+
+/** i18n key for a failed download action. */
+function actionErrorKey(error) {
+  return /Çalıştırılabilir/.test(String(error || "")) ? "openExecutableBlocked" : "actionFailed";
+}
+
 // --- src/background/native.js ---
 const WATCHDOG_ALARM = "mdm-watchdog";
 const IDLE_PORT_CLOSE_MS = 60000;
+
+/**
+ * Short id of the browser for the app's connection status, or undefined when
+ * unsure. Only Firefox has runtime.getBrowserInfo.
+ */
+async function detectBrowser(runtime, nav) {
+  try {
+    if (typeof runtime?.getBrowserInfo === "function") {
+      const name = String((await runtime.getBrowserInfo())?.name || "").toLowerCase();
+      return name === "librewolf" || name === "waterfox" ? name : "firefox";
+    }
+    if (nav?.brave) return "brave";
+    const ua = String(nav?.userAgent || "");
+    const brands = (nav?.userAgentData?.brands || []).map((b) => b.brand);
+    if (ua.includes("Vivaldi/") || brands.includes("Vivaldi")) return "vivaldi";
+    if (ua.includes("Edg/") || brands.includes("Microsoft Edge")) return "edge";
+    if (/\bOPR\//.test(ua)) return undefined;
+    if (brands.includes("Google Chrome")) return "chrome";
+    if (brands.includes("Chromium")) return "chromium";
+  } catch {
+    // The hello goes out without a browser name.
+  }
+  return undefined;
+}
 
 function createNativeClient({
   runtime,
@@ -2016,7 +2184,9 @@ function createNativeClient({
   prefix = Math.random().toString(36).slice(2, 8),
   onStatusChange = null,
   onRulesSync = null,
+  navigator: nav = globalThis.navigator,
 }) {
+  let browserName = null;
   let port = null;
   let idleTimer = null;
   let seq = 0;
@@ -2127,9 +2297,11 @@ function createNativeClient({
     emitStatus();
   }
 
-  function handleReplyOutcome(reply) {
+  function handleReplyOutcome(reply, type) {
     if (reply && reply.ok === true) {
       markSuccess(reply);
+    } else if (type === "downloadAction" && reply && classifyConnectionError(reply.error) === "other") {
+      // The app refused this one action (say, a download that is gone); the link itself is fine.
     } else {
       const reason = reply && reply.error ? reply.error : "native_error";
       markFailure(reason, false);
@@ -2158,7 +2330,7 @@ function createNativeClient({
     } else if (pending.size > 0) {
       key = pending.keys().next().value;
     }
-    handleReplyOutcome(reply);
+    handleReplyOutcome(reply, key === null ? undefined : pending.get(key).type);
     if (key !== null) {
       const entry = pending.get(key);
       pending.delete(key);
@@ -2178,7 +2350,8 @@ function createNativeClient({
       created.onMessage.addListener(handlePortMessage);
       created.onDisconnect.addListener(() => {
         clearIdleTimer();
-        const errMsg = (runtime.lastError && runtime.lastError.message) || "disconnected";
+        // Firefox reports the reason on the port, Chromium in runtime.lastError.
+        const errMsg = created.error?.message || runtime.lastError?.message || "disconnected";
         if (port === created) port = null;
         failAllPending(errMsg);
       });
@@ -2211,7 +2384,7 @@ function createNativeClient({
         Promise.resolve(runtime.sendNativeMessage(HOST, message))
           .then((reply) => {
             if (reply && typeof reply === "object") {
-              handleReplyOutcome(reply);
+              handleReplyOutcome(reply, message.type);
               finish(reply);
             } else {
               markFailure("empty_reply", false);
@@ -2270,7 +2443,7 @@ function createNativeClient({
         finish(null);
       }, timeoutMs);
 
-      pending.set(requestId, { resolve: finish, timer });
+      pending.set(requestId, { resolve: finish, timer, type: message.type });
       try {
         activePort.postMessage(payload);
       } catch (err) {
@@ -2283,12 +2456,15 @@ function createNativeClient({
     });
   }
 
-  function probeHello({ forceProbe = false } = {}) {
+  async function probeHello({ forceProbe = false } = {}) {
+    browserName ??= detectBrowser(runtime, nav);
+    const browser = await browserName;
     return send(
       {
         type: "hello",
         noLaunch: true,
         extensionVersion,
+        ...(browser ? { browser } : {}),
       },
       { timeoutMs: 5000, forceProbe }
     );

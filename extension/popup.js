@@ -1,12 +1,153 @@
 (() => {
 "use strict";
 
+// --- src/shared/constants.js ---
+const HOST = "com.mydownloadmanager.host";
+const EXTENSION_VERSION = "0.5.0";
+
+const CAPTURE_TIMEOUT_MS = 20000;
+const CAPTURE_DEADLINE_MARGIN_MS = 2000;
+const MISSING_HOST_BACKOFF_MS = 5000;
+const WATCHDOG_PERIOD_MINUTES = 1;
+
+const REQUEST_CACHE_TTL_MS = 60000;
+const REQUEST_CACHE_MAX_ENTRIES = 400;
+const REQUEST_COMPLETED_RETENTION_MS = 5000;
+
+const PENDING_DEDUP_TTL_MS = 30000;
+const PENDING_DEDUP_MAX_ENTRIES = 500;
+
+const BYPASS_URL_WINDOW_MS = 15000;
+const BYPASS_GENERAL_WINDOW_MS = 2500;
+const BYPASS_MAX_ENTRIES = 50;
+
+const PLAYLIST_CACHE_MAX_ENTRIES = 64;
+const PLAYLIST_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_PLAYLIST_BYTES = 256 * 1024;
+const PLAYLIST_HOLD_MS = 1500;
+
+const MAX_TRACKS_PER_TAB = 128;
+const MAX_SUBTITLE_BYTES_PER_TAB = 4 * 1024 * 1024;
+
+const MAX_BATCH_CHUNK_BYTES = 512 * 1024 - 16 * 1024;
+
+const SETTINGS_STORAGE_KEY = "mdmSettings";
+
+const DEFAULT_SETTINGS = Object.freeze({
+  enabled: true,
+  minSizeKb: 0,
+  excludedSites: [],
+  allowIncognito: false,
+  holdToCapture: false,
+  language: "system",
+  showVideoOverlay: true,
+  overlayHiddenSites: [],
+});
+
+// --- src/shared/connection.js ---
+// Pure helpers that turn native-messaging results into what the pages show.
+
+const FORBIDDEN_ERROR = /is forbidden|does not have permission|caller not allowed/i;
+const HOST_MISSING_ERROR =
+  /host not found|no such native application|failed to start native messaging host|invalid native messaging host name/i;
+const APP_UNAVAILABLE_ERROR =
+  /^(timeout|empty_reply)$|Uygulama (çalışmıyor|bağlantısı kapandı|meşgul|bulunamadı)|Uygulamaya bağlanılamadı|too many concurrent/i;
+
+/** "forbidden" | "hostMissing" | "appUnavailable" | "other" */
+function classifyConnectionError(error) {
+  const text = String(error || "");
+  if (FORBIDDEN_ERROR.test(text)) return "forbidden";
+  if (HOST_MISSING_ERROR.test(text)) return "hostMissing";
+  if (APP_UNAVAILABLE_ERROR.test(text)) return "appUnavailable";
+  return "other";
+}
+
+/**
+ * "connected", "checking" or one of the error kinds. Before the first ping has
+ * returned (probed = false) a cached failure is not shown.
+ */
+function connectionState(native, probed) {
+  if (native && native.connected) return "connected";
+  if (!probed) return "checking";
+  return classifyConnectionError(native && native.error);
+}
+
+function versionParts(version) {
+  const m = /^\s*v?(\d+(?:\.\d+)*)/.exec(String(version || ""));
+  return m ? m[1].split(".").map(Number) : null;
+}
+
+/** Numeric comparison that ignores suffixes: "extensionOld", "appOld" or null. */
+function versionSkew(extensionVersion, appVersion) {
+  const ext = versionParts(extensionVersion);
+  const app = versionParts(appVersion);
+  if (!ext || !app) return null;
+  for (let i = 0; i < Math.max(ext.length, app.length); i += 1) {
+    const diff = (ext[i] || 0) - (app[i] || 0);
+    if (diff !== 0) return diff < 0 ? "extensionOld" : "appOld";
+  }
+  return null;
+}
+
+/** i18n key for a failed download action. */
+function actionErrorKey(error) {
+  return /Çalıştırılabilir/.test(String(error || "")) ? "openExecutableBlocked" : "actionFailed";
+}
+
 // --- src/shared/i18n.js ---
 const STRINGS = Object.freeze({
   tr: {
+    checking: "Denetleniyor…",
+    refresh: "Yenile",
+    tabsLabel: "Bölümler",
+    retry: "Yeniden dene",
+    help: {
+      hostMissing: ["Downlark tarayıcıya kayıtlı değil", "Tarayıcı, Downlark'ın bağlantı yardımcısını bulamadı."],
+      appUnavailable: ["Downlark yanıt vermiyor", "Uygulama kapalı veya meşgul olabilir."],
+      forbidden: ["Bu eklentiye izin verilmiyor", "Downlark'ın tarayıcı kaydı bu eklentiyi tanımıyor."],
+      other: ["Bağlantı kurulamadı", "Downlark ile iletişim kurulurken bir sorun oluştu."],
+    },
+    helpStepOpen: "Downlark'ı açın (kurulu değilse kurun).",
+    helpStepPage: "Uygulamada Eklenti sayfasına gidin.",
+    helpStepRepair: "“Bağlantıyı test et” veya “Onar” düğmesini kullanın.",
+    extensionOld: (e, a) => `Eklenti eski (${e}, uygulama ${a}). Uygulamadaki Eklenti sayfasından güncelleyin.`,
+    appOld: (e, a) => `Uygulama eski (${a}, eklenti ${e}). Downlark'ı güncelleyin.`,
+    statuses: {
+      queued: "Sırada",
+      downloading: "İndiriliyor",
+      paused: "Duraklatıldı",
+      completed: "Tamamlandı",
+      error: "Hata",
+      failed: "Başarısız",
+      cancelled: "İptal edildi",
+      unknown: "Bilinmiyor",
+    },
+    downloadsOffline: "Bağlantı kurulunca indirmeler burada görünür.",
+    downloadsLoading: "Yükleniyor…",
+    downloadsError: "İndirme listesi alınamadı.",
+    actionFailed: "İşlem yapılamadı.",
+    openExecutableBlocked: "Çalıştırılabilir dosyayı Downlark içinden açın.",
+    copyFailed: "Kopyalanamadı.",
+    optionsError: "Ayarlar sayfası açılamadı.",
+    optionsTitle: "Downlark Ayarları",
+    optionsSub: "Değişiklikler hemen kaydedilir.",
+    secCapture: "Yakalama",
+    secGeneral: "Görünüm ve dil",
+    minSizeSub: "Daha küçük dosyalar tarayıcıda kalır. 0: sınır yok.",
+    invalidSize: "0 veya daha büyük bir tam sayı girin.",
+    excludedSitesSub: "Bu sitelerdeki indirmeler tarayıcıda kalır.",
+    invalidSite: "Geçerli bir alan adı girin (ör. ornek.com).",
+    siteExists: "Bu site zaten listede.",
+    noSites: "Henüz site yok.",
+    hiddenSitesTitle: "Video düğmesi gizlenen siteler",
+    hiddenSitesSub: "Bir siteyi kaldırırsanız düğme orada yeniden görünür.",
+    settingsLoadError: "Ayarlar okunamadı. Sayfayı yenileyin.",
+    syncNote: "Bağlantı yokken yapılan değişikliklerin yerini, uygulama bağlanınca uygulamadaki ayarlar alabilir.",
+    diagExtVersion: "Eklenti sürümü",
+    diagNote: "Uyarı",
     connected: "Bağlı",
-    disconnected: "Uygulamaya bağlı değil",
-    openApp: "Aç",
+    disconnected: "Bağlı değil",
+    openApp: "Uygulamayı aç",
     tabDownloads: "İndirmeler",
     tabMedia: "Medya",
     tabBatch: "Toplu",
@@ -17,7 +158,7 @@ const STRINGS = Object.freeze({
     holdAltSub: "Kapalıyken Alt basılı tutmak tarayıcıya bırakır",
     incognito: "Gizli pencerede yakala",
     incognitoSub: "Varsayılan kapalı; izole çerez deposu kullanır",
-    videoOverlay: "Video üstü hover indirme butonu",
+    videoOverlay: "Video üstünde indirme düğmesi",
     videoOverlaySub: "Video oynatıcının sağ üstünde hızlı Downlark butonu göster",
     activeSite: "Aktif site",
     exclude: "Hariç tut",
@@ -27,7 +168,6 @@ const STRINGS = Object.freeze({
     add: "Ekle",
     remove: "Sil",
     minSizeKb: "Minimum boyut (KB)",
-    save: "Kaydet",
     language: "Dil",
     langSystem: "Sistem",
     mediaEmpty: "Bu sekmede henüz HLS, DASH, video veya ses akışı algılanmadı.",
@@ -67,10 +207,10 @@ const STRINGS = Object.freeze({
     sendingBatch: (n) => `${n} bağlantı gönderiliyor…`,
     batchSent: (a, s, c) => `${a}/${s} bağlantı gönderildi (${c} parça).`,
     batchError: "Toplu gönderim başarısız.",
-    diagTitle: "Bağlantı Tanılama",
-    diagHost: "Native Host",
+    diagTitle: "Bağlantı tanılama",
+    diagHost: "Bağlantı",
     diagLastPing: "Son ping",
-    diagVersion: "Sürüm",
+    diagVersion: "Uygulama sürümü",
     diagError: "Son hata",
     diagRefresh: "Bağlantıyı test et",
     pause: "Duraklat",
@@ -81,9 +221,57 @@ const STRINGS = Object.freeze({
     never: "Henüz yok",
   },
   en: {
+    checking: "Checking…",
+    refresh: "Refresh",
+    tabsLabel: "Sections",
+    retry: "Try again",
+    help: {
+      hostMissing: ["Downlark is not registered with this browser", "The browser could not find Downlark's connection helper."],
+      appUnavailable: ["Downlark is not responding", "The app may be closed or busy."],
+      forbidden: ["This extension is not allowed", "Downlark's browser registration does not include this extension."],
+      other: ["Could not connect", "Something went wrong while talking to Downlark."],
+    },
+    helpStepOpen: "Open Downlark (install it first if needed).",
+    helpStepPage: "In the app, go to the Extension page.",
+    helpStepRepair: "Use “Test connection” or “Repair”.",
+    extensionOld: (e, a) => `The extension is out of date (${e}, app ${a}). Update it from the app's Extension page.`,
+    appOld: (e, a) => `The app is out of date (${a}, extension ${e}). Update Downlark.`,
+    statuses: {
+      queued: "Queued",
+      downloading: "Downloading",
+      paused: "Paused",
+      completed: "Completed",
+      error: "Error",
+      failed: "Failed",
+      cancelled: "Cancelled",
+      unknown: "Unknown",
+    },
+    downloadsOffline: "Downloads appear here once connected.",
+    downloadsLoading: "Loading…",
+    downloadsError: "Could not get the download list.",
+    actionFailed: "The action failed.",
+    openExecutableBlocked: "Open executable files from within Downlark.",
+    copyFailed: "Could not copy.",
+    optionsError: "Could not open the settings page.",
+    optionsTitle: "Downlark Settings",
+    optionsSub: "Changes are saved immediately.",
+    secCapture: "Capture",
+    secGeneral: "Appearance and language",
+    minSizeSub: "Smaller files stay in the browser. 0: no limit.",
+    invalidSize: "Enter a whole number, 0 or greater.",
+    excludedSitesSub: "Downloads from these sites stay in the browser.",
+    invalidSite: "Enter a valid domain (e.g. example.com).",
+    siteExists: "This site is already listed.",
+    noSites: "No sites yet.",
+    hiddenSitesTitle: "Sites with the video button hidden",
+    hiddenSitesSub: "Remove a site to show the button there again.",
+    settingsLoadError: "Could not read the settings. Reload the page.",
+    syncNote: "Changes made while disconnected may be replaced by the app's settings once it connects.",
+    diagExtVersion: "Extension version",
+    diagNote: "Warning",
     connected: "Connected",
-    disconnected: "Desktop app not connected",
-    openApp: "Open",
+    disconnected: "Not connected",
+    openApp: "Open app",
     tabDownloads: "Downloads",
     tabMedia: "Media",
     tabBatch: "Batch",
@@ -94,7 +282,7 @@ const STRINGS = Object.freeze({
     holdAltSub: "When off, holding Alt lets the browser handle it",
     incognito: "Capture in incognito",
     incognitoSub: "Off by default; uses an isolated cookie store",
-    videoOverlay: "On-video hover download button",
+    videoOverlay: "Download button on videos",
     videoOverlaySub: "Show a quick Downlark button on the top-right of video players",
     activeSite: "Active site",
     exclude: "Exclude",
@@ -104,7 +292,6 @@ const STRINGS = Object.freeze({
     add: "Add",
     remove: "Remove",
     minSizeKb: "Minimum size (KB)",
-    save: "Save",
     language: "Language",
     langSystem: "System",
     mediaEmpty: "No HLS, DASH, video, or audio stream detected on this tab yet.",
@@ -144,10 +331,10 @@ const STRINGS = Object.freeze({
     sendingBatch: (n) => `Sending ${n} link${n === 1 ? "" : "s"}…`,
     batchSent: (a, s, c) => `Sent ${a}/${s} link(s) (${c} chunk(s)).`,
     batchError: "Batch capture failed.",
-    diagTitle: "Connection Diagnostics",
-    diagHost: "Native Host",
+    diagTitle: "Connection diagnostics",
+    diagHost: "Connection",
     diagLastPing: "Last ping",
-    diagVersion: "Version",
+    diagVersion: "App version",
     diagError: "Last error",
     diagRefresh: "Test connection",
     pause: "Pause",
@@ -177,70 +364,102 @@ function getStrings(pref = "system") {
   return STRINGS[resolveLang(pref)] || STRINGS.en;
 }
 
-// --- src/popup/popup.js ---
+// --- src/shared/page.js ---
+// Small helpers shared by the popup and the options page.
+
 const api = globalThis.browser ?? globalThis.chrome;
 
-const statusText = document.getElementById("statusText");
-const showAppBtn = document.getElementById("showAppBtn");
-const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
-const tabPanels = Array.from(document.querySelectorAll(".tab-panel"));
-const refreshDownloadsBtn = document.getElementById("refreshDownloadsBtn");
-const downloadsList = document.getElementById("downloadsList");
-const clearMediaBtn = document.getElementById("clearMediaBtn");
-const mediaCount = document.getElementById("mediaCount");
-const mediaList = document.getElementById("mediaList");
-const collectBtn = document.getElementById("collectBtn");
-const sendBatchBtn = document.getElementById("sendBatchBtn");
-const batchCount = document.getElementById("batchCount");
-const batchCats = document.getElementById("batchCats");
-const batchTools = document.getElementById("batchTools");
-const batchFilter = document.getElementById("batchFilter");
-const selectAllBatch = document.getElementById("selectAllBatch");
-const batchList = document.getElementById("batchList");
-const enabledToggle = document.getElementById("enabledToggle");
-const holdToggle = document.getElementById("holdToggle");
-const incognitoToggle = document.getElementById("incognitoToggle");
-const overlayToggle = document.getElementById("overlayToggle");
-const langSelect = document.getElementById("langSelect");
+async function sendMsg(msg) {
+  try {
+    return (await api.runtime.sendMessage(msg)) || { ok: false, error: "empty_reply" };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : "send_failed" };
+  }
+}
 
-// Store builds ship without the on-video overlay, so its setting is hidden there.
+// Store builds ship without the on-video overlay, so its settings are hidden there.
 // Firefox may report absolute script URLs, hence endsWith.
-const hasVideoOverlay = api.runtime
-  .getManifest()
-  .content_scripts.some((cs) => cs.js.some((js) => js.endsWith("content/video-overlay.js")));
-if (!hasVideoOverlay) overlayToggle?.closest("label")?.classList.add("hidden");
-const activeHostEl = document.getElementById("activeHost");
-const excludeSiteBtn = document.getElementById("excludeSiteBtn");
-const sizeForm = document.getElementById("sizeForm");
-const minSizeInput = document.getElementById("minSizeInput");
-const addSiteForm = document.getElementById("addSiteForm");
-const addSiteInput = document.getElementById("addSiteInput");
-const excludedList = document.getElementById("excludedList");
-const testConnBtn = document.getElementById("testConnBtn");
-const diagRows = document.getElementById("diagRows");
-const feedback = document.getElementById("feedback");
+function hasVideoOverlay() {
+  return api.runtime
+    .getManifest()
+    .content_scripts.some((cs) => cs.js.some((js) => js.endsWith("content/video-overlay.js")));
+}
+
+function applyI18n(s, lang) {
+  document.documentElement.lang = lang;
+  for (const el of document.querySelectorAll("[data-i18n]")) {
+    el.textContent = s[el.dataset.i18n];
+  }
+  for (const el of document.querySelectorAll("[data-i18n-label]")) {
+    el.setAttribute("aria-label", s[el.dataset.i18nLabel]);
+    el.title = s[el.dataset.i18nLabel];
+  }
+  for (const el of document.querySelectorAll("[data-i18n-placeholder]")) {
+    el.placeholder = s[el.dataset.i18nPlaceholder];
+  }
+}
+
+function setFeedback(el, text, kind = "info") {
+  el.textContent = text || "";
+  el.classList.toggle("is-error", kind === "error");
+  el.classList.toggle("is-ok", kind === "ok");
+}
+
+// --- src/popup/popup.js ---
+const RETRY_DELAYS_MS = [3000, 6000, 12000, 30000];
+
+const byId = (id) => document.getElementById(id);
+const statusText = byId("statusText");
+const versionNote = byId("versionNote");
+const helpCard = byId("helpCard");
+const helpOpenBtn = byId("helpOpenBtn");
+const retryBtn = byId("retryBtn");
+const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+const downloadsList = byId("downloadsList");
+const mediaCount = byId("mediaCount");
+const mediaList = byId("mediaList");
+const collectBtn = byId("collectBtn");
+const sendBatchBtn = byId("sendBatchBtn");
+const batchCount = byId("batchCount");
+const batchCats = byId("batchCats");
+const batchTools = byId("batchTools");
+const batchFilter = byId("batchFilter");
+const selectAllBatch = byId("selectAllBatch");
+const batchList = byId("batchList");
+const enabledToggle = byId("enabledToggle");
+const activeHostEl = byId("activeHost");
+const excludeSiteBtn = byId("excludeSiteBtn");
+const feedback = byId("feedback");
 
 let activeTab = null;
 let activeHost = "";
 let activeCategory = "all";
 let currentNative = null;
-let currentSettings = {
-  enabled: true,
-  minSizeKb: 0,
-  excludedSites: [],
-  allowIncognito: false,
-  holdToCapture: false,
-  language: "system",
-};
+let probed = false;
+let currentSettings = { enabled: true, excludedSites: [], language: "system" };
+let currentMedia = [];
+let currentDownloads = null; // null until the app has answered once
+let downloadsFailed = false;
 let collectedItems = [];
 let selectedUrls = new Set();
+let retryTimer = null;
+let retryCount = 0;
 let s = getStrings("system");
 
-function setFeedback(text, kind = "info") {
-  feedback.textContent = text || "";
-  feedback.classList.remove("is-error", "is-ok");
-  if (kind === "error") feedback.classList.add("is-error");
-  else if (kind === "ok") feedback.classList.add("is-ok");
+const say = (text, kind) => setFeedback(feedback, text, kind);
+
+function element(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function button(className, text, onClick) {
+  const el = element("button", className, text);
+  el.type = "button";
+  el.addEventListener("click", onClick);
+  return el;
 }
 
 function formatBytes(bytes) {
@@ -267,313 +486,229 @@ function hostExcluded(host, list) {
   return list.some((entry) => host === entry || host.endsWith("." + entry));
 }
 
-async function sendMsg(msg) {
-  try {
-    return await api.runtime.sendMessage(msg);
-  } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : "send_failed" };
-  }
-}
-
-function applyLocale() {
+function renderAll() {
   s = getStrings(currentSettings.language);
-  showAppBtn.textContent = s.openApp;
-  document.getElementById("tabBtnDownloads").textContent = s.tabDownloads;
-  const tabMedia = document.getElementById("tabBtnMedia");
-  tabMedia.textContent = s.tabMedia + " ";
-  tabMedia.appendChild(mediaCount);
-  document.getElementById("tabBtnBatch").textContent = s.tabBatch;
-  document.getElementById("tabBtnSettings").textContent = s.tabSettings;
-  document.getElementById("lblDownloadsTitle").textContent = s.tabDownloads;
-  document.getElementById("lblMediaTitle").textContent = s.tabMedia;
-  clearMediaBtn.textContent = s.clear;
-  document.getElementById("lblBatchTitle").textContent = s.tabBatch;
-  collectBtn.textContent = s.collectLinks;
-  batchFilter.placeholder = s.batchFilter;
-  document.getElementById("lblSelectAll").textContent = s.selectAll;
-  document.getElementById("lblCaptureEnabled").textContent = s.captureEnabled;
-  document.getElementById("lblCaptureEnabledSub").textContent = s.captureEnabledSub;
-  document.getElementById("lblHoldAlt").textContent = s.holdAlt;
-  document.getElementById("lblHoldAltSub").textContent = s.holdAltSub;
-  document.getElementById("lblIncognito").textContent = s.incognito;
-  document.getElementById("lblIncognitoSub").textContent = s.incognitoSub;
-  document.getElementById("lblVideoOverlay").textContent = s.videoOverlay;
-  document.getElementById("lblVideoOverlaySub").textContent = s.videoOverlaySub;
-  document.getElementById("lblLanguage").textContent = s.language;
-  document.getElementById("optLangSystem").textContent = s.langSystem;
-  document.getElementById("lblMinSize").textContent = s.minSizeKb;
-  document.getElementById("btnSaveSize").textContent = s.save;
-  document.getElementById("lblActiveSite").textContent = s.activeSite;
-  document.getElementById("lblExcludedTitle").textContent = s.excludedSitesTitle;
-  addSiteInput.placeholder = s.addSitePlaceholder;
-  document.getElementById("btnAddSite").textContent = s.add;
-  document.getElementById("lblDiagTitle").textContent = s.diagTitle;
-  testConnBtn.textContent = s.diagRefresh;
+  applyI18n(s, resolveLang(currentSettings.language));
+  renderSettings();
+  renderStatus();
+  renderDownloads();
+  renderMedia();
+  renderBatch();
 }
 
 function switchTab(name) {
   for (const btn of tabButtons) {
     const active = btn.dataset.tab === name;
-    btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
+    btn.tabIndex = active ? 0 : -1;
+    byId(btn.getAttribute("aria-controls")).classList.toggle("hidden", !active);
   }
-  for (const panel of tabPanels) {
-    panel.classList.toggle("hidden", panel.dataset.panel !== name);
-  }
-  if (name === "downloads") loadDownloads();
-  if (name === "settings") renderDiagnostics(currentNative);
+  say("");
+  if (name === "downloads" && currentNative && currentNative.connected) loadDownloads();
 }
 
-for (const btn of tabButtons) {
+tabButtons.forEach((btn, index) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  btn.addEventListener("keydown", (event) => {
+    const last = tabButtons.length - 1;
+    const target = {
+      ArrowRight: index === last ? 0 : index + 1,
+      ArrowLeft: index === 0 ? last : index - 1,
+      Home: 0,
+      End: last,
+    }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    switchTab(tabButtons[target].dataset.tab);
+    tabButtons[target].focus();
+  });
+});
+
+function renderStatus() {
+  const state = connectionState(currentNative, probed);
+  const connected = state === "connected";
+  const offline = !connected && state !== "checking";
+
+  statusText.className = `status-pill${connected ? " status-ok" : offline ? " status-off" : ""}`;
+  statusText.textContent = connected ? s.connected : offline ? s.disconnected : s.checking;
+
+  helpCard.classList.toggle("hidden", !offline);
+  document.body.classList.toggle("offline", offline);
+  if (offline) {
+    const [title, body] = s.help[state];
+    byId("helpTitle").textContent = title;
+    byId("helpBody").textContent = body;
+    // Opening the app goes through the native host, so it needs a working one.
+    helpOpenBtn.classList.toggle("hidden", state !== "appUnavailable");
+  }
+
+  const skew = connected ? versionSkew(EXTENSION_VERSION, currentNative.version) : null;
+  versionNote.classList.toggle("hidden", !skew);
+  versionNote.textContent = skew ? s[skew](EXTENSION_VERSION, currentNative.version) : "";
 }
 
-function renderStatus(native) {
+// Records what the background knows; while disconnected it asks again, ever more slowly.
+async function applyNative(native) {
+  const wasConnected = Boolean(currentNative && currentNative.connected);
   currentNative = native || null;
-  if (native && native.connected) {
-    statusText.className = "status-pill status-ok";
-    statusText.textContent = native.version ? `${s.connected} · v${native.version}` : s.connected;
-  } else {
-    statusText.className = "status-pill status-off";
-    statusText.textContent = s.disconnected;
-  }
-  renderDiagnostics(native);
-}
-
-function renderDiagnostics(native) {
-  diagRows.textContent = "";
-  const rows = [
-    [s.diagHost, native && native.connected ? s.connected : s.disconnected],
-    [s.diagVersion, (native && native.version) || "—"],
-    [s.diagLastPing, native && native.lastSeenAt ? new Date(native.lastSeenAt).toLocaleTimeString() : s.never],
-  ];
-  if (native && native.error) {
-    rows.push([s.diagError, native.error]);
-  }
-  for (const [k, v] of rows) {
-    const div = document.createElement("div");
-    div.className = "diag-row";
-    const span = document.createElement("span");
-    span.textContent = k;
-    const strong = document.createElement("strong");
-    strong.textContent = v;
-    div.appendChild(span);
-    div.appendChild(strong);
-    diagRows.appendChild(div);
+  renderStatus();
+  const connected = Boolean(currentNative && currentNative.connected);
+  clearTimeout(retryTimer);
+  if (connected) {
+    retryCount = 0;
+    if (!wasConnected || currentDownloads === null) await loadDownloads();
+  } else if (probed) {
+    renderDownloads();
+    const delay = RETRY_DELAYS_MS[Math.min(retryCount, RETRY_DELAYS_MS.length - 1)];
+    retryCount += 1;
+    retryTimer = setTimeout(ping, delay);
   }
 }
 
-function renderExcludedList() {
-  excludedList.textContent = "";
-  const list = Array.isArray(currentSettings.excludedSites) ? currentSettings.excludedSites : [];
-  for (const site of list) {
-    const row = document.createElement("div");
-    row.className = "excluded-row";
-    const name = document.createElement("span");
-    name.textContent = site;
-    const rm = document.createElement("button");
-    rm.type = "button";
-    rm.className = "btn-link";
-    rm.textContent = s.remove;
-    rm.addEventListener("click", () => {
-      const next = list.filter((x) => x !== site);
-      savePatch({ excludedSites: next });
-    });
-    row.appendChild(name);
-    row.appendChild(rm);
-    excludedList.appendChild(row);
-  }
+async function ping() {
+  const res = await sendMsg({ type: "mdm:ping" });
+  probed = true;
+  await applyNative(res.native || { connected: false, error: res.error });
 }
 
-function renderSettings(settings) {
-  currentSettings = settings || currentSettings;
-  applyLocale();
+function renderSettings() {
   enabledToggle.checked = currentSettings.enabled !== false;
-  holdToggle.checked = currentSettings.holdToCapture === true;
-  incognitoToggle.checked = currentSettings.allowIncognito === true;
-  if (overlayToggle) overlayToggle.checked = currentSettings.showVideoOverlay !== false;
-  langSelect.value = currentSettings.language || "system";
-  minSizeInput.value = String(Number(currentSettings.minSizeKb) || 0);
-
-  if (activeHost) {
-    const excluded = hostExcluded(activeHost, currentSettings.excludedSites);
-    excludeSiteBtn.disabled = false;
-    excludeSiteBtn.textContent = excluded ? s.unexclude : s.exclude;
-    excludeSiteBtn.classList.toggle("is-excluded", excluded);
-  } else {
-    excludeSiteBtn.disabled = true;
-    excludeSiteBtn.textContent = s.exclude;
-    excludeSiteBtn.classList.remove("is-excluded");
-  }
-  renderExcludedList();
+  const excluded = hostExcluded(activeHost, currentSettings.excludedSites);
+  excludeSiteBtn.disabled = !activeHost;
+  excludeSiteBtn.textContent = excluded ? s.unexclude : s.exclude;
+  excludeSiteBtn.classList.toggle("is-excluded", excluded);
 }
 
-function renderDownloads(items) {
-  const list = Array.isArray(items) ? items : [];
+const STATUS_TONE = {
+  downloading: "is-active",
+  completed: "is-done",
+  error: "is-error",
+  failed: "is-error",
+};
+
+async function runDownloadAction(id, action) {
+  const res = await sendMsg({ type: "mdm:downloadAction", id, action });
+  if (res.ok) say("");
+  else say(s[actionErrorKey(res.error)], "error");
+  setTimeout(loadDownloads, 150);
+}
+
+function renderDownloads() {
   downloadsList.textContent = "";
-  if (list.length === 0) {
-    const p = document.createElement("p");
-    p.className = "empty";
-    p.textContent = s.downloadsEmpty;
-    downloadsList.appendChild(p);
+  const connected = Boolean(currentNative && currentNative.connected);
+  let note = "";
+  if (probed && !connected) note = s.downloadsOffline;
+  else if (downloadsFailed) note = s.downloadsError;
+  else if (currentDownloads === null) note = s.downloadsLoading;
+  else if (currentDownloads.length === 0) note = s.downloadsEmpty;
+  if (note) {
+    downloadsList.appendChild(element("p", "empty", note));
     return;
   }
 
-  for (const d of list) {
-    const row = document.createElement("div");
-    row.className = "dl-item";
+  for (const d of currentDownloads) {
+    const row = element("div", "dl-item");
 
-    const top = document.createElement("div");
-    top.className = "dl-top";
-    const title = document.createElement("div");
-    title.className = "media-title";
+    const top = element("div", "dl-top");
+    const title = element("div", "media-title", d.filename || d.id);
     title.title = d.filename || d.id;
-    title.textContent = d.filename || d.id;
-    const tag = document.createElement("span");
-    tag.className = "kind-tag";
-    tag.textContent = d.status || "";
     top.appendChild(title);
-    top.appendChild(tag);
+    top.appendChild(element("span", `kind-tag ${STATUS_TONE[d.status] || ""}`, s.statuses[d.status] || s.statuses.unknown));
     row.appendChild(top);
 
     const total = Number(d.totalSize) || 0;
     const done = Number(d.downloaded) || 0;
     const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
     if (d.status !== "completed" && total > 0) {
-      const track = document.createElement("div");
-      track.className = "progress-track";
-      const fill = document.createElement("div");
-      fill.className = "progress-fill";
+      const track = element("div", "progress-track");
+      const fill = element("div", "progress-fill");
       fill.style.width = `${pct}%`;
       track.appendChild(fill);
       row.appendChild(track);
     }
 
-    const meta = document.createElement("div");
-    meta.className = "media-meta";
+    // The app sends this already translated into its own language.
+    if (d.error && (d.status === "error" || d.status === "failed")) {
+      row.appendChild(element("p", "dl-error", d.error));
+    }
+
     const parts = [];
-    if (total > 0) parts.push(`${formatBytes(done)} / ${formatBytes(total)} (${pct}%)`);
+    if (d.status === "completed") parts.push(formatBytes(total || done));
+    else if (total > 0) parts.push(`${formatBytes(done) || "0 B"} / ${formatBytes(total)} (${pct}%)`);
     else if (done > 0) parts.push(formatBytes(done));
-    if (Number(d.speedBps) > 0) parts.push(`${formatBytes(d.speedBps)}/s`);
-    meta.textContent = parts.join(" · ");
-    row.appendChild(meta);
+    if (d.status === "downloading" && Number(d.speedBps) > 0) parts.push(`${formatBytes(d.speedBps)}/s`);
 
-    const actions = document.createElement("div");
-    actions.className = "dl-actions";
+    const bottom = element("div", "dl-bottom");
+    bottom.appendChild(element("div", "media-meta", parts.filter(Boolean).join(" · ")));
+    const actions = element("div", "dl-actions");
     const addAct = (label, action) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "btn-secondary btn-mini";
-      b.textContent = label;
-      b.addEventListener("click", async () => {
-        await sendMsg({ type: "mdm:downloadAction", id: d.id, action });
-        setTimeout(loadDownloads, 150);
-      });
-      actions.appendChild(b);
+      actions.appendChild(button("btn-secondary btn-mini", label, () => runDownloadAction(d.id, action)));
     };
-
     if (d.status === "downloading" || d.status === "queued") {
       addAct(s.pause, "pause");
       addAct(s.cancel, "cancel");
-    } else if (d.status === "paused" || d.status === "error") {
+    } else if (d.status === "paused" || d.status === "error" || d.status === "failed") {
       addAct(s.resume, "resume");
     } else if (d.status === "completed") {
       addAct(s.open, "open");
       addAct(s.reveal, "reveal");
     }
-    row.appendChild(actions);
+    bottom.appendChild(actions);
+    row.appendChild(bottom);
     downloadsList.appendChild(row);
   }
 }
 
 async function loadDownloads() {
   const res = await sendMsg({ type: "mdm:listDownloads" });
-  if (res && res.ok) {
-    renderDownloads(res.downloads);
-  } else {
-    renderDownloads([]);
+  downloadsFailed = !res.ok;
+  if (res.ok) currentDownloads = res.downloads || [];
+  renderDownloads();
+  // A failed request may mean the app has gone away.
+  if (!res.ok && currentNative && currentNative.connected) {
+    const state = await sendMsg({ type: "mdm:getState", tabId: -1 });
+    if (state.ok && state.native && !state.native.connected) await applyNative(state.native);
   }
 }
 
-function renderMedia(items) {
-  const list = Array.isArray(items) ? items : [];
+function renderMedia() {
+  const list = Array.isArray(currentMedia) ? currentMedia : [];
   mediaCount.textContent = String(list.length);
+  mediaCount.classList.toggle("hidden", list.length === 0);
   mediaList.textContent = "";
 
   if (list.length === 0) {
-    const p = document.createElement("p");
-    p.className = "empty";
-    p.textContent = s.mediaEmpty;
-    mediaList.appendChild(p);
+    mediaList.appendChild(element("p", "empty", s.mediaEmpty));
     return;
   }
 
   for (const item of list) {
-    const row = document.createElement("div");
-    row.className = "media-item";
-
-    const info = document.createElement("div");
-    info.className = "media-info";
-
-    const title = document.createElement("div");
-    title.className = "media-title";
+    const row = element("div", "media-item");
+    const info = element("div", "media-info");
+    const title = element("div", "media-title", item.filename || item.url);
     title.title = item.url;
-    title.textContent = item.filename || item.url;
 
-    const meta = document.createElement("div");
-    meta.className = "media-meta";
-
-    const tag = document.createElement("span");
-    tag.className = `kind-tag ${item.mediaKind || "video"}`;
-    tag.textContent = (item.mediaKind || "video").toUpperCase();
-    meta.appendChild(tag);
-
-    if (item.qualityLabel) {
-      const q = document.createElement("span");
-      q.className = "kind-tag";
-      q.textContent = item.qualityLabel;
-      meta.appendChild(q);
-    }
-    if (item.fileSize) {
-      const sz = document.createElement("span");
-      sz.textContent = formatBytes(item.fileSize);
-      meta.appendChild(sz);
-    }
-    if (item.hasManifest) {
-      const m = document.createElement("span");
-      m.textContent = s.cached;
-      meta.appendChild(m);
-    }
-    if (item.subtitleCount > 0) {
-      const sub = document.createElement("span");
-      sub.textContent = s.subtitleCount(item.subtitleCount);
-      meta.appendChild(sub);
-    }
-
+    const meta = element("div", "media-meta");
+    const kind = item.mediaKind || "video";
+    const kindLabel = { hls: "HLS", dash: "DASH", audio: s.catAudio }[kind] || s.catVideo;
+    meta.appendChild(element("span", "kind-tag", kindLabel));
+    if (item.qualityLabel) meta.appendChild(element("span", "kind-tag", item.qualityLabel));
+    if (item.fileSize) meta.appendChild(element("span", "", formatBytes(item.fileSize)));
+    if (item.hasManifest) meta.appendChild(element("span", "", s.cached));
+    if (item.subtitleCount > 0) meta.appendChild(element("span", "", s.subtitleCount(item.subtitleCount)));
     info.appendChild(title);
     info.appendChild(meta);
 
-    const acts = document.createElement("div");
-    acts.className = "media-actions";
-
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "btn-secondary btn-mini";
-    copyBtn.textContent = s.copy;
-    copyBtn.addEventListener("click", async () => {
+    const acts = element("div", "media-actions");
+    const copyBtn = button("btn-secondary btn-mini", s.copy, async () => {
       try {
         await navigator.clipboard.writeText(item.url);
-        setFeedback(s.copied, "ok");
+        say(s.copied, "ok");
       } catch {
-        setFeedback(item.url);
+        say(s.copyFailed, "error");
       }
     });
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn-primary btn-mini";
-    btn.textContent = s.download;
-    btn.addEventListener("click", async () => {
+    const btn = button("btn-primary btn-mini", s.download, async () => {
       btn.disabled = true;
       const res = await sendMsg({
         type: "mdm:captureMedia",
@@ -583,11 +718,8 @@ function renderMedia(items) {
         mediaKind: item.mediaKind,
       });
       btn.disabled = false;
-      if (res && res.ok) {
-        setFeedback(s.mediaSent, "ok");
-      } else {
-        setFeedback(res && res.error === "incognito_blocked" ? s.incognitoBlocked : s.mediaSendError, "error");
-      }
+      if (res.ok) say(s.mediaSent, "ok");
+      else say(res.error === "incognito_blocked" ? s.incognitoBlocked : s.mediaSendError, "error");
     });
 
     acts.appendChild(copyBtn);
@@ -607,42 +739,39 @@ function filteredBatchItems() {
   });
 }
 
+function categoryLabels() {
+  return {
+    all: s.catAll,
+    video: s.catVideo,
+    audio: s.catAudio,
+    archive: s.catArchive,
+    document: s.catDocument,
+    image: s.catImage,
+    other: s.catOther,
+  };
+}
+
 function renderBatchCategoryChips() {
-  const defs = [
-    ["all", s.catAll],
-    ["video", s.catVideo],
-    ["audio", s.catAudio],
-    ["archive", s.catArchive],
-    ["document", s.catDocument],
-    ["image", s.catImage],
-    ["other", s.catOther],
-  ];
   batchCats.textContent = "";
-  for (const [key, label] of defs) {
+  for (const [key, label] of Object.entries(categoryLabels())) {
     const count = key === "all"
       ? collectedItems.length
       : collectedItems.filter((i) => (i.category || "other") === key).length;
     if (key !== "all" && count === 0) continue;
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = `cat-chip${activeCategory === key ? " is-active" : ""}`;
-    chip.textContent = `${label} (${count})`;
-    chip.addEventListener("click", () => {
+    const chip = button("cat-chip", `${label} (${count})`, () => {
       activeCategory = key;
       renderBatch();
     });
+    chip.setAttribute("aria-pressed", activeCategory === key ? "true" : "false");
     batchCats.appendChild(chip);
   }
 }
 
-function syncSelectAllCheckbox(visible) {
-  if (visible.length === 0) {
-    selectAllBatch.checked = false;
-    selectAllBatch.indeterminate = false;
-    return;
-  }
+function syncSelection(visible) {
+  sendBatchBtn.textContent = s.sendSelected(selectedUrls.size);
+  sendBatchBtn.disabled = selectedUrls.size === 0;
   const checkedCount = visible.filter((i) => selectedUrls.has(i.url)).length;
-  selectAllBatch.checked = checkedCount === visible.length;
+  selectAllBatch.checked = visible.length > 0 && checkedCount === visible.length;
   selectAllBatch.indeterminate = checkedCount > 0 && checkedCount < visible.length;
 }
 
@@ -652,116 +781,98 @@ function renderBatch() {
   batchList.textContent = "";
 
   const hasItems = collectedItems.length > 0;
-  batchCount.classList.toggle("hidden", !hasItems);
-  sendBatchBtn.classList.toggle("hidden", !hasItems);
-  batchCats.classList.toggle("hidden", !hasItems);
-  batchTools.classList.toggle("hidden", !hasItems);
-  batchList.classList.toggle("hidden", !hasItems);
-  sendBatchBtn.textContent = s.sendSelected(selectedUrls.size);
-  sendBatchBtn.disabled = selectedUrls.size === 0;
-
+  for (const el of [batchCount, sendBatchBtn, batchCats, batchTools, batchList]) {
+    el.classList.toggle("hidden", !hasItems);
+  }
   if (!hasItems) return;
   renderBatchCategoryChips();
-  syncSelectAllCheckbox(visible);
+  syncSelection(visible);
 
+  const labels = categoryLabels();
   const fragment = document.createDocumentFragment();
   for (const item of visible.slice(0, 250)) {
-    const row = document.createElement("label");
-    row.className = "batch-item";
-
+    const row = element("label", "batch-item");
     const cb = document.createElement("input");
     cb.type = "checkbox";
     cb.checked = selectedUrls.has(item.url);
     cb.addEventListener("change", () => {
       if (cb.checked) selectedUrls.add(item.url);
       else selectedUrls.delete(item.url);
-      sendBatchBtn.textContent = s.sendSelected(selectedUrls.size);
-      sendBatchBtn.disabled = selectedUrls.size === 0;
-      syncSelectAllCheckbox(visible);
+      syncSelection(visible);
     });
-
-    const name = document.createElement("span");
+    const name = element("span", "", item.filename || item.url);
     name.title = item.url;
-    name.textContent = item.filename || item.url;
-
-    const cat = document.createElement("small");
-    cat.className = "muted";
-    cat.textContent = item.category || "other";
-
     row.appendChild(cb);
     row.appendChild(name);
-    row.appendChild(cat);
+    row.appendChild(element("small", "muted", labels[item.category] || labels.other));
     fragment.appendChild(row);
   }
   batchList.appendChild(fragment);
 }
 
-async function savePatch(patch) {
-  const res = await sendMsg({ type: "mdm:saveSettings", settings: patch });
-  if (res && res.ok) {
-    renderSettings(res.settings);
-    setFeedback(s.settingsSaved, "ok");
+function applySaved(res) {
+  if (res.ok) {
+    currentSettings = res.settings;
+    renderAll();
+    say(s.settingsSaved, "ok");
   } else {
-    setFeedback(s.settingsSaveError, "error");
+    renderSettings();
+    say(s.settingsSaveError, "error");
   }
 }
 
-enabledToggle.addEventListener("change", () => savePatch({ enabled: enabledToggle.checked }));
-holdToggle.addEventListener("change", () => savePatch({ holdToCapture: holdToggle.checked }));
-incognitoToggle.addEventListener("change", () => savePatch({ allowIncognito: incognitoToggle.checked }));
-if (overlayToggle) overlayToggle.addEventListener("change", () => savePatch({ showVideoOverlay: overlayToggle.checked }));
-langSelect.addEventListener("change", () => savePatch({ language: langSelect.value }));
-
-sizeForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  const kb = Math.max(0, Math.floor(Number(minSizeInput.value) || 0));
-  minSizeInput.value = String(kb);
-  savePatch({ minSizeKb: kb });
-});
-
-addSiteForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  const raw = addSiteInput.value.trim();
-  if (!raw) return;
-  const host = hostFromUrl(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
-  if (!host) return;
-  const next = Array.from(new Set([...(currentSettings.excludedSites || []), host]));
-  addSiteInput.value = "";
-  savePatch({ excludedSites: next });
+enabledToggle.addEventListener("change", async () => {
+  applySaved(await sendMsg({ type: "mdm:saveSettings", settings: { enabled: enabledToggle.checked } }));
 });
 
 excludeSiteBtn.addEventListener("click", async () => {
   if (!activeHost) return;
-  const res = await sendMsg({ type: "mdm:toggleSiteExclude", host: activeHost });
-  if (res && res.ok) {
-    renderSettings(res.settings);
-    setFeedback(s.settingsSaved, "ok");
+  applySaved(await sendMsg({ type: "mdm:toggleSiteExclude", host: activeHost }));
+});
+
+async function showApp() {
+  const res = await sendMsg({ type: "mdm:showApp" });
+  if (res.ok) say(s.appOpening, "ok");
+  else say(s.appNoReply, "error");
+  await ping();
+}
+
+byId("showAppBtn").addEventListener("click", showApp);
+helpOpenBtn.addEventListener("click", showApp);
+
+retryBtn.addEventListener("click", async () => {
+  retryBtn.disabled = true;
+  say("");
+  await ping();
+  retryBtn.disabled = false;
+});
+
+byId("openOptionsBtn").addEventListener("click", async () => {
+  try {
+    await api.runtime.openOptionsPage();
+    window.close();
+  } catch {
+    say(s.optionsError, "error");
   }
 });
 
-showAppBtn.addEventListener("click", async () => {
-  const res = await sendMsg({ type: "mdm:showApp" });
-  if (res && res.ok) setFeedback(s.appOpening, "ok");
-  else setFeedback(s.appNoReply, "error");
-});
+byId("refreshDownloadsBtn").addEventListener("click", () => (currentNative?.connected ? loadDownloads() : ping()));
 
-refreshDownloadsBtn.addEventListener("click", () => loadDownloads());
-
-clearMediaBtn.addEventListener("click", async () => {
+byId("clearMediaBtn").addEventListener("click", async () => {
   if (!activeTab || typeof activeTab.id !== "number") return;
-  await sendMsg({ type: "mdm:clearMedia", tabId: activeTab.id });
-  renderMedia([]);
-});
-
-testConnBtn.addEventListener("click", async () => {
-  const ping = await sendMsg({ type: "mdm:ping" });
-  if (ping && ping.native) renderStatus(ping.native);
+  const res = await sendMsg({ type: "mdm:clearMedia", tabId: activeTab.id });
+  if (!res.ok) {
+    say(s.actionFailed, "error");
+    return;
+  }
+  currentMedia = [];
+  renderMedia();
 });
 
 collectBtn.addEventListener("click", async () => {
   if (!activeTab || activeTab.id == null) return;
   collectBtn.disabled = true;
-  setFeedback(s.scanningPage);
+  say(s.scanningPage);
   try {
     const results = await api.scripting.executeScript({
       target: { tabId: activeTab.id, allFrames: true },
@@ -783,9 +894,9 @@ collectBtn.addEventListener("click", async () => {
     selectedUrls = new Set(merged.filter((item) => item.preselect).map((item) => item.url));
     activeCategory = "all";
     renderBatch();
-    setFeedback(merged.length > 0 ? s.linksFound(merged.length) : s.noLinksFound, merged.length > 0 ? "ok" : "info");
+    say(merged.length > 0 ? s.linksFound(merged.length) : s.noLinksFound, merged.length > 0 ? "ok" : "info");
   } catch {
-    setFeedback(s.collectError, "error");
+    say(s.collectError, "error");
   } finally {
     collectBtn.disabled = false;
   }
@@ -794,8 +905,7 @@ collectBtn.addEventListener("click", async () => {
 batchFilter.addEventListener("input", renderBatch);
 
 selectAllBatch.addEventListener("change", () => {
-  const visible = filteredBatchItems();
-  for (const item of visible) {
+  for (const item of filteredBatchItems()) {
     if (selectAllBatch.checked) selectedUrls.add(item.url);
     else selectedUrls.delete(item.url);
   }
@@ -806,18 +916,15 @@ sendBatchBtn.addEventListener("click", async () => {
   const toSend = collectedItems.filter((item) => selectedUrls.has(item.url));
   if (toSend.length === 0) return;
   sendBatchBtn.disabled = true;
-  setFeedback(s.sendingBatch(toSend.length));
+  say(s.sendingBatch(toSend.length));
   const res = await sendMsg({
     type: "mdm:captureBatch",
     tabId: activeTab ? activeTab.id : -1,
     items: toSend,
   });
   sendBatchBtn.disabled = selectedUrls.size === 0;
-  if (res && res.ok) {
-    setFeedback(s.batchSent(res.accepted, res.sent, res.chunks), "ok");
-  } else {
-    setFeedback(res && res.error === "incognito_blocked" ? s.incognitoBlocked : s.batchError, "error");
-  }
+  if (res.ok) say(s.batchSent(res.accepted, res.sent, res.chunks), "ok");
+  else say(res.error === "incognito_blocked" ? s.incognitoBlocked : s.batchError, "error");
 });
 
 async function init() {
@@ -827,7 +934,6 @@ async function init() {
   } catch {
     activeTab = null;
   }
-
   activeHost = activeTab && activeTab.url ? hostFromUrl(activeTab.url) : "";
   activeHostEl.textContent = activeHost || "—";
 
@@ -835,20 +941,26 @@ async function init() {
     type: "mdm:getState",
     tabId: activeTab && typeof activeTab.id === "number" ? activeTab.id : -1,
   });
-  if (state && state.ok) {
-    renderSettings(state.settings);
-    renderStatus(state.native);
-    renderMedia(state.media);
-  } else {
-    applyLocale();
+  if (state.ok) {
+    currentSettings = state.settings;
+    currentNative = state.native;
+    currentMedia = state.media;
   }
+  renderAll();
+  document.body.classList.remove("booting");
 
-  await loadDownloads();
+  // The ping also brings the app's settings; follow them.
+  api.storage?.onChanged?.addListener((changes, area) => {
+    const next = changes[SETTINGS_STORAGE_KEY]?.newValue;
+    if (area !== "local" || !next) return;
+    const languageChanged = next.language !== currentSettings.language;
+    currentSettings = next;
+    if (languageChanged) renderAll();
+    else renderSettings();
+  });
 
-  const ping = await sendMsg({ type: "mdm:ping" });
-  if (ping && ping.native) {
-    renderStatus(ping.native);
-  }
+  if (currentNative && currentNative.connected) loadDownloads();
+  await ping();
 }
 
 init();

@@ -1,4 +1,5 @@
 pub mod engine;
+mod ext_status;
 pub mod i18n;
 mod ipc;
 mod platform;
@@ -291,7 +292,7 @@ pub fn run() {
     let mut settings = store.load_settings().expect("settings");
 
     // In installed mode, unify native host manifests under %LOCALAPPDATA%\my-download-manager.
-    // Portable mode stays zero-trace unless the user clicks Register in Settings -> Browser.
+    // Portable mode stays zero-trace unless the user registers it on the Extension page.
     if !mdm_proto::portable::is_portable() {
         if let Some(host_exe) = find_sibling_native_host() {
             let mdir = manifest_dir();

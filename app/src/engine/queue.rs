@@ -115,6 +115,8 @@ pub struct QueueManager {
     auto_retries: Mutex<HashMap<String, AutoRetry>>,
     auto_retry_base: Mutex<Duration>,
     runtime: tokio::runtime::Handle,
+    /// Browsers the extension said hello from.
+    pub(crate) extension_link: Mutex<crate::ext_status::Link>,
 }
 
 impl QueueManager {
@@ -181,7 +183,17 @@ impl QueueManager {
             }
         }
 
+        let extension_link = Mutex::new(crate::ext_status::Link::from_saved(
+            store
+                .load_all_settings_map()
+                .ok()
+                .as_ref()
+                .and_then(|map| map.get(crate::ext_status::STATE_KEY))
+                .map(String::as_str),
+        ));
+
         let mgr = Arc::new(Self {
+            extension_link,
             store: Arc::new(Mutex::new(store)),
             settings: Arc::new(Mutex::new(clamped)),
             jobs: Mutex::new(HashMap::new()),
@@ -1465,6 +1477,13 @@ impl QueueManager {
         })
         .await
         .map_err(|e| EngineError::Message(e.to_string()))?
+    }
+
+    /// Writes the extension's last-known record; blocking.
+    pub(crate) fn save_extension_record(&self, json: &str) -> Result<(), EngineError> {
+        self.store
+            .lock()
+            .save_settings_map(&[(crate::ext_status::STATE_KEY, json)])
     }
 
     pub fn update_settings(self: &Arc<Self>, settings: Settings) -> Result<Settings, EngineError> {

@@ -267,30 +267,30 @@ fn validate_capture_rules(
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ExtensionConnectionInfo {
-    pub extension_version: Option<String>,
-    pub last_seen_unix: Option<i64>,
-    pub ping_count: u64,
-}
-
-static EXT_STATUS: std::sync::OnceLock<Mutex<ExtensionConnectionInfo>> = std::sync::OnceLock::new();
-
-pub fn extension_connection_info() -> ExtensionConnectionInfo {
-    EXT_STATUS
-        .get_or_init(|| Mutex::new(ExtensionConnectionInfo::default()))
-        .lock()
-        .clone()
-}
-
-fn record_extension_heartbeat(extension_version: Option<String>) {
-    let slot = EXT_STATUS.get_or_init(|| Mutex::new(ExtensionConnectionInfo::default()));
-    let mut guard = slot.lock();
-    if let Some(v) = extension_version.filter(|s| !s.trim().is_empty()) {
-        guard.extension_version = Some(v);
+/// Notes the extension's hello, saves the record when it changed enough and
+/// wakes the window.
+fn note_extension_hello(manager: &Arc<QueueManager>, browser: Option<&str>, version: Option<&str>) {
+    let (save, waker) = {
+        let mut link = manager.extension_link.lock();
+        let save = link.note_hello(
+            browser,
+            version,
+            std::time::Instant::now(),
+            chrono::Utc::now().timestamp(),
+        );
+        (save, link.waker.clone())
+    };
+    if let Some(json) = save {
+        let manager = manager.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = manager.save_extension_record(&json) {
+                crate::platform::log_warn("extension", format!("record not saved: {err}"));
+            }
+        });
     }
-    guard.last_seen_unix = Some(chrono::Utc::now().timestamp());
-    guard.ping_count = guard.ping_count.saturating_add(1);
+    if let Some(wake) = waker {
+        wake();
+    }
 }
 
 fn capture_to_request(payload: CapturePayload, playlists: &PlaylistTextCache) -> DownloadRequest {
@@ -574,7 +574,6 @@ async fn process_payload(
 
     match request {
         IpcRequest::Ping => {
-            record_extension_heartbeat(None);
             let mut rules = manager.capture_rules();
             rules.language = Some(
                 crate::i18n::resolve_lang(&manager.settings.lock().language)
@@ -584,9 +583,11 @@ async fn process_payload(
             IpcReply::ok_ping(Some(env!("CARGO_PKG_VERSION").to_string()), Some(rules))
         }
         IpcRequest::Hello {
-            extension_version, ..
+            extension_version,
+            browser,
+            ..
         } => {
-            record_extension_heartbeat(extension_version);
+            note_extension_hello(manager, browser.as_deref(), extension_version.as_deref());
             let mut rules = manager.capture_rules();
             rules.language = Some(
                 crate::i18n::resolve_lang(&manager.settings.lock().language)

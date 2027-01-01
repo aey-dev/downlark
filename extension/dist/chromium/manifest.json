@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extName__",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "default_locale": "en",
   "description": "__MSG_extDesc__",
   "icons": {
@@ -100,6 +100,10 @@
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArLbLNDWT9cv+jws3LKEqmSzaPcE4slSZgsFKV4AtneoEdg9eDQ7/dgM6HFLIJ9G1YFus5I+Va3rEsNxrkCKs6ut+wOLMe/rJI1aHFlSqBhUeSX1TNIVRgkaDo4Tq9OG1fRisBWM+PNbXjXqrKiJNkXHOdV5OwzixlCUJBhnDxliU58QTWj3scM/kD6Qv4/psOgwnkPSQ8j4xEwGscvhsmv0gfIszafEFgYP5S3L2IL3pm+6hk3zsKIUk0rgpaqoSuYCsCdqNtEqKW2fva8YNIPHqFkzStUF/ULRPikAjp3U7UNUm+iMqzczddmme3VRlxII4dB8emNig8UZZJ4tBywIDAQAB"
 }

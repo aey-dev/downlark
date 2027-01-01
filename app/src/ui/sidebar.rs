@@ -1,3 +1,5 @@
+//! The side panel of the download list: all downloads, queues, categories, speed.
+
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Rect, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -6,13 +8,16 @@ use egui_phosphor::regular as icons;
 
 use super::format::format_speed;
 use super::theme::{
-    bold_family, icon_family, icon_text_job, medium_family, semibold_family, ThemeMode,
-    ThemePalette,
+    bold_family, icon_family, icon_text_job, medium_family, radius, semibold_family, ThemePalette,
 };
-use super::widgets::{icon_button, speed_sparkline};
+use super::widgets::{focus_ring, icon_button, speed_sparkline};
 use super::{MdmApp, NavSection};
 
-pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
+pub const WIDTH: f32 = 200.0;
+/// Below this window width the panel hides itself.
+pub const AUTO_HIDE_WIDTH: f32 = 860.0;
+
+pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp, visible: bool) {
     let p = app.palette;
     let sidebar_frame = Frame::new()
         .fill(p.sidebar)
@@ -23,12 +28,13 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
             bottom: 14,
         });
 
+    let mut expanded = visible;
     egui::Panel::left("mdm_sidebar")
-        .exact_size(228.0)
+        .exact_size(WIDTH)
         .resizable(false)
         .show_separator_line(false)
         .frame(sidebar_frame)
-        .show(ui, |ui| {
+        .show_collapsible(ui, &mut expanded, |ui| {
             // Subtle right hairline separator
             let panel_rect = ui.max_rect().expand2(Vec2::new(10.0, 12.0));
             ui.painter().line_segment(
@@ -39,89 +45,44 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                 Stroke::new(1.0, p.border),
             );
 
-            // Brand header with real MDM logo (also serves as drag handle)
-            let brand_resp = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if let Some(tex) = &app.logo_texture {
-                    ui.add(
-                        egui::Image::new((tex.id(), Vec2::splat(28.0)))
-                            .corner_radius(CornerRadius::same(7)),
-                    );
-                } else {
-                    let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(mark_rect, CornerRadius::same(7), p.accent_solid);
-                    ui.painter().text(
-                        mark_rect.center(),
-                        Align2::CENTER_CENTER,
-                        icons::DOWNLOAD_SIMPLE,
-                        FontId::new(14.0, icon_family()),
-                        p.on_accent,
-                    );
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(
-                        egui::RichText::new("Downlark")
-                            .font(FontId::new(14.0, bold_family()))
-                            .color(p.text_primary),
-                    );
-                    ui.label(
-                        egui::RichText::new(crate::i18n::t(app.lang, "İndirme Yöneticisi", "Download Manager"))
-                            .size(10.5)
-                            .color(p.text_muted),
-                    );
-                });
-            });
-            let drag = ui.interact(
-                brand_resp.response.rect,
-                egui::Id::unique("mdm_sidebar_brand_drag"),
+            // Brand name (also serves as drag handle)
+            let (brand_rect, drag) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 32.0),
                 Sense::click_and_drag(),
+            );
+            ui.painter().text(
+                egui::pos2(brand_rect.left() + 6.0, brand_rect.center().y),
+                Align2::LEFT_CENTER,
+                "Downlark",
+                FontId::new(14.0, bold_family()),
+                p.text_primary,
             );
             if drag.drag_started_by(egui::PointerButton::Primary) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
-            ui.add_space(16.0);
+            ui.add_space(8.0);
 
-            // Primary navigation
-            let active_dl_count = app
+            let total = app
                 .snapshot
                 .iter()
-                .filter(|d| d.status == "downloading")
+                .filter(|d| d.status != "cancelled")
                 .count();
-            let active_sched_count = app.schedules.iter().filter(|s| s.enabled).count();
-
             if nav_item(
                 ui,
                 icons::DOWNLOAD_SIMPLE,
-                crate::i18n::t(app.lang, "İndirmeler", "Downloads"),
-                active_dl_count,
-                false,
+                crate::i18n::t(app.lang, "Tüm İndirmeler", "All downloads"),
+                total,
                 matches!(app.nav, NavSection::Downloads),
                 &p,
             ) {
-                app.nav = NavSection::Downloads;
-                app.focus_downloads();
+                app.navigate_to(NavSection::Downloads);
             }
 
-            if nav_item(
-                ui,
-                icons::CLOCK,
-                crate::i18n::t(app.lang, "Zamanlayıcı", "Scheduler"),
-                active_sched_count,
-                false,
-                matches!(app.nav, NavSection::Scheduler),
-                &p,
-            ) {
-                app.nav = NavSection::Scheduler;
-                app.reload_management_lists();
-            }
-
-            ui.add_space(14.0);
+            ui.add_space(12.0);
 
             // Middle scrollable queues + categories
-            let footer_reserve = 122.0;
+            let footer_reserve = 92.0;
             let mid_h = (ui.available_height() - footer_reserve).max(40.0);
             ScrollArea::vertical()
                 .id_salt("mdm_sidebar_scroll")
@@ -152,8 +113,8 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                             let active = matches!(&app.nav, NavSection::Queue(id) if id == &q.id);
                             let q_label =
                                 crate::i18n::queue_display_name(app.lang, &q.id, &q.name);
-                            if nav_item(ui, icons::QUEUE, &q_label, count, true, active, &p) {
-                                app.nav = NavSection::Queue(q.id);
+                            if nav_item(ui, icons::QUEUE, &q_label, count, active, &p) {
+                                app.navigate_to(NavSection::Queue(q.id));
                             }
                         }
                     }
@@ -195,8 +156,8 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
                                 matches!(&app.nav, NavSection::Category(id) if id == &c.id);
                             let display_name =
                                 crate::i18n::category_display_name(app.lang, &c.id, &c.name);
-                            if nav_item(ui, icons::TAG, &display_name, count, true, active, &p) {
-                                app.nav = NavSection::Category(c.id);
+                            if nav_item(ui, icons::TAG, &display_name, count, active, &p) {
+                                app.navigate_to(NavSection::Category(c.id));
                             }
                         }
                     }
@@ -205,62 +166,6 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut MdmApp) {
             // Pinned full-width footer at bottom
             ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-
-                // Settings + 1-click theme switcher row
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let settings_w = (ui.available_width() - 38.0).max(80.0);
-                    let settings_active = matches!(app.nav, NavSection::Settings);
-                    let has_update = app
-                        .latest_release
-                        .as_ref()
-                        .is_some_and(|r| r.is_newer_than_current());
-                    if nav_item_sized(
-                        ui,
-                        icons::GEAR,
-                        crate::i18n::t(app.lang, "Ayarlar", "Settings"),
-                        usize::from(has_update),
-                        false,
-                        settings_active,
-                        settings_w,
-                        &p,
-                    ) {
-                        app.nav = NavSection::Settings;
-                        if !app.settings_draft.dirty {
-                            app.sync_settings_draft();
-                        }
-                        app.refresh_diagnostics_async();
-                    }
-
-                    let (theme_icon, theme_tip) = match app.theme_mode {
-                        ThemeMode::System => (
-                            icons::MONITOR,
-                            crate::i18n::t(app.lang, "Tema: Sistem (değiştirmek için tıkla)", "Theme: System (click to switch)"),
-                        ),
-                        ThemeMode::Light => (
-                            icons::SUN,
-                            crate::i18n::t(app.lang, "Tema: Açık (değiştirmek için tıkla)", "Theme: Light (click to switch)"),
-                        ),
-                        ThemeMode::Dark => (
-                            icons::MOON,
-                            crate::i18n::t(app.lang, "Tema: Koyu (değiştirmek için tıkla)", "Theme: Dark (click to switch)"),
-                        ),
-                    };
-                    if icon_button(ui, theme_icon, theme_tip, false, 32.0, &p).clicked() {
-                        app.cycle_theme_mode();
-                    }
-                });
-
-                // Subtle hairline
-                let (sep_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(sep_rect.left(), sep_rect.center().y),
-                        egui::pos2(sep_rect.right(), sep_rect.center().y),
-                    ],
-                    Stroke::new(1.0, p.border),
-                );
 
                 // Full-width live speed summary card
                 let (dl, queued, total_speed) = app.manager.active_summary();
@@ -358,6 +263,10 @@ fn section_header(
         };
         let size = Vec2::new((ui.available_width() - 26.0).max(60.0), 22.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *expanded, title)
+        });
+        focus_ring(ui, &resp, rect, radius::SM, p);
         let fg = if resp.hovered() {
             p.text_secondary
         } else {
@@ -397,35 +306,14 @@ fn nav_item(
     icon: &str,
     label: &str,
     count: usize,
-    show_zero: bool,
     active: bool,
     p: &ThemePalette,
 ) -> bool {
-    nav_item_sized(
-        ui,
-        icon,
-        label,
-        count,
-        show_zero,
-        active,
-        ui.available_width(),
-        p,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn nav_item_sized(
-    ui: &mut Ui,
-    icon: &str,
-    label: &str,
-    count: usize,
-    show_zero: bool,
-    active: bool,
-    width: f32,
-    p: &ThemePalette,
-) -> bool {
-    let height = 32.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(40.0), height), Sense::click());
+    let size = Vec2::new(ui.available_width().max(40.0), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
+    });
 
     if ui.is_rect_visible(rect) {
         // Clean neutral active pill — zero muddy accent wash or colored border
@@ -472,8 +360,7 @@ fn nav_item_sized(
             icon_color,
         );
 
-        let has_count = count > 0 || show_zero;
-        let right_reserve = if has_count { 34.0 } else { 10.0 };
+        let right_reserve = 34.0;
         let text_rect = Rect::from_min_max(
             egui::pos2(rect.left() + 34.0, rect.top()),
             egui::pos2(
@@ -490,7 +377,7 @@ fn nav_item_sized(
             text_color,
         );
 
-        if has_count {
+        {
             let count_str = count.to_string();
             let bf = FontId::new(11.0, medium_family());
             if count > 0 {
@@ -533,6 +420,7 @@ fn nav_item_sized(
                 );
             }
         }
+        focus_ring(ui, &resp, rect, radius::MD, p);
     }
 
     if resp.hovered() {

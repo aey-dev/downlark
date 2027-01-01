@@ -222,6 +222,10 @@ function firefoxManifest() {
       default_popup: "popup.html",
       default_icon: iconsMap(),
     },
+    options_ui: {
+      page: "options.html",
+      open_in_tab: true,
+    },
   };
 }
 
@@ -292,6 +296,10 @@ function chromiumManifest({ store = false } = {}) {
       default_popup: "popup.html",
       default_icon: iconsMap(),
     },
+    options_ui: {
+      page: "options.html",
+      open_in_tab: true,
+    },
   };
   if (store) {
     m.content_scripts = m.content_scripts.filter((cs) => !cs.js.includes(VIDEO_OVERLAY_SCRIPT));
@@ -320,10 +328,14 @@ function buildTarget(target, outDir, manifest) {
   });
   writeFileEnsureDir(path.join(outDir, "content", "collector.js"), collectorBundle);
 
-  const popupBundle = bundleIife(path.join(SRC_DIR, "popup", "popup.js"), {
-    target,
-  });
-  writeFileEnsureDir(path.join(outDir, "popup.js"), popupBundle);
+  for (const page of ["popup", "options"]) {
+    const bundle = bundleIife(path.join(SRC_DIR, page, `${page}.js`), { target });
+    writeFileEnsureDir(path.join(outDir, `${page}.js`), bundle);
+    for (const ext of ["html", "css"]) {
+      copyFileEnsureDir(path.join(SRC_DIR, page, `${page}.${ext}`), path.join(outDir, `${page}.${ext}`));
+    }
+  }
+  copyFileEnsureDir(path.join(SRC_DIR, "shared", "theme.css"), path.join(outDir, "theme.css"));
 
   copyFileEnsureDir(path.join(SRC_DIR, "content", "bypass.js"), path.join(outDir, "content", "bypass.js"));
   copyFileEnsureDir(path.join(SRC_DIR, "content", "track-watcher.js"), path.join(outDir, "content", "track-watcher.js"));
@@ -335,9 +347,6 @@ function buildTarget(target, outDir, manifest) {
     copyFileEnsureDir(path.join(SRC_DIR, "content", "hls-hook.js"), path.join(outDir, "content", "hls-hook.js"));
     copyFileEnsureDir(path.join(SRC_DIR, "content", "hls-relay.js"), path.join(outDir, "content", "hls-relay.js"));
   }
-
-  copyFileEnsureDir(path.join(SRC_DIR, "popup", "popup.html"), path.join(outDir, "popup.html"));
-  copyFileEnsureDir(path.join(SRC_DIR, "popup", "popup.css"), path.join(outDir, "popup.css"));
 
   writeIcons(outDir);
   writeLocales(outDir);

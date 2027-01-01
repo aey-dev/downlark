@@ -134,6 +134,8 @@ pub enum IpcRequest {
     Hello {
         no_launch: bool,
         extension_version: Option<String>,
+        /// Short id the extension gives its browser; old extensions send none.
+        browser: Option<String>,
     },
     Show,
     Capture(Box<CapturePayload>),
@@ -168,6 +170,7 @@ impl Serialize for IpcRequest {
             IpcRequest::Hello {
                 no_launch,
                 extension_version,
+                browser,
             } => {
                 let mut m = Map::new();
                 m.insert("type".to_string(), Value::String("hello".to_string()));
@@ -177,6 +180,9 @@ impl Serialize for IpcRequest {
                         "extensionVersion".to_string(),
                         Value::String(version.clone()),
                     );
+                }
+                if let Some(browser) = browser {
+                    m.insert("browser".to_string(), Value::String(browser.clone()));
                 }
                 Value::Object(m)
             }
@@ -286,11 +292,18 @@ fn parse_request_value(value: Value) -> Result<IpcRequest, serde_json::Error> {
                 #[serde(default)]
                 no_launch: bool,
                 extension_version: Option<String>,
+                // Any JSON: an odd value must not reject the hello.
+                browser: Option<Value>,
             }
             let fields: HelloFields = serde_json::from_value(value)?;
             Ok(IpcRequest::Hello {
                 no_launch: fields.no_launch,
                 extension_version: fields.extension_version,
+                browser: fields
+                    .browser
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             })
         }
         Some("show") => Ok(IpcRequest::Show),
@@ -607,12 +620,34 @@ mod tests {
             IpcRequest::Hello {
                 no_launch: true,
                 extension_version: Some("1.2.3".to_string()),
+                browser: None,
             }
         );
         assert_eq!(
             parse_request(&serde_json::to_vec(&hello).unwrap()).unwrap(),
             hello
         );
+
+        // A new extension names its browser; an old one does not (above). An
+        // app that does not know the field ignores it like any other.
+        let named = parse_request(
+            br#"{"type":"hello","extensionVersion":"1.2.3","browser":"edge","later":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            named,
+            IpcRequest::Hello {
+                no_launch: false,
+                extension_version: Some("1.2.3".to_string()),
+                browser: Some("edge".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_request(&serde_json::to_vec(&named).unwrap()).unwrap(),
+            named
+        );
+        let odd = parse_request(br#"{"type":"hello","browser":{"name":7}}"#).unwrap();
+        assert!(matches!(odd, IpcRequest::Hello { browser: None, .. }));
 
         let show = parse_request(br#"{"type":"show"}"#).unwrap();
         assert_eq!(show, IpcRequest::Show);

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Downlark</title>
+    <link rel="icon" href="icons/icon-32.png" />
+    <link rel="stylesheet" href="theme.css" />
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body class="booting">
+    <main class="page">
+      <header class="page-head">
+        <img class="logo" src="icons/icon-128.png" alt="" />
+        <div>
+          <h1 data-i18n="optionsTitle"></h1>
+          <p class="muted" data-i18n="optionsSub"></p>
+        </div>
+      </header>
+
+      <p id="feedback" class="feedback toast" role="status" aria-live="polite"></p>
+
+      <h2 data-i18n="secCapture"></h2>
+      <section class="card rows">
+        <label class="toggle-row" for="enabledToggle">
+          <span class="toggle-copy">
+            <strong data-i18n="captureEnabled"></strong>
+            <small data-i18n="captureEnabledSub"></small>
+          </span>
+          <input id="enabledToggle" type="checkbox" class="switch" data-key="enabled" />
+        </label>
+        <label class="toggle-row" for="holdToggle">
+          <span class="toggle-copy">
+            <strong data-i18n="holdAlt"></strong>
+            <small data-i18n="holdAltSub"></small>
+          </span>
+          <input id="holdToggle" type="checkbox" class="switch" data-key="holdToCapture" />
+        </label>
+        <label class="toggle-row" for="incognitoToggle">
+          <span class="toggle-copy">
+            <strong data-i18n="incognito"></strong>
+            <small data-i18n="incognitoSub"></small>
+          </span>
+          <input id="incognitoToggle" type="checkbox" class="switch" data-key="allowIncognito" />
+        </label>
+        <div class="field-row">
+          <label class="toggle-copy" for="minSizeInput">
+            <strong data-i18n="minSizeKb"></strong>
+            <small data-i18n="minSizeSub"></small>
+          </label>
+          <input id="minSizeInput" type="number" min="0" step="1" inputmode="numeric" aria-describedby="minSizeError" />
+          <p id="minSizeError" class="field-error" data-i18n="invalidSize" hidden></p>
+        </div>
+      </section>
+
+      <h2 data-i18n="secGeneral"></h2>
+      <section class="card rows">
+        <label id="overlayRow" class="toggle-row" for="overlayToggle">
+          <span class="toggle-copy">
+            <strong data-i18n="videoOverlay"></strong>
+            <small data-i18n="videoOverlaySub"></small>
+          </span>
+          <input id="overlayToggle" type="checkbox" class="switch" data-key="showVideoOverlay" />
+        </label>
+        <div class="field-row">
+          <label class="toggle-copy" for="langSelect"><strong data-i18n="language"></strong></label>
+          <select id="langSelect">
+            <option value="system" data-i18n="langSystem"></option>
+            <option value="tr" lang="tr">Türkçe</option>
+            <option value="en" lang="en">English</option>
+          </select>
+        </div>
+      </section>
+
+      <h2 data-i18n="excludedSitesTitle"></h2>
+      <section class="card">
+        <p class="muted" data-i18n="excludedSitesSub"></p>
+        <form id="addSiteForm" class="add-site-row" novalidate>
+          <input id="addSiteInput" type="text" data-i18n-placeholder="addSitePlaceholder" data-i18n-label="excludedSitesTitle" aria-describedby="addSiteError" />
+          <button type="submit" class="btn-secondary" data-i18n="add"></button>
+        </form>
+        <p id="addSiteError" class="field-error" hidden></p>
+        <ul id="excludedList" class="site-list"></ul>
+      </section>
+
+      <div id="hiddenSection">
+        <h2 data-i18n="hiddenSitesTitle"></h2>
+        <section class="card">
+          <p class="muted" data-i18n="hiddenSitesSub"></p>
+          <ul id="hiddenList" class="site-list"></ul>
+        </section>
+      </div>
+
+      <h2 data-i18n="diagTitle"></h2>
+      <section class="card">
+        <dl id="diagRows" class="diag-rows"></dl>
+        <button id="testConnBtn" type="button" class="btn-secondary" data-i18n="diagRefresh"></button>
+        <p class="muted sync-note" data-i18n="syncNote"></p>
+      </section>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>

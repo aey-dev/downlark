@@ -15,7 +15,13 @@ use super::widgets::{
 };
 use super::{MdmApp, RowAction};
 
-pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
+/// Returns whether the panel took any room this frame (it slides in and out).
+pub fn show_inspector(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    item: Option<&DownloadView>,
+    visible: bool,
+) -> bool {
     let p = app.palette;
     let inspector_frame = Frame::new()
         .fill(p.canvas)
@@ -26,7 +32,10 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
         .resizable(false)
         .show_separator_line(false)
         .frame(inspector_frame)
-        .show(ui, |ui| {
+        .show_collapsible(ui, &mut { visible }, |ui| {
+            let Some(item) = item else {
+                return;
+            };
             let panel_rect = ui.max_rect().expand2(Vec2::new(14.0, 10.0));
             ui.painter().line_segment(
                 [
@@ -184,6 +193,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                     };
                     let ratio = progress_ratio(item);
                     card_frame(&p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(percent_text_lang(item, app.lang))
@@ -290,10 +300,11 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
 
                     // Error guidance card (localized + honors item.error_action + raw error toggle)
                     if item.status == "error" {
-                        let guidance = crate::engine::errors::describe_error_text_lang(
-                            item.error.as_deref().unwrap_or(""),
-                            app.lang,
-                        );
+                        let super::row_error::RowError {
+                            guidance,
+                            action,
+                            is_proxy,
+                        } = super::row_error::row_error(item, app.lang);
                         let err_frame = Frame::new()
                             .fill(p.danger_bg)
                             .stroke(Stroke::new(
@@ -308,6 +319,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                             .corner_radius(egui::CornerRadius::same(12))
                             .inner_margin(Margin::same(14));
                         err_frame.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(icon_rich(icons::WARNING_CIRCLE, 15.0, p.danger));
                                 ui.label(
@@ -334,7 +346,11 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                                 } else {
                                     crate::i18n::t(app.lang, "Ham hatayı göster", "Show raw error")
                                 };
-                                if ui.small_button(toggle_lbl).clicked() {
+                                let toggle = egui::Button::new(
+                                    egui::RichText::new(toggle_lbl).size(12.0),
+                                )
+                                .small();
+                                if ui.add(toggle).clicked() {
                                     app.inspector_show_raw_error = !app.inspector_show_raw_error;
                                 }
                                 if app.inspector_show_raw_error {
@@ -350,14 +366,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                             }
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
-                                let primary_act = match item.error_action.as_deref() {
-                                    Some("editAuth") => crate::engine::errors::ErrorAction::EditAuth,
-                                    Some("refreshLink") => crate::engine::errors::ErrorAction::RefreshLink,
-                                    Some("openSettings") => crate::engine::errors::ErrorAction::OpenSettings,
-                                    Some("checkDisk") => crate::engine::errors::ErrorAction::CheckDisk,
-                                    Some("openInBrowser") => crate::engine::errors::ErrorAction::OpenInBrowser,
-                                    _ => guidance.action,
-                                };
+                                use crate::engine::errors::ErrorAction;
                                 if danger_button(
                                     ui,
                                     Some(icons::ARROW_CLOCKWISE),
@@ -366,53 +375,18 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                                 )
                                 .clicked()
                                 {
-                                    app.perform_row_action(&item.id, RowAction::Retry);
+                                    app.run_error_action(Some(&item.id), ErrorAction::Retry, false);
                                 }
-                                if primary_act == crate::engine::errors::ErrorAction::EditAuth {
-                                    if secondary_button(
-                                        ui,
-                                        Some(icons::LOCK_KEY),
-                                        crate::i18n::t(app.lang, "Kimlik gir", "Enter credentials"),
-                                        &p,
-                                    )
-                                    .clicked()
-                                    {
-                                        app.auth_modal = Some((item.id.clone(), String::new(), String::new(), item.error.as_deref().is_some_and(|e| e.contains("407"))));
-                                    }
-                                } else if primary_act == crate::engine::errors::ErrorAction::OpenSettings
-                                    || primary_act == crate::engine::errors::ErrorAction::CheckDisk
+                                let second = match action {
+                                    ErrorAction::Retry | ErrorAction::None => ErrorAction::RefreshLink,
+                                    other => other,
+                                };
+                                if let Some((label, icon)) =
+                                    super::row_error::action_button(second, app.lang)
                                 {
-                                    if secondary_button(
-                                        ui,
-                                        Some(icons::GEAR),
-                                        crate::i18n::t(app.lang, "Ayarlar", "Settings"),
-                                        &p,
-                                    )
-                                    .clicked()
-                                    {
-                                        app.nav = super::NavSection::Settings;
+                                    if secondary_button(ui, Some(icon), label, &p).clicked() {
+                                        app.run_error_action(Some(&item.id), second, is_proxy);
                                     }
-                                } else if primary_act == crate::engine::errors::ErrorAction::OpenInBrowser {
-                                    if secondary_button(
-                                        ui,
-                                        Some(icons::GLOBE),
-                                        crate::i18n::t(app.lang, "Tarayıcıda aç", "Open in browser"),
-                                        &p,
-                                    )
-                                    .clicked()
-                                    {
-                                        let target_url = item.source_url.as_deref().unwrap_or(&item.url);
-                                        crate::platform::open_http_url(target_url);
-                                    }
-                                } else if secondary_button(
-                                    ui,
-                                    Some(icons::ARROWS_CLOCKWISE),
-                                    crate::i18n::t(app.lang, "Link yenile", "Refresh link"),
-                                    &p,
-                                )
-                                .clicked()
-                                {
-                                    app.perform_row_action(&item.id, RowAction::Refresh);
                                 }
                             });
                         });
@@ -420,6 +394,7 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
 
                     // Metadata & details card (v0.3.0: inline edit + on-demand hash computation)
                     card_frame(&p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(
                             egui::RichText::new(crate::i18n::t(app.lang, "AYRINTILAR", "DETAILS"))
                                 .font(FontId::new(10.0, semibold_family()))
@@ -608,7 +583,8 @@ pub fn show_inspector(ui: &mut Ui, app: &mut MdmApp, item: &DownloadView) {
                         }
                     });
                 });
-        });
+        })
+        .is_some()
 }
 
 fn stat_mini(ui: &mut Ui, label: &str, value: &str, p: &super::theme::ThemePalette) {

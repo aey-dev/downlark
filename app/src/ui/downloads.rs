@@ -1,27 +1,33 @@
+use std::sync::Arc;
+
+use egui::epaint::text::TextWrapping;
 use egui::epaint::Shadow;
+use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Order,
-    Popup, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Galley, Popup, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use egui_phosphor::regular as icons;
 
-use crate::engine::errors::{describe_error_text_lang, ErrorAction};
+use crate::engine::errors::{ErrorAction};
 use crate::engine::DownloadView;
 
+use super::row_error::{action_button, row_error};
+use super::theme::motion as timing;
 use super::format::{
     format_bytes, format_eta_lang, format_power_action_lang, format_speed,
     format_status_short_lang, progress_ratio, size_text,
 };
 use super::theme::{
-    bold_family, icon_family, icon_rich, icon_text_job, medium_family, semibold_family,
-    ThemePalette,
+    blend_color, bold_family, icon_family, icon_rich, icon_text_job, medium_family,
+    semibold_family, text_size, ThemePalette,
 };
 use super::widgets::{
-    danger_button, filter_chip, icon_button, paint_checkbox, paint_file_type_badge,
-    paint_indeterminate_bar, paint_progress_bar, paint_status_pill, primary_button,
-    secondary_button, smooth_ratio,
+    danger_button, filter_chip, focus_ring, icon_button, paint_checkbox, paint_file_type_badge,
+    paint_indeterminate_bar, paint_progress_bar, primary_button, secondary_button, smooth_ratio,
+    status_banner, BannerKind,
 };
-use super::{MdmApp, NavSection, RowAction, SortCol};
+use super::{motion, MdmApp, NavSection, RowAction, SortCol};
 
 /// Room the "New Download" button needs next to the title, including gaps.
 const HEADER_NEW_BUTTON_W: f32 = 170.0;
@@ -269,11 +275,11 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
 
             ui.add_space(10.0);
 
-            // Actionable inline banners
-            show_banners(ui, app, &p);
-
             // Download card-rows or empty state
             let visible_items = app.filtered_sorted_items();
+
+            // Actionable inline banners
+            show_banners(ui, app, &visible_items, &p);
             let batch_bar_reserve = if app.selected_ids.len() > 1 {
                 64.0
             } else {
@@ -288,34 +294,48 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                 let mut pending_select: Option<(String, bool, bool, bool)> = None;
                 let mut pending_toggle_sel: Option<String> = None;
                 let mut pending_open_row: Option<String> = None;
+                let mut pending_error: Option<(String, ErrorAction, bool)> = None;
+                let mut focused_row: Option<String> = None;
                 let multi_mode = app.selected_ids.len() > 1;
-                let row_h = 82.0;
 
-                ScrollArea::vertical()
-                    .id_salt("mdm_downloads_scroll")
-                    .max_height(avail_h)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, visible_items.len(), |ui, row_range| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        for item in &visible_items[row_range] {
-                            let is_selected = app.selected_ids.contains(&item.id);
-                            let is_primary_selected = app.selected_id.as_deref() == Some(&item.id);
-                            draw_download_card(
-                                ui,
-                                item,
-                                is_selected,
-                                is_primary_selected && app.inspector_open,
-                                multi_mode,
-                                lang,
-                                &p,
-                                &mut pending_action,
-                                &mut pending_select,
-                                &mut pending_toggle_sel,
-                                &mut pending_open_row,
-                            );
-                        }
-                        ui.add_space(8.0);
-                    });
+                // `show_rows` reads the spacing from this ui, not from the rows' ui:
+                // set here, the offsets it computes match what the rows take.
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = ROW_GAP;
+                    ScrollArea::vertical()
+                        .id_salt("mdm_downloads_scroll")
+                        .max_height(avail_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, ROW_H, visible_items.len(), |ui, row_range| {
+                            for item in &visible_items[row_range] {
+                                let is_selected = app.selected_ids.contains(&item.id);
+                                let is_primary_selected =
+                                    app.selected_id.as_deref() == Some(&item.id);
+                                let focused = draw_download_card(
+                                    ui,
+                                    item,
+                                    is_selected,
+                                    is_primary_selected && app.inspector_open,
+                                    multi_mode,
+                                    lang,
+                                    &p,
+                                    &mut RowOutput {
+                                        action: &mut pending_action,
+                                        select: &mut pending_select,
+                                        toggle_sel: &mut pending_toggle_sel,
+                                        open_row: &mut pending_open_row,
+                                        error: &mut pending_error,
+                                    },
+                                );
+                                if focused {
+                                    focused_row = Some(item.id.clone());
+                                }
+                            }
+                        });
+                });
+                if focused_row.is_some() {
+                    app.focused_row = focused_row;
+                }
 
                 if let Some((id, ctrl, shift, open_insp)) = pending_select {
                     if shift {
@@ -336,6 +356,10 @@ pub fn show_downloads(ui: &mut Ui, app: &mut MdmApp) {
                 if let Some((id, action)) = pending_action {
                     app.select_single_row(&id, matches!(action, RowAction::Refresh));
                     app.perform_row_action(&id, action);
+                }
+                if let Some((id, action, is_proxy)) = pending_error {
+                    app.select_single_row(&id, action == ErrorAction::RefreshLink);
+                    app.run_error_action(Some(&id), action, is_proxy);
                 }
             }
         });
@@ -467,273 +491,306 @@ fn header_search(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette, max_w: f32) {
     });
 }
 
-fn show_banners(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+fn show_banners(ui: &mut Ui, app: &mut MdmApp, visible: &[DownloadView], p: &ThemePalette) {
     let lang = app.lang;
     if let Some((action, secs)) = app.manager.pending_power_action() {
         let lbl = format_power_action_lang(&action, lang);
-        banner_frame(p.warning_bg, p.warning).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(icon_rich(icons::POWER, 15.0, p.warning));
-                let msg = if lang.is_en() {
-                    format!("{lbl} · running in {secs}s")
-                } else {
-                    format!("{lbl} · {secs} sn sonra uygulanacak")
-                };
-                ui.label(
-                    egui::RichText::new(msg)
-                        .font(FontId::new(12.5, semibold_family()))
-                        .color(p.warning),
+        let msg = if lang.is_en() {
+            format!("{lbl} · running in {secs}s")
+        } else {
+            format!("{lbl} · {secs} sn sonra uygulanacak")
+        };
+        status_banner(ui, BannerKind::Warning, &msg, None, p, |ui| {
+            if danger_button(ui, Some(icons::X), crate::i18n::t(lang, "İptal et", "Cancel"), p)
+                .clicked()
+            {
+                app.manager.cancel_power_action();
+                app.push_toast(
+                    super::widgets::ToastKind::Info,
+                    crate::i18n::t(lang, "Güç eylemi iptal edildi.", "Power action cancelled."),
                 );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if danger_button(
-                        ui,
-                        Some(icons::X),
-                        crate::i18n::t(lang, "İptal et", "Cancel"),
-                        p,
-                    )
-                    .clicked()
-                    {
-                        app.manager.cancel_power_action();
-                        app.push_toast(
-                            super::widgets::ToastKind::Info,
-                            crate::i18n::t(lang, "Güç eylemi iptal edildi.", "Power action cancelled."),
-                        );
-                    }
-                });
-            });
+            }
         });
         ui.add_space(6.0);
     }
 
     if let Some(url) = app.clipboard_suggestion.clone() {
-        banner_frame(p.info_bg, p.info).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(icon_rich(icons::CLIPBOARD_TEXT, 15.0, p.info));
-                let text_w = (ui.available_width() - 180.0).max(80.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(text_w, 20.0),
-                    egui::Layout::left_to_right(Align::Center),
-                    |ui| {
-                        let msg = if lang.is_en() {
-                            format!("Clipboard URL: {url}")
-                        } else {
-                            format!("Panoda bağlantı: {url}")
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(msg)
-                                    .size(12.0)
-                                    .color(p.text_primary),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, None, crate::i18n::t(lang, "Yoksay", "Dismiss"), p).clicked() {
-                        app.clipboard_suggestion = None;
-                    }
-                    if primary_button(
-                        ui,
-                        Some(icons::DOWNLOAD_SIMPLE),
-                        crate::i18n::t(lang, "İndir", "Download"),
-                        p,
-                    )
-                    .clicked()
-                    {
-                        app.clipboard_suggestion = None;
-                        app.enqueue_quick_url(url);
-                    }
-                });
-            });
+        let title = crate::i18n::t(lang, "Panoda bağlantı", "Clipboard URL");
+        // A very long link must not push the list off the window.
+        let shown: String = if url.chars().count() > 140 {
+            url.chars().take(140).chain(std::iter::once('…')).collect()
+        } else {
+            url.clone()
+        };
+        status_banner(ui, BannerKind::Info, title, Some(&shown), p, |ui| {
+            if primary_button(
+                ui,
+                Some(icons::DOWNLOAD_SIMPLE),
+                crate::i18n::t(lang, "İndir", "Download"),
+                p,
+            )
+            .clicked()
+            {
+                app.clipboard_suggestion = None;
+                app.enqueue_quick_url(url);
+            }
+            if secondary_button(ui, None, crate::i18n::t(lang, "Yoksay", "Dismiss"), p).clicked() {
+                app.clipboard_suggestion = None;
+            }
         });
         ui.add_space(6.0);
     }
 
     if let Some((path, name)) = app.confirm_open.clone() {
-        banner_frame(p.danger_bg, p.danger).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(icon_rich(icons::WARNING, 15.0, p.danger));
-                let msg = if lang.is_en() {
-                    format!("Security warning: \"{name}\" is an executable file. Are you sure you want to open it?")
-                } else {
-                    format!("Güvenlik uyarısı: \"{name}\" çalıştırılabilir dosya. Açmak istediğinize emin misiniz?")
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(msg)
-                            .size(12.0)
-                            .color(p.text_primary),
-                    )
-                    .wrap(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, None, crate::i18n::t(lang, "Vazgeç", "Cancel"), p).clicked() {
-                        app.confirm_open = None;
-                    }
-                    if danger_button(
-                        ui,
-                        Some(icons::ARROW_SQUARE_OUT),
-                        crate::i18n::t(lang, "Yine de aç", "Open anyway"),
-                        p,
-                    )
-                    .clicked()
-                    {
-                        app.confirm_open = None;
-                        crate::platform::open_path(&path);
-                    }
-                });
-            });
+        let msg = if lang.is_en() {
+            format!("Security warning: \"{name}\" is an executable file. Are you sure you want to open it?")
+        } else {
+            format!("Güvenlik uyarısı: \"{name}\" çalıştırılabilir dosya. Açmak istediğinize emin misiniz?")
+        };
+        status_banner(ui, BannerKind::Error, &msg, None, p, |ui| {
+            if danger_button(
+                ui,
+                Some(icons::ARROW_SQUARE_OUT),
+                crate::i18n::t(lang, "Yine de aç", "Open anyway"),
+                p,
+            )
+            .clicked()
+            {
+                app.confirm_open = None;
+                crate::platform::open_path(&path);
+            }
+            if secondary_button(ui, None, crate::i18n::t(lang, "Vazgeç", "Cancel"), p).clicked() {
+                app.confirm_open = None;
+            }
         });
         ui.add_space(6.0);
     }
 
     if let Some(err) = app.error_banner.clone() {
-        banner_frame(p.danger_bg, p.danger).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(icon_rich(icons::WARNING_CIRCLE, 16.0, p.danger));
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        egui::RichText::new(format!("{} — {}", err.title, err.description))
-                            .font(FontId::new(12.5, semibold_family()))
-                            .color(p.danger),
-                    );
-                    if !err.solution.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&err.solution)
-                                .size(11.5)
-                                .color(p.text_primary),
-                        );
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(
-                        ui,
-                        icons::X,
-                        crate::i18n::t(lang, "Kapat", "Close"),
-                        false,
-                        24.0,
-                        p,
-                    )
-                    .clicked()
-                    {
-                        app.error_banner = None;
-                    }
-                    let act_key = match err.action {
-                        ErrorAction::Retry => Some("retry"),
-                        ErrorAction::RefreshLink => Some("refreshLink"),
-                        ErrorAction::OpenSettings => Some("openSettings"),
-                        ErrorAction::CheckDisk => Some("checkDisk"),
-                        ErrorAction::OpenInBrowser => Some("openInBrowser"),
-                        ErrorAction::EditAuth => Some("editAuth"),
-                        ErrorAction::None => None,
-                    };
-                    if let Some(key) = act_key {
-                        let lbl = crate::i18n::error_action_label(lang, key);
-                        if secondary_button(ui, None, lbl, p).clicked() {
-                            app.execute_error_banner_action(err.action);
-                        }
-                    }
-                });
-            });
+        // The failed row already says this; repeat it only when that row is not listed.
+        let on_a_row = app.error_banner_target_id.as_deref().is_some_and(|id| {
+            visible
+                .iter()
+                .any(|d| d.id == id && d.status == "error")
+        });
+        if on_a_row {
+            return;
+        }
+        let title = format!("{} — {}", err.title, err.description);
+        let body = Some(err.solution.as_str()).filter(|s| !s.is_empty());
+        status_banner(ui, BannerKind::Error, &title, body, p, |ui| {
+            if let Some((label, _)) = action_button(err.action, lang) {
+                if secondary_button(ui, None, label, p).clicked() {
+                    app.execute_error_banner_action(err.action);
+                }
+            }
+            if icon_button(ui, icons::X, crate::i18n::t(lang, "Kapat", "Close"), false, 32.0, p)
+                .clicked()
+            {
+                app.error_banner = None;
+            }
         });
         ui.add_space(6.0);
     }
 }
 
-fn banner_frame(bg: Color32, accent: Color32) -> Frame {
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65),
-        ))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 9))
-}
-
 fn show_empty_state(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
     let lang = app.lang;
-    let has_filter = app.status_filter != "all" || !app.search.trim().is_empty();
-    ui.vertical_centered(|ui| {
-        let top_pad = (ui.available_height() * 0.24).max(36.0);
-        ui.add_space(top_pad);
+    let t = |tr, en| crate::i18n::t(lang, tr, en);
+    let none_at_all = !app.snapshot.iter().any(|d| d.status != "cancelled");
+    let filtered = app.status_filter != "all" || !app.search.trim().is_empty();
+    let scope = match app.nav {
+        NavSection::Queue(_) => Some((
+            t("Bu kuyruk boş", "This queue is empty"),
+            t(
+                "Bu kuyrukta henüz indirme yok.",
+                "There are no downloads in this queue yet.",
+            ),
+        )),
+        NavSection::Category(_) => Some((
+            t("Bu kategori boş", "This category is empty"),
+            t(
+                "Bu kategoride henüz indirme yok.",
+                "There are no downloads in this category yet.",
+            ),
+        )),
+        _ => None,
+    };
+    let (icon, title, description) = match scope {
+        _ if none_at_all => (
+            icons::DOWNLOAD_SIMPLE,
+            t("İndirme listeniz boş", "Your download list is empty"),
+            None,
+        ),
+        Some((title, description)) if !filtered => (icons::TRAY, title, Some(description)),
+        _ => (
+            icons::MAGNIFYING_GLASS,
+            t("Eşleşen indirme bulunamadı", "No matching downloads"),
+            Some(t(
+                "Arama terimini veya durum filtresini temizlemeyi deneyin.",
+                "Try clearing your search term or status filter.",
+            )),
+        ),
+    };
+    let can_clear = !none_at_all && (filtered || scope.is_none());
 
-        let (circle_r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-        ui.painter().rect(
-            circle_r,
-            CornerRadius::same(16),
-            p.surface_subtle,
-            Stroke::new(1.0, p.border),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            circle_r.center(),
-            Align2::CENTER_CENTER,
-            if has_filter {
-                icons::MAGNIFYING_GLASS
-            } else {
-                icons::DOWNLOAD_SIMPLE
-            },
-            FontId::new(24.0, icon_family()),
-            p.text_secondary,
-        );
-
-        ui.add_space(14.0);
-        ui.label(
-            egui::RichText::new(if has_filter {
-                crate::i18n::t(lang, "Eşleşen indirme bulunamadı", "No matching downloads")
-            } else {
-                crate::i18n::t(lang, "İndirme listeniz boş", "Your download list is empty")
-            })
-            .font(FontId::new(15.5, semibold_family()))
-            .color(p.text_primary),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(if has_filter {
-                crate::i18n::t(
-                    lang,
-                    "Arama terimini veya durum filtresini temizlemeyi deneyin.",
-                    "Try clearing your search term or status filter.",
+    ScrollArea::vertical()
+        .id_salt("mdm_empty_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.14).max(12.0));
+                let (circle_r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                ui.painter().rect(
+                    circle_r,
+                    CornerRadius::same(16),
+                    p.surface_subtle,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    circle_r.center(),
+                    Align2::CENTER_CENTER,
+                    icon,
+                    FontId::new(24.0, icon_family()),
+                    p.text_secondary,
+                );
+                ui.add_space(14.0);
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(FontId::new(text_size::SECTION, semibold_family()))
+                        .color(p.text_primary),
+                );
+                if let Some(description) = description {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(description)
+                            .size(text_size::LABEL)
+                            .color(p.text_secondary),
+                    );
+                }
+                ui.add_space(14.0);
+                if can_clear {
+                    if secondary_button(ui, Some(icons::X), t("Filtreleri temizle", "Clear filters"), p)
+                        .clicked()
+                    {
+                        app.status_filter = "all".into();
+                        app.search.clear();
+                    }
+                    return;
+                }
+                if primary_button(
+                    ui,
+                    Some(icons::PLUS),
+                    t("Yeni İndirme Ekle", "Add New Download"),
+                    p,
                 )
-            } else {
-                crate::i18n::t(
-                    lang,
-                    "Bağlantı yapıştırmak için Ctrl+V basın, bir link sürükleyin veya yeni indirme ekleyin.",
-                    "Press Ctrl+V to paste a URL, drag a link here, or add a new download.",
+                .clicked()
+                {
+                    app.open_new_dialog();
+                }
+                if !none_at_all {
+                    return;
+                }
+                // The other ways in; each is handled by the shortcuts or the drop handler.
+                ui.add_space(18.0);
+                for (icon, text) in [
+                    (
+                        icons::CLIPBOARD_TEXT,
+                        t(
+                            "Bir bağlantı kopyalayıp Ctrl+V ile yapıştırın",
+                            "Copy a link and paste it with Ctrl+V",
+                        ),
+                    ),
+                    (
+                        icons::FILE_ARROW_DOWN,
+                        t(
+                            "Bağlantı içeren .url veya .txt dosyasını pencereye sürükleyin",
+                            "Drag a .url or .txt file holding a link onto the window",
+                        ),
+                    ),
+                ] {
+                    let job = icon_text_job(
+                        icon,
+                        text,
+                        14.0,
+                        text_size::LABEL,
+                        medium_family(),
+                        p.text_muted,
+                        p.text_secondary,
+                    );
+                    ui.add(egui::Label::new(job).wrap());
+                    ui.add_space(6.0);
+                }
+                if secondary_button(
+                    ui,
+                    Some(icons::PUZZLE_PIECE),
+                    t("Tarayıcı eklentisini kur", "Install the browser extension"),
+                    p,
                 )
-            })
-            .size(12.5)
-            .color(p.text_secondary),
-        );
-        ui.add_space(14.0);
-        if has_filter {
-            if secondary_button(
-                ui,
-                Some(icons::X),
-                crate::i18n::t(lang, "Filtreleri temizle", "Clear filters"),
-                p,
-            )
-            .clicked()
-            {
-                app.status_filter = "all".into();
-                app.search.clear();
-            }
-        } else if primary_button(
-            ui,
-            Some(icons::PLUS),
-            crate::i18n::t(lang, "Yeni İndirme Ekle", "Add New Download"),
-            p,
-        )
-        .clicked()
-        {
-            app.open_new_dialog();
-        }
-    });
+                .clicked()
+                {
+                    app.navigate_to(NavSection::Extension);
+                }
+            });
+        });
 }
 
+/// Every row is this tall; `show_rows` counts on it.
+const ROW_H: f32 = 78.0;
+const ROW_GAP: f32 = 8.0;
+/// Below this card width the error button shows only its icon.
+const ERROR_LABEL_MIN_W: f32 = 560.0;
+
+pub(super) fn row_id(id: &str) -> Id {
+    Id::unique(("mdm_dl_row", id))
+}
+
+/// What the user asked for on a row, applied after the list is drawn.
+struct RowOutput<'a> {
+    action: &'a mut Option<(String, RowAction)>,
+    select: &'a mut Option<(String, bool, bool, bool)>,
+    toggle_sel: &'a mut Option<String>,
+    open_row: &'a mut Option<String>,
+    error: &'a mut Option<(String, ErrorAction, bool)>,
+}
+
+/// One line of text cut with "…" at `width`.
+fn one_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font, color));
+    job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
+    ui.painter().layout_job(job)
+}
+
+/// `color`, approached over a short moment when it changes.
+fn eased_color(ctx: &egui::Context, id: Id, color: Color32) -> Color32 {
+    let channel = |i: u8, v: u8| motion::animate_f32(ctx, id.with(i), f32::from(v)).round() as u8;
+    Color32::from_rgb(
+        channel(0, color.r()),
+        channel(1, color.g()),
+        channel(2, color.b()),
+    )
+}
+
+/// "name, status, 42%" or "name, Error, reason" for screen readers.
+fn row_name(item: &DownloadView, reason: Option<&str>, lang: crate::i18n::Lang) -> String {
+    let status = format_status_short_lang(&item.status, lang);
+    let tail = match reason {
+        Some(reason) => format!(", {reason}"),
+        None if item.total_size.is_some_and(|t| t > 0) && item.status != "completed" => {
+            let percent = (progress_ratio(item) * 100.0).floor() as u32;
+            if lang.is_en() {
+                format!(", {percent}%")
+            } else {
+                format!(", %{percent}")
+            }
+        }
+        None => String::new(),
+    };
+    format!("{}, {status}{tail}", item.filename)
+}
+
+/// Draws one row; returns whether the row itself has keyboard focus.
 #[allow(clippy::too_many_arguments)]
 fn draw_download_card(
     ui: &mut Ui,
@@ -743,129 +800,256 @@ fn draw_download_card(
     multi_mode: bool,
     lang: crate::i18n::Lang,
     p: &ThemePalette,
-    pending_action: &mut Option<(String, RowAction)>,
-    pending_select: &mut Option<(String, bool, bool, bool)>,
-    pending_toggle_sel: &mut Option<String>,
-    pending_open_row: &mut Option<String>,
-) {
-    let is_completed = item.status == "completed";
-    let show_bar = !is_completed;
-    let width = ui.available_width();
-    let height = if show_bar { 74.0 } else { 64.0 };
-    let (card_rect, base_resp) =
-        ui.allocate_exact_size(Vec2::new(width.max(200.0), height), Sense::click());
+    out: &mut RowOutput<'_>,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let width = ui.available_width().max(200.0);
+    let (card_rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+    let id = row_id(&item.id);
+    let base_resp = ui.interact(card_rect, id, Sense::click());
+    let failed = (item.status == "error").then(|| row_error(item, lang));
+
+    let name = row_name(item, failed.as_ref().map(|e| e.guidance.title.as_str()), lang);
+    base_resp
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &name));
+    if base_resp.has_focus() {
+        // Up/Down move the selection (and focus with it), not egui's own focus search.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    if base_resp.gained_focus() {
+        base_resp.scroll_to_me(None);
+    }
 
     // Layer- and clip-aware: no hover behind modals, popups or the scroll edge.
     let hovered = ui.rect_contains_pointer(card_rect);
+    let within_id = id.with("focus_within");
+    let focus_within = ctx.data(|d| d.get_temp::<bool>(within_id)).unwrap_or(false);
 
-    let bg = if selected {
-        p.surface_selected
-    } else if hovered {
-        p.surface_hover
+    let hover_t = motion::toggle(&ctx, id.with("hover"), hovered, timing::FAST);
+    let select_t = motion::toggle(&ctx, id.with("select"), selected, timing::FAST);
+    let bg = blend_color(
+        blend_color(p.surface, p.surface_hover, hover_t),
+        p.surface_selected,
+        select_t,
+    );
+    let edge_t = if inspector_focused {
+        1.0
     } else {
-        p.surface
+        hover_t.max(select_t)
     };
-    let border_color = if inspector_focused || selected || hovered {
-        p.border_strong
-    } else {
-        p.border
-    };
-
-    let painter = ui.painter();
-    painter.rect(
+    ui.painter().rect(
         card_rect,
         CornerRadius::same(10),
         bg,
-        Stroke::new(1.0, border_color),
+        Stroke::new(1.0, blend_color(p.border, p.border_strong, edge_t)),
         StrokeKind::Inside,
     );
+    focus_ring(ui, &base_resp, card_rect.shrink(2.0), 10, p);
 
-    // 1. Left fixed 36x36 slot — swaps cleanly between file-type badge and checkbox (zero dead gutter, zero shift)
+    let mut on_control = false;
+    let mut child_focused = false;
+
+    // 1. Fixed 36x36 slot: file-type badge, or the checkbox in the same place.
     let badge_rect = Rect::from_center_size(
-        Pos2::new(card_rect.left() + 14.0 + 18.0, card_rect.center().y),
+        Pos2::new(card_rect.left() + 32.0, card_rect.center().y),
         Vec2::splat(36.0),
     );
-    let badge_hovered = ui.rect_contains_pointer(badge_rect.expand(4.0));
-    let show_checkbox = multi_mode || selected || badge_hovered;
-    let mut action_btn_hovered = false;
-
-    if show_checkbox {
-        let chk_rect = Rect::from_center_size(badge_rect.center(), Vec2::splat(18.0));
-        let chk_resp = ui.interact(
-            badge_rect,
-            egui::Id::unique(("dl_chk", &item.id)),
-            Sense::click(),
-        );
+    if multi_mode || selected || ui.rect_contains_pointer(badge_rect.expand(4.0)) {
+        let chk_resp = ui.interact(badge_rect, id.with("check"), Sense::click());
+        chk_resp.widget_info(|| {
+            let label = crate::i18n::t(lang, "Seç", "Select");
+            egui::WidgetInfo::selected(egui::Role::CheckBox, true, selected, label)
+        });
         if chk_resp.hovered() {
-            action_btn_hovered = true;
+            on_control = true;
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
+        child_focused |= chk_resp.has_focus();
+        let chk_rect = Rect::from_center_size(badge_rect.center(), Vec2::splat(18.0));
         paint_checkbox(ui.painter(), chk_rect, selected, chk_resp.hovered(), p);
+        focus_ring(ui, &chk_resp, chk_rect, 4, p);
         if chk_resp.clicked() {
-            *pending_toggle_sel = Some(item.id.clone());
+            *out.toggle_sel = Some(item.id.clone());
         }
     } else {
         paint_file_type_badge(ui.painter(), badge_rect, &item.filename, p);
     }
 
-    // 2. Right action area: reserve exact space for status pill + hover icons + `...` menu
-    let status_text = format_status_short_lang(&item.status, lang);
-    let pill_font = FontId::new(11.5, medium_family());
-    let (pill_fg, pill_bg) = match item.status.as_str() {
-        "downloading" => (p.accent, p.accent_soft),
-        "completed" => (p.success, p.success_bg),
-        "paused" => (p.warning, p.warning_bg),
-        "error" => (p.danger, p.danger_bg),
-        "queued" => (p.info, p.info_bg),
-        _ => (p.text_secondary, p.surface_subtle),
+    // 2. Right action area. Its room is reserved whether or not the pointer is here,
+    // so hovering never moves the text or the bar.
+    let button_rect = |x: f32, w: f32, h: f32| {
+        Rect::from_min_size(Pos2::new(x, card_rect.center().y - h * 0.5), Vec2::new(w, h))
     };
-    let pill_galley = ui
-        .painter()
-        .layout_no_wrap(status_text.to_string(), pill_font, pill_fg);
-    let pill_w = pill_galley.size().x + 22.0;
+    let more_x = card_rect.right() - 12.0 - 28.0;
+    // Quick actions fade in on hover, selection or keyboard focus.
+    let reveal = motion::toggle(
+        &ctx,
+        id.with("actions"),
+        hovered || selected || focus_within || base_resp.has_focus(),
+        timing::FAST,
+    );
 
-    let quick_btn_count = if hovered || selected {
-        match item.status.as_str() {
-            "completed" | "error" => 2,
-            "downloading" | "queued" | "paused" => 1,
-            _ => 0,
+    let mut actions_left = more_x - 60.0;
+    if let Some(error) = &failed {
+        let primary = match error.action {
+            ErrorAction::None => ErrorAction::Retry,
+            action => action,
+        };
+        let mut x = more_x;
+        if primary != ErrorAction::Retry {
+            x -= 30.0;
+            let mut slot = ui.new_child(UiBuilder::new().max_rect(button_rect(x, 28.0, 28.0)));
+            let retry = crate::i18n::t(lang, "Yeniden dene", "Retry");
+            let resp = icon_button(&mut slot, icons::ARROW_CLOCKWISE, retry, false, 28.0, p);
+            on_control |= resp.hovered();
+            child_focused |= resp.has_focus();
+            if resp.clicked() {
+                *out.action = Some((item.id.clone(), RowAction::Retry));
+            }
         }
+        if let Some((label, icon)) = action_button(primary, lang) {
+            let resp = if width >= ERROR_LABEL_MIN_W {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        label.to_string(),
+                        FontId::new(12.5, medium_family()),
+                        p.text_primary,
+                    )
+                    .size()
+                    .x;
+                // Icon, gap and padding of `secondary_button`.
+                let w = text_w + 46.0;
+                x -= w + 4.0;
+                let mut slot = ui.new_child(UiBuilder::new().max_rect(button_rect(x, w, 32.0)));
+                secondary_button(&mut slot, Some(icon), label, p)
+            } else {
+                x -= 30.0;
+                let mut slot = ui.new_child(UiBuilder::new().max_rect(button_rect(x, 28.0, 28.0)));
+                icon_button(&mut slot, icon, label, false, 28.0, p)
+            };
+            x = x.min(resp.rect.left());
+            on_control |= resp.hovered();
+            child_focused |= resp.has_focus();
+            if resp.clicked() {
+                *out.error = Some((item.id.clone(), primary, error.is_proxy));
+            }
+        }
+        actions_left = x;
     } else {
-        0
-    };
-    let right_padding = 12.0;
-    let more_w = 28.0;
-    let quick_w = if quick_btn_count > 0 {
-        quick_btn_count as f32 * 30.0 + 4.0
-    } else {
-        0.0
-    };
-    let show_pill = item.status != "downloading";
-    let pill_gap = if show_pill { pill_w + 10.0 } else { 0.0 };
-    let right_total_w = more_w + quick_w + pill_gap + right_padding;
+        let quick: &[(&str, &str, &str, RowAction)] = match item.status.as_str() {
+            "downloading" | "queued" => &[(icons::PAUSE, "Duraklat", "Pause", RowAction::Pause)],
+            "paused" => &[(icons::PLAY, "Sürdür", "Resume", RowAction::Resume)],
+            "completed" => &[
+                (icons::ARROW_SQUARE_OUT, "Dosyayı aç", "Open file", RowAction::Open),
+                (icons::FOLDER_OPEN, "Klasörde göster", "Show in folder", RowAction::Reveal),
+            ],
+            _ => &[],
+        };
+        let mut x = more_x - 30.0 * quick.len() as f32;
+        for (icon, tr, en, action) in quick {
+            let mut slot = ui.new_child(UiBuilder::new().max_rect(button_rect(x, 28.0, 28.0)));
+            slot.multiply_opacity(reveal);
+            let tip = crate::i18n::t(lang, tr, en);
+            let resp = icon_button(&mut slot, icon, tip, false, 28.0, p);
+            on_control |= resp.hovered();
+            child_focused |= resp.has_focus();
+            if resp.clicked() {
+                *out.action = Some((item.id.clone(), *action));
+            }
+            x += 30.0;
+        }
+    }
 
-    // 3. Strictly flush-left middle content region painted directly via clipped Galleys
+    let mut more_ui = ui.new_child(UiBuilder::new().max_rect(button_rect(more_x, 28.0, 28.0)));
+    let more_resp = icon_button(
+        &mut more_ui,
+        icons::DOTS_THREE,
+        crate::i18n::t(lang, "Diğer işlemler", "More actions"),
+        false,
+        28.0,
+        p,
+    );
+    on_control |= more_resp.hovered();
+    child_focused |= more_resp.has_focus();
+    Popup::menu(&more_resp).show(|ui| {
+        render_row_menu(ui, item, lang, p, out.action);
+    });
+    if child_focused != focus_within {
+        ctx.data_mut(|d| d.insert_temp(within_id, child_focused));
+        ctx.request_repaint();
+    }
+
+    // 3. Middle: name, status line, then progress bar or what to do about the error.
     let mid_left = badge_rect.right() + 14.0;
-    let mid_right = (card_rect.right() - right_total_w - 12.0).max(mid_left + 80.0);
-    let mid_w = mid_right - mid_left;
+    let mid_w = (actions_left - 12.0 - mid_left).max(60.0);
+    let name_galley = one_line(
+        ui,
+        &item.filename,
+        FontId::new(13.5, semibold_family()),
+        p.text_primary,
+        mid_w,
+    );
+    let name_cut = name_galley.elided;
+    ui.painter().galley(
+        Pos2::new(mid_left, card_rect.top() + 11.0),
+        name_galley,
+        p.text_primary,
+    );
 
-    let name_font = FontId::new(13.5, semibold_family());
-    let name_galley =
-        ui.painter()
-            .layout_no_wrap(item.filename.clone(), name_font, p.text_primary);
+    let status_color = eased_color(
+        &ctx,
+        id.with("status"),
+        match item.status.as_str() {
+            "downloading" => p.accent,
+            "completed" => p.success,
+            "paused" => p.warning,
+            "error" => p.danger,
+            "queued" => p.info,
+            _ => p.text_secondary,
+        },
+    );
+    let status_y = card_rect.top() + 33.0;
+    let status_font = FontId::new(text_size::SMALL, semibold_family());
+    let status_galley = ui.painter().layout_no_wrap(
+        format_status_short_lang(&item.status, lang).to_string(),
+        status_font,
+        status_color,
+    );
+    let detail_x = mid_left + 12.0 + status_galley.size().x;
+    ui.painter().circle_filled(
+        Pos2::new(mid_left + 3.5, status_y + status_galley.size().y * 0.5),
+        3.5,
+        status_color,
+    );
+    ui.painter().galley(
+        Pos2::new(mid_left + 12.0, status_y),
+        status_galley,
+        status_color,
+    );
 
-    let meta_text = if item.status == "error" {
-        let reason = describe_error_text_lang(item.error.as_deref().unwrap_or(""), lang).title;
+    // Trailing details are dropped first when the row is narrow.
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(error) = &failed {
+        parts.push(error.guidance.title.clone());
         if item.auto_retry {
-            let note = crate::i18n::t(lang, "otomatik yeniden denenecek", "will retry automatically");
-            format!("{reason}  ·  {note}")
-        } else {
-            reason
+            parts.push(
+                crate::i18n::t(lang, "otomatik yeniden denenecek", "will retry automatically")
+                    .to_string(),
+            );
         }
-    } else if is_completed {
-        format_bytes(item.total_size.or(Some(item.downloaded)))
+    } else if item.status == "completed" {
+        parts.push(format_bytes(item.total_size.or(Some(item.downloaded))));
     } else {
-        let mut parts = vec![size_text(item)];
+        parts.push(size_text(item));
         if item.status == "downloading" {
             parts.push(format_speed(item.speed_bps));
             if let Some(eta) = item.eta_secs {
@@ -886,144 +1070,109 @@ fn draw_download_card(
                 super::format::speed_limit_display_label(item.speed_limit_bps, "on", lang)
             ));
         }
-        parts.join("  ·  ")
+    }
+    let detail_w = mid_left + mid_w - detail_x;
+    let detail_galley = loop {
+        let text = format!("·  {}", parts.join("  ·  "));
+        let galley = one_line(
+            ui,
+            &text,
+            FontId::new(text_size::SMALL, medium_family()),
+            p.text_secondary,
+            detail_w - 6.0,
+        );
+        if !galley.elided || parts.len() <= 1 {
+            break galley;
+        }
+        parts.pop();
     };
-    let meta_color = if item.status == "error" {
-        p.danger
-    } else {
-        p.text_secondary
-    };
-    let meta_font = FontId::new(11.5, medium_family());
-    let meta_galley = ui.painter().layout_no_wrap(meta_text, meta_font, meta_color);
-
-    let clip = Rect::from_min_max(
-        Pos2::new(mid_left, card_rect.top()),
-        Pos2::new(mid_right, card_rect.bottom()),
+    ui.painter().galley(
+        Pos2::new(detail_x + 6.0, status_y),
+        detail_galley,
+        p.text_secondary,
     );
-    let clipped_painter = ui.painter().with_clip_rect(clip);
 
-    if show_bar {
-        let name_y = card_rect.top() + 14.0;
-        let meta_y = name_y + 20.0;
-        let bar_y = card_rect.bottom() - 15.0;
-        clipped_painter.galley(Pos2::new(mid_left, name_y), name_galley, p.text_primary);
-        clipped_painter.galley(Pos2::new(mid_left, meta_y), meta_galley, meta_color);
-
-        let bar_color = match item.status.as_str() {
-            "paused" => p.warning,
-            "error" => p.danger,
-            _ => p.accent_solid,
+    let mut hint_cut = None;
+    if let Some(error) = &failed {
+        let hint = if error.guidance.solution.is_empty() {
+            &error.guidance.description
+        } else {
+            &error.guidance.solution
         };
-        let bar_rect = Rect::from_min_size(Pos2::new(mid_left, bar_y), Vec2::new(mid_w, 4.0));
+        let galley = one_line(
+            ui,
+            hint,
+            FontId::proportional(text_size::SMALL),
+            p.text_secondary,
+            mid_w,
+        );
+        if galley.elided {
+            hint_cut = Some(hint.clone());
+        }
+        let pos = Pos2::new(mid_left, card_rect.top() + 53.0);
+        let rect = Rect::from_min_size(pos, galley.size());
+        ui.painter().galley(pos, galley, p.text_secondary);
+        // Read out by screen readers even when painted short.
+        ui.interact(rect, id.with("hint"), Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, hint));
+    } else {
+        let bar_color = eased_color(
+            &ctx,
+            id.with("bar_color"),
+            match item.status.as_str() {
+                "paused" => p.warning,
+                "completed" => blend_color(p.surface, p.success, 0.55),
+                _ => p.accent_solid,
+            },
+        );
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(mid_left, card_rect.bottom() - 17.0),
+            Vec2::new(mid_w, 4.0),
+        );
         if item.status == "downloading" && item.total_size.is_none() {
             paint_indeterminate_bar(ui, bar_rect, bar_color, p);
         } else {
             let ratio = smooth_ratio(
-                ui.ctx(),
+                &ctx,
                 Id::unique(("row_bar", item.id.as_str())),
                 progress_ratio(item),
                 mid_w,
             );
             paint_progress_bar(ui.painter(), bar_rect, ratio, bar_color, p);
         }
-    } else {
-        let block_h = name_galley.size().y + 3.0 + meta_galley.size().y;
-        let name_y = card_rect.center().y - block_h * 0.5;
-        let meta_y = name_y + name_galley.size().y + 3.0;
-        clipped_painter.galley(Pos2::new(mid_left, name_y), name_galley, p.text_primary);
-        clipped_painter.galley(Pos2::new(mid_left, meta_y), meta_galley, meta_color);
-    }
-
-    // 4. Right column: vertically centered status pill + hover action icons + `...` menu
-    // Use `ui.new_child` (never `ui.put`) so the parent vertical layout cursor never rewinds.
-    let mut cursor_x = card_rect.right() - right_padding - more_w;
-    let more_rect = Rect::from_min_size(
-        Pos2::new(cursor_x, card_rect.center().y - 14.0),
-        Vec2::splat(28.0),
-    );
-    let mut more_ui = ui.new_child(egui::UiBuilder::new().max_rect(more_rect));
-    let more_resp = icon_button(
-        &mut more_ui,
-        icons::DOTS_THREE,
-        crate::i18n::t(lang, "Diğer işlemler", "More actions"),
-        false,
-        28.0,
-        p,
-    );
-    if more_resp.hovered() {
-        action_btn_hovered = true;
-    }
-    Popup::menu(&more_resp).show(|ui| {
-        render_row_menu(ui, item, lang, p, pending_action);
-    });
-
-    if hovered || selected {
-        let mut add_quick = |icon: &str, tip: &str, act: RowAction| {
-            cursor_x -= 30.0;
-            let r = Rect::from_min_size(
-                Pos2::new(cursor_x, card_rect.center().y - 14.0),
-                Vec2::splat(28.0),
-            );
-            let mut btn_ui = ui.new_child(egui::UiBuilder::new().max_rect(r));
-            let resp = icon_button(&mut btn_ui, icon, tip, false, 28.0, p);
-            if resp.hovered() {
-                action_btn_hovered = true;
-            }
-            if resp.clicked() {
-                *pending_action = Some((item.id.clone(), act));
-            }
-        };
-
-        match item.status.as_str() {
-            "downloading" | "queued" => {
-                add_quick(icons::PAUSE, crate::i18n::t(lang, "Duraklat", "Pause"), RowAction::Pause);
-            }
-            "paused" => {
-                add_quick(icons::PLAY, crate::i18n::t(lang, "Sürdür", "Resume"), RowAction::Resume);
-            }
-            "error" => {
-                if item.auto_retry {
-                    add_quick(icons::PAUSE, crate::i18n::t(lang, "Duraklat", "Pause"), RowAction::Pause);
-                }
-                add_quick(icons::ARROW_CLOCKWISE, crate::i18n::t(lang, "Yeniden dene", "Retry"), RowAction::Retry);
-                add_quick(icons::ARROWS_CLOCKWISE, crate::i18n::t(lang, "Linki yenile", "Refresh link"), RowAction::Refresh);
-            }
-            "completed" => {
-                add_quick(icons::FOLDER_OPEN, crate::i18n::t(lang, "Klasörde göster", "Show in folder"), RowAction::Reveal);
-                add_quick(icons::ARROW_SQUARE_OUT, crate::i18n::t(lang, "Dosyayı aç", "Open file"), RowAction::Open);
-            }
-            _ => {}
-        }
-    }
-
-    if show_pill {
-        let pill_x = cursor_x - pill_w - 8.0;
-        let pill_rect = Rect::from_min_size(
-            Pos2::new(pill_x, card_rect.center().y - 11.0),
-            Vec2::new(pill_w, 22.0),
-        );
-        paint_status_pill(ui.painter(), pill_rect, pill_fg, pill_bg, pill_galley);
     }
 
     base_resp.context_menu(|ui| {
-        render_row_menu(ui, item, lang, p, pending_action);
+        render_row_menu(ui, item, lang, p, out.action);
     });
     if base_resp.secondary_clicked() && !selected {
-        *pending_select = Some((item.id.clone(), false, false, false));
+        *out.select = Some((item.id.clone(), false, false, false));
     }
 
-    if base_resp.hovered() && !action_btn_hovered {
+    let has_focus = base_resp.has_focus();
+    if base_resp.hovered() && !on_control {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        if item.filename.chars().count() > 42 {
-            base_resp.clone().on_hover_text(&item.filename);
-        }
     }
-    if base_resp.double_clicked() && !action_btn_hovered && item.status == "completed" {
-        *pending_open_row = Some(item.id.clone());
-    } else if base_resp.clicked() && !action_btn_hovered {
-        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
-        *pending_select = Some((item.id.clone(), ctrl, shift, true));
+    if base_resp.double_clicked() && !on_control && item.status == "completed" {
+        *out.open_row = Some(item.id.clone());
+    } else if base_resp.clicked() && !on_control {
+        let (ctrl, shift) =
+            ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+        *out.select = Some((item.id.clone(), ctrl, shift, true));
     }
+    // What the row had to cut short is shown in full on hover.
+    if name_cut || hint_cut.is_some() {
+        base_resp.on_hover_ui(|ui| {
+            ui.set_max_width(360.0);
+            if name_cut {
+                ui.label(&item.filename);
+            }
+            if let Some(hint) = &hint_cut {
+                ui.label(hint);
+            }
+        });
+    }
+    has_focus
 }
 
 fn render_row_menu(

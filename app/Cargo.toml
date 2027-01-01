@@ -108,3 +108,5 @@ tokio = { version = "1", features = [
     "test-util",
 ] }
 tempfile = "3"
+# UI tests; `wgpu` is used only to write screenshots (DOWNLARK_UI_SHOTS).
+egui_kittest = { version = "0.38", features = ["wgpu"] }

@@ -2,11 +2,22 @@ mod downloads;
 mod format;
 mod inspector;
 mod modals;
+mod extension_host;
+mod extension_page;
+mod motion;
+mod rail;
+mod release_notes;
+mod row_error;
 mod scheduler;
 mod settings;
+mod settings_model;
 mod sidebar;
 mod theme;
 mod tray;
+#[cfg(test)]
+mod ui_tests;
+mod update_state;
+mod updates;
 mod widgets;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -27,6 +38,8 @@ use crate::engine::queue::{QueueManager, QueueMoveOp};
 use crate::engine::{DownloadRequest, DownloadView, Settings};
 use crate::platform;
 
+use motion::MotionPref;
+use update_state::{FailStage, UpdateEvent, UpdateModel, UpdateState};
 use theme::{AccentPreset, ThemeMode, ThemePalette};
 use widgets::{ToastItem, ToastKind};
 
@@ -50,6 +63,11 @@ pub enum UiEvent {
     PickedFfmpegPath(String),
     PickedYtdlpPath(String),
     PickedDenoPath(String),
+    DownloadDirChecked {
+        job: u64,
+        dir: String,
+        result: Result<(), String>,
+    },
     CapturePrompt(Box<DownloadRequest>),
     CaptureStarted {
         probe_id: u64,
@@ -78,10 +96,12 @@ pub enum UiEvent {
     },
     ToolsStatusReady(Vec<(String, Option<crate::engine::external::ToolInfo>)>),
     HostLimitsReady(Vec<crate::engine::persist::HostLimitRecord>),
-    BrowsersReady(Vec<mdm_proto::registration::BrowserRegistrationStatus>),
-    UpdateCheckResult(Result<Box<crate::updater::ReleaseInfo>, String>),
-    AppUpdateProgress(f32, String),
-    AppUpdateReady(Result<crate::updater::StagedUpdate, String>),
+    BrowsersReady(Vec<mdm_proto::registration::BrowserRegistrationStatus>, bool),
+    UpdateCheckResult(u64, Result<Box<crate::updater::ReleaseInfo>, String>),
+    AppUpdateProgress(u64, crate::updater::UpdateProgress),
+    AppUpdateReady(u64, Result<crate::updater::StagedUpdate, crate::updater::StageError>),
+    /// What the restart script did before this start.
+    UpdateOutcomeRead(crate::updater::UpdateOutcome),
     ToolInstallProgress {
         tool: String,
         progress: f32,
@@ -91,7 +111,19 @@ pub enum UiEvent {
         tool: String,
         result: Result<String, String>,
     },
-    ExtensionActionDone(Result<String, String>),
+    ExtensionPrepared {
+        prepared: extension_page::Prepared,
+        browsers: Option<Vec<mdm_proto::registration::BrowserRegistrationStatus>>,
+    },
+    ExtensionRepaired {
+        report: extension_host::Report,
+        browsers: Vec<mdm_proto::registration::BrowserRegistrationStatus>,
+    },
+    ExtensionRemoved {
+        result: Result<(), String>,
+        browsers: Vec<mdm_proto::registration::BrowserRegistrationStatus>,
+    },
+    ExtensionOpened(Result<(), String>),
     MediaInspected(crate::engine::media::MediaInspection),
 }
 
@@ -101,7 +133,16 @@ pub enum NavSection {
     Scheduler,
     Queue(String),
     Category(String),
+    Extension,
+    Updates,
     Settings,
+}
+
+impl NavSection {
+    /// Whether this section shows the download list.
+    pub fn is_download_list(&self) -> bool {
+        matches!(self, Self::Downloads | Self::Queue(_) | Self::Category(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,40 +331,6 @@ pub struct CategoryModalState {
     pub url_patterns: String,
 }
 
-pub struct SettingsDraft {
-    pub dirty: bool,
-    pub download_dir: String,
-    pub connections: u32,
-    pub max_concurrent: u32,
-    pub speed_limit_kbps: String,
-    pub speed_mode_index: usize,
-    pub duplicate_index: usize,
-    pub proxy_url: String,
-    pub http1_only: bool,
-    pub read_timeout_secs: String,
-    pub memory_budget_mb: String,
-    pub start_with_windows: bool,
-    pub clipboard_watch: bool,
-    pub notify_on_complete: bool,
-    pub keep_awake: bool,
-    pub apply_server_timestamp: bool,
-    pub defender_scan_on_complete: bool,
-    pub capture_enabled: bool,
-    pub min_capture_kb: String,
-    pub hold_to_capture: bool,
-    pub allow_incognito_capture: bool,
-    pub excluded_sites: String,
-    pub custom_ffmpeg_path: String,
-    pub custom_ytdlp_path: String,
-    pub custom_deno_path: String,
-    pub post_complete_command: String,
-    pub language_index: usize,
-    pub user_agent: String,
-    pub extra_chromium_ids: String,
-    pub check_updates_on_start: bool,
-    pub confirm_browser_capture: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct CategoryDraft {
     pub name: String,
@@ -379,59 +386,6 @@ pub fn url_site(url: &str) -> String {
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| url.to_string())
-}
-
-impl SettingsDraft {
-    fn from_settings(s: &Settings) -> Self {
-        let speed_mode_index = match s.speed_limit_mode.as_str() {
-            "always" => 1,
-            "when_busy" => 2,
-            _ => 0,
-        };
-        let duplicate_index = match s.duplicate_strategy.as_str() {
-            "overwrite" => 1,
-            "skip" => 2,
-            _ => 0,
-        };
-        let language_index = match s.language.as_str() {
-            "tr" => 1,
-            "en" => 2,
-            _ => 0,
-        };
-        Self {
-            dirty: false,
-            download_dir: s.download_dir.clone(),
-            connections: s.connections,
-            max_concurrent: s.max_concurrent,
-            speed_limit_kbps: (s.speed_limit_bps / 1024).to_string(),
-            speed_mode_index,
-            duplicate_index,
-            proxy_url: s.proxy_url.clone(),
-            http1_only: s.http1_only,
-            read_timeout_secs: s.read_timeout_secs.to_string(),
-            memory_budget_mb: s.memory_budget_mb.to_string(),
-            start_with_windows: s.start_with_windows,
-            clipboard_watch: s.clipboard_watch,
-            notify_on_complete: s.notify_on_complete,
-            keep_awake: s.keep_awake,
-            apply_server_timestamp: s.apply_server_timestamp,
-            defender_scan_on_complete: s.defender_scan_on_complete,
-            capture_enabled: s.capture_enabled,
-            min_capture_kb: s.min_capture_size_kb.to_string(),
-            hold_to_capture: s.hold_to_capture,
-            allow_incognito_capture: s.allow_incognito_capture,
-            excluded_sites: s.excluded_sites.join(", "),
-            custom_ffmpeg_path: s.custom_ffmpeg_path.clone(),
-            custom_ytdlp_path: s.custom_ytdlp_path.clone(),
-            custom_deno_path: s.custom_deno_path.clone(),
-            post_complete_command: s.post_complete_command.clone(),
-            language_index,
-            user_agent: s.user_agent.clone(),
-            extra_chromium_ids: s.extra_chromium_ids.join(", "),
-            check_updates_on_start: s.check_updates_on_start,
-            confirm_browser_capture: s.confirm_browser_capture,
-        }
-    }
 }
 
 pub struct UiBridge {
@@ -599,6 +553,16 @@ impl UiBridge {
     }
 }
 
+/// What the constructor would otherwise read from the machine.
+struct HostState {
+    system_light: bool,
+    system_animations: bool,
+    browsers_status: Vec<mdm_proto::registration::BrowserRegistrationStatus>,
+    browser_host: Arc<dyn extension_host::BrowserHost>,
+    host_found: bool,
+    has_firefox: bool,
+}
+
 pub struct MdmApp {
     pub manager: Arc<QueueManager>,
     pub bridge: Arc<UiBridge>,
@@ -608,6 +572,9 @@ pub struct MdmApp {
     theme_watcher: Option<platform::ThemeWatcherHandle>,
 
     pub theme_mode: ThemeMode,
+    pub motion_pref: MotionPref,
+    /// Windows "animation effects", read at startup and when chrome is reapplied.
+    system_animations: bool,
     pub accent_preset: AccentPreset,
     pub system_light: bool,
     pub mica_requested: bool,
@@ -626,16 +593,22 @@ pub struct MdmApp {
     pub tools_status: Vec<(String, Option<crate::engine::external::ToolInfo>)>,
     pub host_limits_list: Vec<crate::engine::persist::HostLimitRecord>,
     pub browsers_status: Vec<mdm_proto::registration::BrowserRegistrationStatus>,
-    pub update_status: Option<String>,
-    pub latest_release: Option<crate::updater::ReleaseInfo>,
-    pub app_update_progress: Option<(f32, String)>,
+    update: UpdateModel,
+    update_cancel: crate::updater::CancelToken,
+    update_outcome: Option<crate::updater::UpdateOutcome>,
     pub tool_install_progress: HashMap<String, (f32, String)>,
-    pub extension_action_busy: bool,
+    ext: extension_page::ExtensionPage,
     pub capture_prompt: CapturePromptState,
     capture_kick: bool,
     last_hidden_paint: Option<Instant>,
     pub category_drafts: HashMap<String, CategoryDraft>,
     pub error_banner_target_id: Option<String>,
+    /// The banner's error came from the proxy (HTTP 407).
+    error_banner_is_proxy: bool,
+    /// Last item shown in the inspector, drawn while the panel slides shut.
+    inspector_item: Option<DownloadView>,
+    /// Row that last had keyboard focus.
+    focused_row: Option<String>,
     pub inspector_edit_checksum: String,
     pub inspector_edit_speed_kbps: String,
     /// Download and limit the speed field was last filled from.
@@ -678,8 +651,11 @@ pub struct MdmApp {
     pub schedule_form: ScheduleFormState,
     pub queue_modal: QueueModalState,
     pub category_modal: CategoryModalState,
-    pub settings_tab: usize,
-    pub settings_draft: SettingsDraft,
+    /// The user's saved choice for the download list's side panel.
+    pub sidebar_open: bool,
+    /// Opened by hand while the window is too narrow for the saved choice.
+    sidebar_narrow_open: bool,
+    pub settings_page: settings::SettingsPage,
 
     dropped_urls_checked: bool,
     last_dup_check_at: Option<Instant>,
@@ -701,8 +677,6 @@ impl MdmApp {
         event_rx: mpsc::Receiver<UiEvent>,
         start_hidden: bool,
     ) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
-
         let hwnd_raw = cc
             .window_handle()
             .ok()
@@ -711,19 +685,83 @@ impl MdmApp {
                 _ => None,
             })
             .unwrap_or(0);
+
+        let tx_theme = event_tx.clone();
+        let ctx_theme = cc.egui_ctx.clone();
+        let browser_host: Arc<dyn extension_host::BrowserHost> = Arc::new(extension_host::RealHost);
+        let mut app = Self::from_parts(
+            &cc.egui_ctx,
+            hwnd_raw,
+            manager,
+            bridge,
+            clipboard_enabled,
+            event_tx,
+            event_rx,
+            start_hidden,
+            HostState {
+                system_light: platform::is_apps_light_theme(),
+                system_animations: platform::client_area_animation_enabled(),
+                browsers_status: browser_host.detect(),
+                host_found: browser_host.host_exe().is_some(),
+                has_firefox: browser_host.has_firefox(),
+                browser_host,
+            },
+        );
+        app.read_update_outcome(cc.egui_ctx.clone());
+        app.theme_watcher = Some(platform::spawn_app_theme_watcher(Arc::new(move |is_light| {
+            let _ = tx_theme.send(UiEvent::SystemThemeChanged(is_light));
+            ctx_theme.request_repaint();
+        })));
+        app
+    }
+
+    /// Everything after the native window and context are known. Reads nothing
+    /// from the machine beyond what [`HostState`] hands in, and starts no watcher.
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        ctx: &egui::Context,
+        hwnd_raw: isize,
+        manager: Arc<QueueManager>,
+        bridge: Arc<UiBridge>,
+        clipboard_enabled: Arc<AtomicBool>,
+        event_tx: mpsc::Sender<UiEvent>,
+        event_rx: mpsc::Receiver<UiEvent>,
+        start_hidden: bool,
+        host: HostState,
+    ) -> Self {
+        let HostState {
+            system_light,
+            system_animations,
+            browsers_status,
+            browser_host,
+            host_found,
+            has_firefox,
+        } = host;
+        theme::install_fonts(ctx);
         bridge.hwnd.store(hwnd_raw, Ordering::SeqCst);
-        *bridge.egui_ctx.lock() = Some(cc.egui_ctx.clone());
+        *bridge.egui_ctx.lock() = Some(ctx.clone());
+        // A hello from the extension redraws the window, but only a visible one.
+        let weak = Arc::downgrade(&bridge);
+        manager.extension_link.lock().waker = Some(Arc::new(move || {
+            let Some(bridge) = weak.upgrade().filter(|b| b.is_visible_live()) else {
+                return;
+            };
+            if let Some(ctx) = bridge.egui_ctx.lock().as_ref() {
+                ctx.request_repaint();
+            };
+        }));
 
         let settings = manager.settings.lock().clone();
         let theme_mode = ThemeMode::parse(&settings.theme_mode);
         let accent_preset = AccentPreset::parse(&settings.accent_color);
-        let system_light = platform::is_apps_light_theme();
+        let motion_pref = MotionPref::parse(&settings.ui_motion);
+        motion::set_reduced(ctx, motion_pref.is_reduced(system_animations));
         let mica_requested = settings.mica_enabled;
         let dark = theme_mode.is_dark(system_light);
         let mica_active = platform::apply_win32_window_chrome(hwnd_raw, dark, mica_requested);
         let palette = ThemePalette::build(dark, accent_preset, mica_active);
-        theme::apply_egui_style(&cc.egui_ctx, &palette);
-        let logo_texture = load_logo_texture(&cc.egui_ctx);
+        theme::apply_egui_style(ctx, &palette);
+        let logo_texture = load_logo_texture(ctx);
 
         // Always consume the request: a leftover one would raise the window on the first download.
         let show_requested = bridge.show_requested.swap(false, Ordering::SeqCst);
@@ -734,23 +772,15 @@ impl MdmApp {
             bridge.window_visible.store(true, Ordering::SeqCst);
         }
 
-        let tx_theme = event_tx.clone();
-        let ctx_theme = cc.egui_ctx.clone();
-        let theme_watcher = platform::spawn_app_theme_watcher(Arc::new(move |is_light| {
-            let _ = tx_theme.send(UiEvent::SystemThemeChanged(is_light));
-            ctx_theme.request_repaint();
-        }));
-
         let speed_limit_index = format::speed_limit_index_for_bps(settings.speed_limit_bps);
         let lang = crate::i18n::resolve_lang(&settings.language);
-        let draft = SettingsDraft::from_settings(&settings);
+        let settings_page = settings::SettingsPage::new(&settings);
         let snapshot = manager.snapshot().unwrap_or_default();
         let queues = manager.list_queues().unwrap_or_default();
         let categories = manager.list_categories().unwrap_or_default();
         let schedules = manager.list_schedules().unwrap_or_default();
         let mut taskbar = platform::TaskbarProgress::new();
         taskbar.set_hwnd(hwnd_raw);
-        let browsers_status = mdm_proto::registration::detect_browsers_and_status(&crate::manifest_dir());
         let host_limits_list = manager.list_host_limits().unwrap_or_default();
         let ws = serde_json::from_str::<serde_json::Value>(&settings.window_state_json).ok();
         let init_inspector_open = ws
@@ -769,7 +799,14 @@ impl MdmApp {
             .and_then(|v| v.as_u64())
             .and_then(|i| SortCol::ALL.get(i as usize).copied())
             .unwrap_or(SortCol::Created);
+        let init_sidebar_open = ws
+            .as_ref()
+            .and_then(|v| v.get("sidebarOpen"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let init_ws_json = settings.window_state_json.clone();
+        let mut init_update = UpdateModel::default();
+        init_update.last_checked = Some(settings.update_last_check).filter(|&at| at > 0);
 
         Self {
             manager,
@@ -777,8 +814,10 @@ impl MdmApp {
             clipboard_enabled,
             event_rx,
             event_tx,
-            theme_watcher: Some(theme_watcher),
+            theme_watcher: None,
             theme_mode,
+            motion_pref,
+            system_animations,
             accent_preset,
             system_light,
             mica_requested,
@@ -797,16 +836,19 @@ impl MdmApp {
             tools_status: Vec::new(),
             host_limits_list,
             browsers_status,
-            update_status: None,
-            latest_release: None,
-            app_update_progress: None,
+            update: init_update,
+            update_cancel: Default::default(),
+            update_outcome: None,
             tool_install_progress: HashMap::new(),
-            extension_action_busy: false,
+            ext: extension_page::ExtensionPage::new(browser_host, host_found, has_firefox),
             capture_prompt: CapturePromptState::default(),
             capture_kick: false,
             last_hidden_paint: None,
             category_drafts: HashMap::new(),
             error_banner_target_id: None,
+            error_banner_is_proxy: false,
+            inspector_item: None,
+            focused_row: None,
             inspector_edit_checksum: String::new(),
             inspector_edit_speed_kbps: String::new(),
             inspector_speed_source: None,
@@ -843,8 +885,9 @@ impl MdmApp {
             schedule_form: ScheduleFormState::default(),
             queue_modal: QueueModalState::default(),
             category_modal: CategoryModalState::default(),
-            settings_tab: 0,
-            settings_draft: draft,
+            sidebar_open: init_sidebar_open,
+            sidebar_narrow_open: false,
+            settings_page,
             dropped_urls_checked: false,
             last_dup_check_at: None,
             dup_check_pending: false,
@@ -852,6 +895,21 @@ impl MdmApp {
             last_window_state_json: init_ws_json,
             last_window_state_save: Instant::now(),
             window_state_restored: false,
+        }
+    }
+
+    /// Opens a page and prepares the data it shows.
+    pub fn navigate_to(&mut self, nav: NavSection) {
+        self.flush_setting_edits();
+        self.nav = nav;
+        match self.nav {
+            NavSection::Downloads => self.focus_downloads(),
+            NavSection::Scheduler => self.reload_management_lists(),
+            NavSection::Settings | NavSection::Extension | NavSection::Updates => {
+                self.settings_page.autostart = self.ext.host.autostart_enabled();
+                self.refresh_diagnostics_async();
+            }
+            NavSection::Queue(_) | NavSection::Category(_) => {}
         }
     }
 
@@ -903,12 +961,15 @@ impl MdmApp {
     pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.wrapping_add(1);
-        self.toasts.push(ToastItem {
-            id,
-            text: text.into(),
-            kind,
-            created_at: Instant::now(),
-        });
+        let text = text.into();
+        // A repeat of the latest message renews it instead of stacking.
+        if let Some(last) = self.toasts.last_mut() {
+            if last.kind == kind && last.text == text {
+                last.renew();
+                return;
+            }
+        }
+        self.toasts.push(ToastItem::new(id, kind, text));
         if self.toasts.len() > 6 {
             self.toasts.remove(0);
         }
@@ -916,42 +977,14 @@ impl MdmApp {
 
     pub fn set_error_banner_for(&mut self, target_id: Option<String>, message: &str) {
         self.error_banner_target_id = target_id;
+        self.error_banner_is_proxy = row_error::is_proxy_auth(message);
         self.error_banner = Some(crate::engine::errors::describe_error_text_lang(message, self.lang));
     }
 
     pub fn execute_error_banner_action(&mut self, action: ErrorAction) {
         let target = self.error_banner_target_id.take().or_else(|| self.selected_id.clone());
         self.error_banner = None;
-        match action {
-            ErrorAction::Retry => {
-                if let Some(id) = target {
-                    self.perform_row_action(&id, RowAction::Retry);
-                }
-            }
-            ErrorAction::RefreshLink => {
-                if let Some(id) = target {
-                    self.perform_row_action(&id, RowAction::Refresh);
-                }
-            }
-            ErrorAction::EditAuth => {
-                if let Some(id) = target {
-                    self.auth_modal = Some((id, String::new(), String::new(), false));
-                }
-            }
-            ErrorAction::OpenSettings | ErrorAction::CheckDisk => {
-                self.nav = NavSection::Settings;
-                self.sync_settings_draft();
-            }
-            ErrorAction::OpenInBrowser => {
-                if let Some(url) = target
-                    .and_then(|id| self.snapshot.iter().find(|d| d.id == id))
-                    .map(|d| d.url.clone())
-                {
-                    platform::open_http_url(&url);
-                }
-            }
-            ErrorAction::None => {}
-        }
+        self.run_error_action(target.as_deref(), action, self.error_banner_is_proxy);
     }
 
     pub fn refresh_diagnostics_async(&self) {
@@ -970,38 +1003,104 @@ impl MdmApp {
             let _ = tx2.send(UiEvent::HostLimitsReady(limits));
         });
         let tx3 = self.event_tx.clone();
+        let host = self.ext.host.clone();
         self.manager.clone().spawn(async move {
-            let b = tokio::task::spawn_blocking(|| {
-                mdm_proto::registration::detect_browsers_and_status(&crate::manifest_dir())
+            let seen = tokio::task::spawn_blocking(move || {
+                (host.detect(), host.host_exe().is_some())
             })
-            .await
-            .unwrap_or_default();
-            let _ = tx3.send(UiEvent::BrowsersReady(b));
+            .await;
+            if let Ok((list, host_found)) = seen {
+                let _ = tx3.send(UiEvent::BrowsersReady(list, host_found));
+            }
+        });
+    }
+
+    /// Runs `future` on the runtime and hands its event to the UI.
+    fn spawn_event(&self, future: impl std::future::Future<Output = UiEvent> + Send + 'static) {
+        let tx = self.event_tx.clone();
+        let ctx = self.bridge.egui_ctx.lock().clone();
+        self.manager.clone().spawn(async move {
+            let _ = tx.send(future.await);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// [`Self::spawn_event`] for work that blocks.
+    fn spawn_blocking_event(&self, work: impl FnOnce() -> UiEvent + Send + 'static) {
+        let tx = self.event_tx.clone();
+        let ctx = self.bridge.egui_ctx.lock().clone();
+        self.manager.clone().spawn(async move {
+            if let Ok(event) = tokio::task::spawn_blocking(work).await {
+                let _ = tx.send(event);
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            }
         });
     }
 
     pub fn check_for_updates_async(&mut self) {
-        self.update_status = Some(crate::i18n::t(self.lang, "Kontrol ediliyor…", "Checking…").into());
+        if !self.update.apply(UpdateEvent::CheckStarted) {
+            return;
+        }
+        let job = self.update.check_job;
+        let now = chrono::Utc::now().timestamp();
+        self.save_instant_settings(|s| s.update_last_attempt = now);
         let tx = self.event_tx.clone();
         let proxy_url = self.manager.resolve_settings_proxy();
         let ctx_opt = self.bridge.egui_ctx.lock().clone();
         self.manager.clone().spawn(async move {
             let res = crate::updater::fetch_latest_release(&proxy_url).await.map(Box::new);
-            let _ = tx.send(UiEvent::UpdateCheckResult(res));
+            let _ = tx.send(UiEvent::UpdateCheckResult(job, res));
             if let Some(ctx) = ctx_opt {
                 ctx.request_repaint();
             }
         });
     }
 
-    pub fn start_app_update_async(&mut self) {
-        let Some(release) = self.latest_release.clone() else {
-            return;
-        };
-        if self.app_update_progress.is_some() {
+    /// The startup and daily checks. Called while drawing; never wakes the app.
+    fn run_automatic_update_check(&mut self) {
+        let first = !self.startup_update_checked;
+        self.startup_update_checked = true;
+        // A running job and a shown error are left alone.
+        if !matches!(
+            self.update.state,
+            UpdateState::Idle | UpdateState::UpToDate | UpdateState::Available
+        ) {
             return;
         }
-        self.app_update_progress = Some((0.02, crate::i18n::t(self.lang, "Hazırlanıyor…", "Preparing…").into()));
+        let due = {
+            let s = self.manager.settings.lock();
+            match s.update_check_mode.as_str() {
+                "startup" => first,
+                "daily" => {
+                    self.bridge.is_visible_live()
+                        && update_state::daily_check_due(
+                            s.update_last_check,
+                            s.update_last_attempt,
+                            chrono::Utc::now().timestamp(),
+                        )
+                }
+                _ => false,
+            }
+        };
+        if due {
+            self.check_for_updates_async();
+        }
+    }
+
+    pub fn start_app_update_async(&mut self) {
+        if !self.update.apply(UpdateEvent::DownloadStarted) {
+            return;
+        }
+        let Some(release) = self.update.release.clone() else {
+            return;
+        };
+        let job = self.update.download_job;
+        let cancel = crate::updater::CancelToken::default();
+        self.update_cancel = cancel.clone();
         let tx = self.event_tx.clone();
         let proxy_url = self.manager.resolve_settings_proxy();
         let is_portable = mdm_proto::portable::is_portable();
@@ -1013,76 +1112,71 @@ impl MdmApp {
                 &release,
                 is_portable,
                 &proxy_url,
-                move |pct, label| {
-                    let _ = tx_p.send(UiEvent::AppUpdateProgress(pct, label));
+                &cancel,
+                move |progress| {
+                    let _ = tx_p.send(UiEvent::AppUpdateProgress(job, progress));
                     if let Some(ref ctx) = ctx_p {
                         ctx.request_repaint();
                     }
                 },
             )
             .await;
-            let _ = tx.send(UiEvent::AppUpdateReady(res));
+            let _ = tx.send(UiEvent::AppUpdateReady(job, res));
             if let Some(ctx) = ctx_opt {
                 ctx.request_repaint();
             }
         });
     }
 
-    pub fn install_firefox_ext_async(&mut self) {
-        if self.extension_action_busy {
-            return;
-        }
-        self.extension_action_busy = true;
-        self.register_native_host_now();
-        let release = self.latest_release.clone();
-        let proxy_url = self.manager.resolve_settings_proxy();
-        let tx = self.event_tx.clone();
-        let lang = self.lang;
-        let ctx_opt = self.bridge.egui_ctx.lock().clone();
-        self.manager.clone().spawn(async move {
-            let res = match crate::updater::prepare_firefox_xpi(release.as_ref(), &proxy_url).await {
-                Ok(xpi) => crate::updater::launch_xpi_in_firefox(&xpi).map(|()| {
-                    crate::i18n::t(
-                        lang,
-                        "Firefox eklenti kurulum/güncelleme penceresi açıldı.",
-                        "Firefox extension install/update dialog opened.",
-                    )
-                    .to_string()
-                }),
-                Err(e) => Err(e),
-            };
-            let _ = tx.send(UiEvent::ExtensionActionDone(res));
-            if let Some(ctx) = ctx_opt {
-                ctx.request_repaint();
-            }
-        });
+    fn cancel_app_update(&mut self) {
+        self.update_cancel.cancel();
+        self.update.apply(UpdateEvent::CancelRequested);
     }
 
-    pub fn install_chromium_ext_async(&mut self) {
-        if self.extension_action_busy {
+    /// Hands over to the swap script and quits the normal way.
+    fn restart_to_update(&mut self, ctx: &egui::Context) {
+        let UpdateState::ReadyToRestart(staged) = &self.update.state else {
             return;
+        };
+        match crate::updater::launch_staged_update_script(staged) {
+            Ok(()) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.update.apply(UpdateEvent::RestartFailed(err));
+            }
         }
-        self.extension_action_busy = true;
-        self.register_native_host_now();
-        let release = self.latest_release.clone();
-        let proxy_url = self.manager.resolve_settings_proxy();
-        let tx = self.event_tx.clone();
-        let lang = self.lang;
-        let ctx_opt = self.bridge.egui_ctx.lock().clone();
-        self.manager.clone().spawn(async move {
-            let res = match crate::updater::prepare_chromium_extension_dir(release.as_ref(), &proxy_url).await {
-                Ok(dir) => {
-                    platform::open_path(&dir.to_string_lossy());
-                    Ok(if lang.is_en() {
-                        format!("Chromium extension updated in {}. Reload it on chrome://extensions.", dir.display())
-                    } else {
-                        format!("Chromium eklentisi {} konumunda güncellendi. Tarayıcıda chrome://extensions üzerinden Yenile veya Paketsiz Yükle seçin.", dir.display())
-                    })
+    }
+
+    /// Repeats the step that failed.
+    fn retry_update(&mut self, ctx: &egui::Context) {
+        let UpdateState::Failed { stage, .. } = &self.update.state else {
+            return;
+        };
+        match stage {
+            FailStage::Check => self.check_for_updates_async(),
+            FailStage::Download | FailStage::Verify => self.start_app_update_async(),
+            FailStage::Restart => {
+                if self.update.apply(UpdateEvent::RestartRetried) {
+                    self.restart_to_update(ctx);
                 }
-                Err(e) => Err(e),
-            };
-            let _ = tx.send(UiEvent::ExtensionActionDone(res));
-            if let Some(ctx) = ctx_opt {
+            }
+        }
+    }
+
+    /// Reads the restart script's result off the UI thread.
+    fn read_update_outcome(&self, ctx: egui::Context) {
+        let tx = self.event_tx.clone();
+        self.manager.clone().spawn(async move {
+            let read = tokio::task::spawn_blocking(|| {
+                crate::updater::take_update_result(
+                    &crate::data_dir().join("updates"),
+                    env!("CARGO_PKG_VERSION"),
+                )
+            });
+            if let Ok(Some(outcome)) = read.await {
+                let _ = tx.send(UiEvent::UpdateOutcomeRead(outcome));
                 ctx.request_repaint();
             }
         });
@@ -1365,7 +1459,6 @@ impl MdmApp {
             return;
         };
         if item.dont_ask_again {
-            self.settings_draft.confirm_browser_capture = false;
             self.save_instant_settings(|s| s.confirm_browser_capture = false);
         }
         let mut req = item.request;
@@ -1544,60 +1637,13 @@ impl MdmApp {
         });
     }
 
-    pub fn register_native_host_now(&mut self) {
-        let mdir = crate::manifest_dir();
-        if let Some(host_exe) = crate::find_sibling_native_host() {
-            let extra = self.manager.settings.lock().extra_chromium_ids.clone();
-            match mdm_proto::registration::ensure_registered_with_ids(&host_exe, &mdir, &extra) {
-                Ok(()) => {
-                    self.push_toast(
-                        ToastKind::Success,
-                        crate::i18n::t(
-                            self.lang,
-                            "Tarayıcı bağlantısı (Native Host) kaydedildi.",
-                            "Browser native host registered.",
-                        ),
-                    );
-                }
-                Err(e) => self.push_toast(ToastKind::Error, e.to_string()),
-            }
-        } else {
-            self.push_toast(
-                ToastKind::Error,
-                crate::i18n::t(
-                    self.lang,
-                    "mdm-native-host.exe aynı klasörde bulunamadı.",
-                    "mdm-native-host.exe not found next to app.",
-                ),
-            );
-        }
-        self.browsers_status = mdm_proto::registration::detect_browsers_and_status(&mdir);
-    }
-
-    pub fn unregister_native_host_now(&mut self) {
-        let mdir = crate::manifest_dir();
-        let legacy = crate::legacy_manifest_dir();
-        match mdm_proto::registration::unregister_with_legacy(&mdir, &[&legacy]) {
-            Ok(()) => {
-                self.push_toast(
-                    ToastKind::Info,
-                    crate::i18n::t(
-                        self.lang,
-                        "Tarayıcı kayıtları ve manifest izleri temizlendi.",
-                        "Browser host keys and manifests removed.",
-                    ),
-                );
-            }
-            Err(e) => self.push_toast(ToastKind::Error, e.to_string()),
-        }
-        self.browsers_status = mdm_proto::registration::detect_browsers_and_status(&mdir);
-    }
-
     pub fn apply_palette(&mut self, ctx: &egui::Context) {
         let dark = self.theme_mode.is_dark(self.system_light);
         let hwnd = self.bridge.hwnd.load(Ordering::SeqCst);
         self.mica_active = platform::apply_win32_window_chrome(hwnd, dark, self.mica_requested);
         self.palette = ThemePalette::build(dark, self.accent_preset, self.mica_active);
+        self.system_animations = platform::client_area_animation_enabled();
+        motion::set_reduced(ctx, self.motion_pref.is_reduced(self.system_animations));
         theme::apply_egui_style(ctx, &self.palette);
         ctx.request_repaint();
     }
@@ -1613,6 +1659,12 @@ impl MdmApp {
         self.save_instant_settings(move |s| s.theme_mode = mode_str);
     }
 
+    pub fn set_motion_pref(&mut self, pref: MotionPref) {
+        self.motion_pref = pref;
+        self.needs_chrome_apply = true;
+        self.save_instant_settings(move |s| s.ui_motion = pref.as_str().to_string());
+    }
+
     pub fn set_accent_preset(&mut self, preset: AccentPreset) {
         self.accent_preset = preset;
         self.needs_chrome_apply = true;
@@ -1626,141 +1678,10 @@ impl MdmApp {
         self.save_instant_settings(move |s| s.mica_enabled = enabled);
     }
 
+    /// [`Self::try_save_settings`] with the failure shown as a toast.
     pub fn save_instant_settings(&mut self, mutator: impl FnOnce(&mut Settings)) {
-        let mut next = self.manager.settings.lock().clone();
-        mutator(&mut next);
-        if let Err(err) = self.manager.update_settings(next) {
-            self.push_toast(ToastKind::Error, err.to_string());
-        }
-    }
-
-    pub fn sync_settings_draft(&mut self) {
-        let s = self.manager.settings.lock().clone();
-        self.settings_draft = SettingsDraft::from_settings(&s);
-        self.settings_draft.start_with_windows = platform::is_autostart_enabled();
-    }
-
-    pub fn save_settings_draft(&mut self) {
-        if let Err(err) = validate_download_dir(&self.settings_draft.download_dir, self.lang) {
+        if let Err(err) = self.try_save_settings(mutator) {
             self.push_toast(ToastKind::Error, err);
-            return;
-        }
-        let speed_kbps = self
-            .settings_draft
-            .speed_limit_kbps
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0);
-        let speed_limit_bps = speed_kbps.saturating_mul(1024);
-        let speed_limit_mode = match self.settings_draft.speed_mode_index {
-            1 => "always",
-            2 => "when_busy",
-            _ => "off",
-        }
-        .to_string();
-        let duplicate_strategy = match self.settings_draft.duplicate_index {
-            1 => "overwrite",
-            2 => "skip",
-            _ => "rename",
-        }
-        .to_string();
-        let read_timeout_secs = self
-            .settings_draft
-            .read_timeout_secs
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(30)
-            .clamp(5, 600);
-        let memory_budget_mb = self
-            .settings_draft
-            .memory_budget_mb
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(64)
-            .clamp(4, 256);
-        let min_capture_size_kb = self
-            .settings_draft
-            .min_capture_kb
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0);
-        let excluded_sites: Vec<String> = self
-            .settings_draft
-            .excluded_sites
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-
-        let next = Settings {
-            download_dir: self.settings_draft.download_dir.trim().to_string(),
-            connections: self.settings_draft.connections.clamp(1, 16),
-            max_concurrent: self.settings_draft.max_concurrent.clamp(1, 8),
-            start_with_windows: self.settings_draft.start_with_windows,
-            clipboard_watch: self.settings_draft.clipboard_watch,
-            notify_on_complete: self.settings_draft.notify_on_complete,
-            speed_limit_bps,
-            speed_limit_mode,
-            proxy_url: self.settings_draft.proxy_url.trim().to_string(),
-            http1_only: self.settings_draft.http1_only,
-            read_timeout_secs,
-            memory_budget_mb,
-            min_capture_size_kb,
-            capture_enabled: self.settings_draft.capture_enabled,
-            hold_to_capture: self.settings_draft.hold_to_capture,
-            allow_incognito_capture: self.settings_draft.allow_incognito_capture,
-            excluded_sites,
-            keep_awake: self.settings_draft.keep_awake,
-            apply_server_timestamp: self.settings_draft.apply_server_timestamp,
-            defender_scan_on_complete: self.settings_draft.defender_scan_on_complete,
-            duplicate_strategy,
-            custom_ffmpeg_path: self.settings_draft.custom_ffmpeg_path.trim().to_string(),
-            custom_ytdlp_path: self.settings_draft.custom_ytdlp_path.trim().to_string(),
-            custom_deno_path: self.settings_draft.custom_deno_path.trim().to_string(),
-            post_complete_command: self.settings_draft.post_complete_command.trim().to_string(),
-            theme_mode: self.theme_mode.as_str().to_string(),
-            accent_color: self.accent_preset.as_str().to_string(),
-            mica_enabled: self.mica_requested,
-            language: match self.settings_draft.language_index {
-                1 => "tr".into(),
-                2 => "en".into(),
-                _ => "system".into(),
-            },
-            user_agent: self.settings_draft.user_agent.trim().to_string(),
-            extra_chromium_ids: self
-                .settings_draft
-                .extra_chromium_ids
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| mdm_proto::is_valid_chromium_id(s))
-                .collect(),
-            check_updates_on_start: self.settings_draft.check_updates_on_start,
-            confirm_browser_capture: self.settings_draft.confirm_browser_capture,
-            window_state_json: self.manager.settings.lock().window_state_json.clone(),
-        };
-
-        if !mdm_proto::portable::is_portable() {
-            platform::apply_autostart(next.start_with_windows);
-        }
-        self.clipboard_enabled
-            .store(next.clipboard_watch, Ordering::SeqCst);
-
-        let old_ids = self.manager.settings.lock().extra_chromium_ids.clone();
-        match self.manager.update_settings(next) {
-            Ok(saved) => {
-                if saved.extra_chromium_ids != old_ids {
-                    renew_browser_manifest(saved.extra_chromium_ids.clone());
-                }
-                self.lang = crate::i18n::resolve_lang(&saved.language);
-                self.speed_limit_index = format::speed_limit_index_for_bps(saved.speed_limit_bps);
-                self.settings_draft = SettingsDraft::from_settings(&saved);
-                self.push_toast(
-                    ToastKind::Success,
-                    crate::i18n::t(self.lang, "Ayarlar kaydedildi.", "Settings saved."),
-                );
-            }
-            Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
         }
     }
 
@@ -1770,8 +1691,6 @@ impl MdmApp {
         let mode = if bps > 0 { "always" } else { "off" };
         match self.manager.set_global_speed_limit(bps, mode) {
             Ok(()) => {
-                self.settings_draft.speed_limit_kbps = (bps / 1024).to_string();
-                self.settings_draft.speed_mode_index = if bps > 0 { 1 } else { 0 };
                 let lbl = format::speed_limit_label_lang(self.speed_limit_index, self.lang);
                 self.push_toast(
                     ToastKind::Info,
@@ -2913,8 +2832,10 @@ impl MdmApp {
                     self.clipboard_suggestion = Some(url);
                 }
                 UiEvent::PickedDownloadDir(dir) => {
-                    self.settings_draft.download_dir = dir;
-                    self.settings_draft.dirty = true;
+                    self.set_setting_text(settings_model::Field::DownloadDir, dir);
+                }
+                UiEvent::DownloadDirChecked { job, dir, result } => {
+                    self.download_dir_checked(job, &dir, result);
                 }
                 UiEvent::PickedNewDestDir(dir) => {
                     self.new_dialog.dest_dir = dir;
@@ -3011,16 +2932,13 @@ impl MdmApp {
                     }
                 }
                 UiEvent::PickedFfmpegPath(path) => {
-                    self.settings_draft.custom_ffmpeg_path = path;
-                    self.settings_draft.dirty = true;
+                    self.set_setting_text(settings_model::Field::Ffmpeg, path);
                 }
                 UiEvent::PickedYtdlpPath(path) => {
-                    self.settings_draft.custom_ytdlp_path = path;
-                    self.settings_draft.dirty = true;
+                    self.set_setting_text(settings_model::Field::Ytdlp, path);
                 }
                 UiEvent::PickedDenoPath(path) => {
-                    self.settings_draft.custom_deno_path = path;
-                    self.settings_draft.dirty = true;
+                    self.set_setting_text(settings_model::Field::Deno, path);
                 }
                 UiEvent::DuplicateWarning(msg) => {
                     self.new_dialog.duplicate_warning = msg;
@@ -3032,6 +2950,9 @@ impl MdmApp {
                     }
                 }
                 UiEvent::RefreshNeeded => {
+                    // An import replaces the settings under the window.
+                    let settings = self.manager.settings.lock().clone();
+                    self.apply_settings_to_ui(&settings);
                     // A progress-window action while hidden must not read the whole list.
                     if self.capture_prompt.windows.is_empty() || self.bridge.is_visible_live() {
                         self.refresh_snapshot_now();
@@ -3053,45 +2974,35 @@ impl MdmApp {
                 }
                 UiEvent::ToolsStatusReady(list) => self.tools_status = list,
                 UiEvent::HostLimitsReady(list) => self.host_limits_list = list,
-                UiEvent::BrowsersReady(list) => self.browsers_status = list,
-                UiEvent::UpdateCheckResult(res) => match res {
-                    Ok(info) => {
-                        let is_newer = info.is_newer_than_current();
-                        self.update_status = Some(if !is_newer {
-                            crate::i18n::t(self.lang, "Güncel sürümü kullanıyorsunuz.", "You are up to date.").into()
-                        } else if self.lang.is_en() {
-                            format!("New release available: {}", info.tag)
-                        } else {
-                            format!("Yeni sürüm mevcut: {}", info.tag)
-                        });
-                        self.latest_release = Some(*info);
-                    }
-                    Err(err) => {
-                        self.update_status = Some(if self.lang.is_en() {
-                            format!("Check failed: {err}")
-                        } else {
-                            format!("Kontrol başarısız: {err}")
-                        });
-                    }
-                },
-                UiEvent::AppUpdateProgress(pct, label) => {
-                    self.app_update_progress = Some((pct, label));
+                UiEvent::BrowsersReady(list, host_found) => {
+                    self.browsers_status = list;
+                    self.ext.host_found = host_found;
                 }
-                UiEvent::AppUpdateReady(res) => {
-                    self.app_update_progress = None;
-                    match res {
-                        Ok(staged) => {
-                            if let Err(err) = crate::updater::launch_staged_update_script(&staged) {
-                                self.push_toast(ToastKind::Error, err);
-                            } else {
-                                self.quitting = true;
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-                        }
-                        Err(err) => {
-                            self.push_toast(ToastKind::Error, err);
-                        }
+                UiEvent::UpdateCheckResult(job, result) => {
+                    let now = chrono::Utc::now().timestamp();
+                    let ok = result.is_ok();
+                    if self
+                        .update
+                        .apply(UpdateEvent::CheckFinished { job, result, now })
+                        && ok
+                    {
+                        self.save_instant_settings(|s| s.update_last_check = now);
                     }
+                }
+                UiEvent::AppUpdateProgress(job, progress) => {
+                    self.update.apply(UpdateEvent::Progress { job, progress });
+                }
+                UiEvent::AppUpdateReady(job, result) => {
+                    self.update.apply(UpdateEvent::Staged { job, result });
+                }
+                UiEvent::UpdateOutcomeRead(outcome) => {
+                    let (kind, text) = updates::outcome_message(&outcome, self.lang);
+                    let toast = match kind {
+                        widgets::BannerKind::Success => ToastKind::Success,
+                        _ => ToastKind::Error,
+                    };
+                    self.push_toast(toast, text);
+                    self.update_outcome = Some(outcome);
                 }
                 UiEvent::ToolInstallProgress {
                     tool,
@@ -3172,13 +3083,30 @@ impl MdmApp {
                         Err(err) => self.push_toast(ToastKind::Error, err),
                     }
                 }
-                UiEvent::ExtensionActionDone(res) => {
-                    self.extension_action_busy = false;
-                    match res {
-                        Ok(msg) => self.push_toast(ToastKind::Success, msg),
-                        Err(err) => self.push_toast(ToastKind::Error, err),
+                UiEvent::ExtensionPrepared { prepared, browsers } => {
+                    self.ext.preparing = false;
+                    self.ext.prepared = Some(prepared);
+                    if let Some(browsers) = browsers {
+                        self.browsers_status = browsers;
                     }
-                    self.refresh_diagnostics_async();
+                }
+                UiEvent::ExtensionRepaired { report, browsers } => {
+                    self.ext.busy = false;
+                    self.ext.host_found = !report
+                        .items
+                        .contains(&(extension_host::Item::HostFile, extension_host::Outcome::Broken));
+                    self.ext.report = Some(report);
+                    self.browsers_status = browsers;
+                }
+                UiEvent::ExtensionRemoved { result, browsers } => {
+                    self.ext.busy = false;
+                    self.ext.removed = Some(result);
+                    self.browsers_status = browsers;
+                }
+                UiEvent::ExtensionOpened(result) => {
+                    if let Err(err) = result {
+                        self.push_toast(ToastKind::Error, err);
+                    }
                 }
                 UiEvent::MediaInspected(info) => {
                     self.media_picker = Some(info);
@@ -3189,7 +3117,15 @@ impl MdmApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let modal_open = self.any_modal_open();
-        let typing = ctx.egui_wants_keyboard_input();
+        // A focused list row is not text entry: the list shortcuts stay available.
+        let focused = ctx.memory(|m| m.focused());
+        let row_focused = self
+            .focused_row
+            .clone()
+            .filter(|id| focused == Some(downloads::row_id(id)));
+        let typing = ctx.egui_wants_keyboard_input() && row_focused.is_none();
+        // Enter/Space on a focused row that is not selected only selects it.
+        let selecting = row_focused.is_some() && row_focused != self.selected_id;
 
         let (ctrl_f, ctrl_n, ctrl_a, pasted, ctrl_c, ctrl_comma, esc, del, space, enter, up, down) =
             ctx.input(|i| {
@@ -3215,11 +3151,7 @@ impl MdmApp {
             });
 
         if ctrl_comma && !modal_open {
-            self.nav = NavSection::Settings;
-            if !self.settings_draft.dirty {
-                self.sync_settings_draft();
-            }
-            self.refresh_diagnostics_async();
+            self.navigate_to(NavSection::Settings);
         }
         if ctrl_c && !modal_open && !typing {
             if let Some(item) = self.selected_item() {
@@ -3239,6 +3171,10 @@ impl MdmApp {
                     (None, _) => 0,
                 };
                 let next_id = visible[next_idx].id.clone();
+                if row_focused.is_some() {
+                    ctx.memory_mut(|m| m.request_focus(downloads::row_id(&next_id)));
+                    self.focused_row = Some(next_id.clone());
+                }
                 self.selected_id = Some(next_id.clone());
                 self.selected_ids.clear();
                 self.selected_ids.insert(next_id);
@@ -3246,8 +3182,8 @@ impl MdmApp {
         }
 
         if ctrl_f && !modal_open {
-            if matches!(self.nav, NavSection::Settings | NavSection::Scheduler) {
-                self.nav = NavSection::Downloads;
+            if !self.nav.is_download_list() {
+                self.navigate_to(NavSection::Downloads);
             }
             self.request_search_focus = true;
         }
@@ -3280,7 +3216,7 @@ impl MdmApp {
                 self.perform_row_action(&id, RowAction::Remove);
             }
         }
-        if space {
+        if space && !selecting {
             if let Some(item) = self.selected_item() {
                 if matches!(item.status.as_str(), "downloading" | "queued") {
                     self.perform_row_action(&item.id, RowAction::Pause);
@@ -3289,7 +3225,7 @@ impl MdmApp {
                 }
             }
         }
-        if enter {
+        if enter && !selecting {
             if let Some(item) = self.selected_item() {
                 if item.status == "completed" {
                     self.perform_row_action(&item.id, RowAction::Open);
@@ -3377,6 +3313,7 @@ impl MdmApp {
             "h": size.y.round(),
             "maximized": maximized,
             "inspectorOpen": self.inspector_open,
+            "sidebarOpen": self.sidebar_open,
             "sortCol": sort_idx,
             "sortAsc": self.sort_asc,
         })
@@ -3420,23 +3357,6 @@ impl MdmApp {
 
 /// Browsers and the native host both read the allowed extension IDs from the manifest, so a
 /// changed list is written there at once. Does nothing while the host is not registered.
-fn renew_browser_manifest(extra_ids: Vec<String>) {
-    std::thread::spawn(move || {
-        let dir = crate::manifest_dir();
-        if !mdm_proto::registration::chromium_manifest_path(&dir).is_file() {
-            return;
-        }
-        let Some(host) = crate::find_sibling_native_host() else {
-            return;
-        };
-        if let Err(err) =
-            mdm_proto::registration::ensure_registered_with_ids(&host, &dir, &extra_ids)
-        {
-            platform::log_warn("native-host", format!("manifest not renewed: {err}"));
-        }
-    });
-}
-
 impl eframe::App for MdmApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if self.mica_active {
@@ -3449,6 +3369,7 @@ impl eframe::App for MdmApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.bridge.force_quit.load(Ordering::SeqCst) {
             self.quitting = true;
+            self.flush_setting_edits();
             self.maybe_save_window_state(ctx, true);
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -3456,6 +3377,7 @@ impl eframe::App for MdmApp {
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.quitting {
+            self.flush_setting_edits();
             self.maybe_save_window_state(ctx, true);
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.bridge.hide_window();
@@ -3480,6 +3402,14 @@ impl eframe::App for MdmApp {
 
         self.drain_events(ctx);
 
+        // Hidden or left the page: no box will report that it lost focus.
+        if !self.settings_page.edits.is_empty()
+            && (!self.bridge.is_visible_live()
+                || !matches!(self.nav, NavSection::Settings | NavSection::Extension))
+        {
+            self.flush_setting_edits();
+        }
+
         if self.needs_chrome_apply {
             self.needs_chrome_apply = false;
             self.apply_palette(ctx);
@@ -3498,12 +3428,7 @@ impl eframe::App for MdmApp {
         let ctx = ui.ctx().clone();
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mdm_lang_en"), self.lang.is_en()));
 
-        if !self.startup_update_checked {
-            self.startup_update_checked = true;
-            if self.manager.settings.lock().check_updates_on_start {
-                self.check_for_updates_async();
-            }
-        }
+        self.run_automatic_update_check();
 
         if !self.bridge.is_visible_live() {
             // Progress windows first: a prompt accepted below becomes one next pass.
@@ -3514,6 +3439,23 @@ impl eframe::App for MdmApp {
             return;
         }
 
+        self.draw_main(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(watcher) = self.theme_watcher.take() {
+            watcher.stop();
+        }
+        if let Some(tray) = self.bridge.tray.lock().take() {
+            tray.stop();
+        }
+    }
+}
+
+impl MdmApp {
+    /// The visible main window: titlebar, panels, pages, modals and toasts.
+    fn draw_main(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         self.restore_window_state_once(&ctx);
         self.run_due_duplicate_check();
         self.handle_shortcuts(&ctx);
@@ -3573,28 +3515,36 @@ impl eframe::App for MdmApp {
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         widgets::handle_frameless_resize(&ctx, is_maximized);
 
-        // Left sidebar (seamless to top edge)
-        sidebar::show_sidebar(ui, self);
-
-        // Right inspector drawer (only when open & row selected on list views)
-        let on_list_view = matches!(
-            self.nav,
-            NavSection::Downloads | NavSection::Queue(_) | NavSection::Category(_)
-        );
-        if on_list_view && self.inspector_open {
-            if let Some(item) = self.selected_item() {
-                inspector::show_inspector(ui, self, &item);
-            }
+        // Icon rail on every page; the side panel only beside the download list.
+        let on_list_view = self.nav.is_download_list();
+        let narrow = ctx.content_rect().width() < sidebar::AUTO_HIDE_WIDTH;
+        if !narrow {
+            self.sidebar_narrow_open = false;
+        }
+        rail::show_rail(ui, self);
+        let sidebar_visible = if narrow {
+            self.sidebar_narrow_open
+        } else {
+            self.sidebar_open
+        };
+        // A rail click above changes pages; the panel follows on the same frame.
+        if self.nav.is_download_list() {
+            sidebar::show_sidebar(ui, self, sidebar_visible);
         }
 
-        // Main central workspace with integrated frameless titlebar
+        // The titlebar comes before the inspector, so the window buttons stay in
+        // the top-right corner and the inspector opens under them.
         let p = self.palette;
         let mut req_minimize = false;
         let mut req_close_to_tray = false;
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.canvas))
+        egui::Panel::top("mdm_titlebar")
+            .exact_size(32.0)
+            .resizable(false)
+            .show_separator_line(false)
+            // Opaque: under Mica, Windows draws its own caption buttons beneath ours.
+            .frame(egui::Frame::new().fill(p.canvas.to_opaque()))
             .show(ui, |ui| {
+                let top_left = ui.cursor().min;
                 widgets::custom_titlebar(
                     ui,
                     &ctx,
@@ -3605,13 +3555,70 @@ impl eframe::App for MdmApp {
                     &mut req_close_to_tray,
                 );
 
-                match self.nav {
+                if self.nav.is_download_list() {
+                    // Over the titlebar, so it wins the pointer from the drag area.
+                    let rect = egui::Rect::from_min_size(
+                        top_left + egui::vec2(6.0, 3.0),
+                        egui::Vec2::splat(26.0),
+                    );
+                    let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let name = if sidebar_visible {
+                        crate::i18n::t(self.lang, "Yan paneli gizle", "Hide side panel")
+                    } else {
+                        crate::i18n::t(self.lang, "Yan paneli göster", "Show side panel")
+                    };
+                    let icon = egui_phosphor::regular::SIDEBAR_SIMPLE;
+                    if widgets::icon_button(&mut slot, icon, name, false, 26.0, &p).clicked() {
+                        if narrow {
+                            self.sidebar_narrow_open = !sidebar_visible;
+                        } else {
+                            self.sidebar_open = !sidebar_visible;
+                        }
+                    }
+                }
+            });
+
+        // Right inspector drawer (only when open & row selected on list views).
+        // Called every list frame so that opening and closing both animate.
+        if on_list_view {
+            let wanted = if self.inspector_open {
+                self.selected_item()
+            } else {
+                None
+            };
+            let visible = wanted.is_some();
+            if visible {
+                self.inspector_item = wanted;
+            }
+            let item = self.inspector_item.clone();
+            if !inspector::show_inspector(ui, self, item.as_ref(), visible) && !visible {
+                self.inspector_item = None;
+            }
+        } else {
+            self.inspector_item = None;
+        }
+
+        // Main central workspace
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.canvas))
+            .show(ui, |ui| {
+                // Queue and category filters are the same page as the full list.
+                let page: u8 = match self.nav {
+                    NavSection::Downloads | NavSection::Queue(_) | NavSection::Category(_) => 0,
+                    NavSection::Scheduler => 1,
+                    NavSection::Extension => 2,
+                    NavSection::Updates => 3,
+                    NavSection::Settings => 4,
+                };
+                motion::appear_ui(ui, egui::Id::unique("mdm_page"), page, |ui| match self.nav {
                     NavSection::Scheduler => scheduler::show_scheduler(ui, self),
+                    NavSection::Extension => extension_page::show_extension(ui, self),
+                    NavSection::Updates => updates::show_updates(ui, self),
                     NavSection::Settings => settings::show_settings(ui, self),
                     NavSection::Downloads | NavSection::Queue(_) | NavSection::Category(_) => {
                         downloads::show_downloads(ui, self);
                     }
-                }
+                });
             });
 
         if req_minimize {
@@ -3632,15 +3639,6 @@ impl eframe::App for MdmApp {
         // Only schedule timed repaints when actually animating/downloading/counting down.
         if has_active || has_power || !self.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(500));
-        }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(watcher) = self.theme_watcher.take() {
-            watcher.stop();
-        }
-        if let Some(tray) = self.bridge.tray.lock().take() {
-            tray.stop();
         }
     }
 }

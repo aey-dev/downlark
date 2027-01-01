@@ -538,6 +538,30 @@ pub fn is_apps_light_theme() -> bool {
     }
 }
 
+/// The Windows "animation effects" accessibility setting. `true` when it cannot be read.
+pub fn client_area_animation_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        let mut enabled = windows::core::BOOL(1);
+        let read = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(&mut enabled as *mut _ as *mut core::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        read.is_err() || enabled.as_bool()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Applies Win32 DWM dark mode, native rounded corners, window icons, and optional Win11 Mica.
 /// Returns `true` ONLY when Windows 11 Mica backdrop (`DWMSBT_MAINWINDOW`) actually succeeded.
 pub fn apply_win32_window_chrome(hwnd_raw: isize, dark: bool, mica_requested: bool) -> bool {

@@ -38,7 +38,7 @@ import {
   gatherCookiesForDownload,
 } from "../src/background/downloads.js";
 import { MediaSniffer, PlaylistCache } from "../src/background/media-sniffer.js";
-import { createNativeClient } from "../src/background/native.js";
+import { createNativeClient, detectBrowser } from "../src/background/native.js";
 import { RequestCache } from "../src/background/requests.js";
 import {
   CHROMIUM_PUBLIC_KEY_B64,
@@ -46,6 +46,9 @@ import {
   FIREFOX_EXTENSION_ID,
   computeChromiumExtensionId,
 } from "../build.mjs";
+import { actionErrorKey, classifyConnectionError, connectionState, versionSkew } from "../src/shared/connection.js";
+import { getStrings } from "../src/shared/i18n.js";
+import { normalizeSiteInput } from "../src/shared/site-input.js";
 
 const EXT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -581,6 +584,66 @@ describe("background: BypassTracker, PendingTracker, RequestCache, MediaSniffer,
     assert.equal(reply.ok, true);
     assert.equal(client.getStatus().connected, true);
   });
+
+  it("keeps the connection when the app refuses one download action", async () => {
+    let onMessageCb = null;
+    let error = "";
+    const client = createNativeClient({
+      runtime: {
+        connectNative() {
+          return {
+            onMessage: { addListener(cb) { onMessageCb = cb; } },
+            onDisconnect: { addListener() {} },
+            postMessage(msg) {
+              const ok = msg.type === "hello";
+              queueMicrotask(() => onMessageCb({ requestId: msg.requestId, ok, ...(ok ? {} : { error }) }));
+            },
+            disconnect() {},
+          };
+        },
+      },
+    });
+    await client.probeHello({ forceProbe: true });
+    error = "İndirme bulunamadı";
+    assert.equal((await client.send({ type: "downloadAction" })).ok, false);
+    assert.equal(client.getStatus().connected, true);
+    error = "Uygulama çalışmıyor";
+    await client.send({ type: "downloadAction" });
+    assert.equal(client.getStatus().connected, false);
+    client.close();
+  });
+
+  it("names the browser in hello, and omits the field when unsure", async () => {
+    const brands = (...names) => ({ userAgentData: { brands: names.map((brand) => ({ brand })) } });
+    const firefox = (name) => ({ async getBrowserInfo() { return { name }; } });
+    assert.equal(await detectBrowser(firefox("Firefox"), {}), "firefox");
+    assert.equal(await detectBrowser(firefox("LibreWolf"), {}), "librewolf");
+    assert.equal(await detectBrowser({}, { brave: {}, ...brands("Chromium") }), "brave");
+    assert.equal(await detectBrowser({}, brands("Chromium", "Microsoft Edge")), "edge");
+    assert.equal(await detectBrowser({}, brands("Chromium", "Google Chrome")), "chrome");
+    assert.equal(await detectBrowser({}, { userAgent: "Chrome/1 Vivaldi/7", ...brands("Google Chrome") }), "vivaldi");
+    assert.equal(await detectBrowser({}, brands("Chromium")), "chromium");
+    assert.equal(await detectBrowser({}, { userAgent: "Chrome/1 OPR/9" }), undefined);
+    assert.equal(await detectBrowser({}, undefined), undefined);
+
+    for (const [nav, expected] of [[brands("Google Chrome"), "chrome"], [{}, undefined]]) {
+      let sent = null;
+      const client = createNativeClient({
+        navigator: nav,
+        runtime: {
+          connectNative() { throw new Error("no port"); },
+          async sendNativeMessage(_host, msg) {
+            sent = msg;
+            return { requestId: msg.requestId, ok: true };
+          },
+        },
+      });
+      await client.probeHello({ forceProbe: true });
+      assert.equal(sent.type, "hello");
+      assert.equal(sent.browser, expected);
+      assert.equal("browser" in sent, expected !== undefined);
+    }
+  });
 });
 
 describe("build artifacts: dist/firefox, dist/chromium, root mirror, CSS rules", () => {
@@ -626,15 +689,17 @@ describe("build artifacts: dist/firefox, dist/chromium, root mirror, CSS rules",
     }
   });
 
-  it("copies Firefox build to extension root and forbids backdrop-filter/filter in popup.css (#369)", () => {
-    for (const rel of ["manifest.json", "background.js", "popup.html", "popup.css", "popup.js", "content/bypass.js", "content/track-watcher.js", "content/collector.js"]) {
+  it("copies Firefox build to extension root and forbids backdrop-filter/filter in page CSS (#369)", () => {
+    for (const rel of ["manifest.json", "background.js", "popup.html", "popup.css", "popup.js", "options.html", "options.css", "options.js", "theme.css", "content/bypass.js", "content/track-watcher.js", "content/collector.js"]) {
       const built = fs.readFileSync(path.join(EXT_DIR, "dist", "firefox", rel));
       const root = fs.readFileSync(path.join(EXT_DIR, rel));
       assert.deepEqual(root, built, `root ${rel} differs from dist/firefox/${rel}`);
     }
-    const css = fs.readFileSync(path.join(EXT_DIR, "popup.css"), "utf8");
-    assert.equal(/\bbackdrop-filter\s*:/i.test(css), false, "popup.css must not use backdrop-filter");
-    assert.equal(/(^|[;\s{])filter\s*:/i.test(css), false, "popup.css must not use filter");
+    for (const name of ["popup.css", "options.css", "theme.css"]) {
+      const css = fs.readFileSync(path.join(EXT_DIR, name), "utf8");
+      assert.equal(/\bbackdrop-filter\s*:/i.test(css), false, `${name} must not use backdrop-filter`);
+      assert.equal(/(^|[;\s{])filter\s*:/i.test(css), false, `${name} must not use filter`);
+    }
   });
 
   it("emits .xpi, chromium-store without key, icons, and _locales", () => {
@@ -663,7 +728,7 @@ describe("build artifacts: dist/firefox, dist/chromium, root mirror, CSS rules",
 
 describe("v0.3.0 helpers: i18n, 206 MP4 rule, link classification, cross-origin redirect strip", () => {
   it("resolves TR/EN strings cleanly", async () => {
-    const { getStrings, resolveLang } = await import("../src/shared/i18n.js");
+    const { resolveLang } = await import("../src/shared/i18n.js");
     assert.equal(resolveLang("tr"), "tr");
     assert.equal(resolveLang("en"), "en");
     assert.equal(getStrings("tr").tabSettings, "Ayarlar");
@@ -775,5 +840,134 @@ describe("v0.3.0 helpers: i18n, 206 MP4 rule, link classification, cross-origin 
     const overlayCss = fs.readFileSync(path.join(EXT_DIR, "src", "content", "video-overlay.js"), "utf8");
     assert.equal(/backdrop-filter\s*:/i.test(overlayCss), false);
     assert.equal(/\bfilter\s*:/i.test(overlayCss), false);
+  });
+});
+
+describe("pages: connection states, versions, site input, translations, options", () => {
+  it("maps native messaging errors to a cause", () => {
+    const cases = {
+      hostMissing: [
+        "Specified native messaging host not found.",
+        "No such native application com.mydownloadmanager.host",
+        "Failed to start native messaging host.",
+        "Invalid native messaging host name specified.",
+      ],
+      forbidden: [
+        "Access to the specified native messaging host is forbidden.",
+        "This extension does not have permission to use native application com.mydownloadmanager.host",
+      ],
+      appUnavailable: [
+        "timeout",
+        "empty_reply",
+        "Uygulama çalışmıyor",
+        "Uygulama bağlantısı kapandı",
+        "Uygulama meşgul",
+        "Uygulama bulunamadı",
+        "Uygulamaya bağlanılamadı",
+        "Too many concurrent requests",
+      ],
+      other: [
+        "disconnected",
+        "connect_failed",
+        "no_native_api",
+        "oneshot_failed",
+        "oneshot_throw",
+        "post_failed",
+        "native_error",
+        "Native host has exited.",
+        "Error when communicating with the native messaging host.",
+        "An unexpected error occurred",
+        "something new",
+        "",
+        null,
+      ],
+    };
+    for (const [kind, errors] of Object.entries(cases)) {
+      for (const error of errors) assert.equal(classifyConnectionError(error), kind, String(error));
+    }
+  });
+
+  it("does not show a cached failure before the first ping", () => {
+    const down = { connected: false, error: "timeout" };
+    assert.equal(connectionState(down, false), "checking");
+    assert.equal(connectionState(down, true), "appUnavailable");
+    assert.equal(connectionState({ connected: true }, false), "connected");
+  });
+
+  it("compares versions numerically and ignores suffixes", () => {
+    assert.equal(versionSkew("0.9.0", "0.10.0"), "extensionOld");
+    assert.equal(versionSkew("0.10.0", "0.9.9"), "appOld");
+    assert.equal(versionSkew("0.4.3", "0.4.3-beta"), null);
+    assert.equal(versionSkew("0.4.3", "v0.4.3-beta.2"), null);
+    assert.equal(versionSkew("0.4", "0.4.0"), null);
+    assert.equal(versionSkew("0.4.3", null), null);
+  });
+
+  it("names the failed action", () => {
+    assert.equal(actionErrorKey("Çalıştırılabilir dosyalar uygulama içinden onaylanarak açılmalıdır"), "openExecutableBlocked");
+    assert.equal(actionErrorKey("boom"), "actionFailed");
+  });
+
+  it("accepts domains and URLs as excluded sites and rejects the rest", () => {
+    assert.equal(normalizeSiteInput(" https://Example.com/a?b "), "example.com");
+    assert.equal(normalizeSiteInput("*.cdn.example.com"), "cdn.example.com");
+    assert.equal(normalizeSiteInput("localhost:8080"), "localhost");
+    for (const bad of ["", "abc", "a b.com", "..", "http://"]) assert.equal(normalizeSiteInput(bad), "", bad);
+  });
+
+  it("has the same translation keys in both languages and every key the pages use", () => {
+    const shape = (value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, shape(value[key])]))
+        : typeof value;
+    const tr = getStrings("tr");
+    assert.deepEqual(shape(tr), shape(getStrings("en")));
+    for (const status of ["queued", "downloading", "paused", "completed", "error", "cancelled", "failed"]) {
+      assert.ok(tr.statuses[status], status);
+    }
+    for (const page of ["popup", "options"]) {
+      const html = fs.readFileSync(path.join(EXT_DIR, "src", page, `${page}.html`), "utf8");
+      const code = fs.readFileSync(path.join(EXT_DIR, "src", page, `${page}.js`), "utf8");
+      const used = [
+        ...html.matchAll(/data-i18n(?:-label|-placeholder)?="([^"]+)"/g),
+        ...code.matchAll(/\bs\.([A-Za-z]+)/g),
+      ].map((m) => m[1]);
+      for (const key of used) assert.ok(key in tr, `${page}: missing string ${key}`);
+    }
+  });
+
+  it("declares the options page in every build", () => {
+    for (const target of ["firefox", "chromium", "chromium-store"]) {
+      const dir = path.join(EXT_DIR, "dist", target);
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+      assert.deepEqual(manifest.options_ui, { page: "options.html", open_in_tab: true });
+      for (const rel of ["options.html", "options.css", "options.js", "theme.css"]) {
+        assert.ok(fs.existsSync(path.join(dir, rel)), `${target}/${rel}`);
+      }
+      new vm.Script(fs.readFileSync(path.join(dir, "options.js"), "utf8"));
+    }
+  });
+
+  it("takes the disconnect reason from the port (Firefox)", async () => {
+    let port;
+    const runtime = {
+      connectNative() {
+        let onDisconnect;
+        port = {
+          onMessage: { addListener() {} },
+          onDisconnect: { addListener(fn) { onDisconnect = fn; } },
+          postMessage() {
+            port.error = { message: "No such native application com.mydownloadmanager.host" };
+            onDisconnect(port);
+          },
+          disconnect() {},
+        };
+        return port;
+      },
+    };
+    const client = createNativeClient({ runtime });
+    await client.send({ type: "hello" }, { forceProbe: true });
+    assert.equal(classifyConnectionError(client.getStatus().error), "hostMissing");
+    client.close();
   });
 });

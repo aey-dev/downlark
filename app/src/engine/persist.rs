@@ -1673,7 +1673,10 @@ fn is_safe_import_setting_key(key: &str) -> bool {
             | "language"
             | "user_agent"
             | "check_updates_on_start"
+            | "update_check_mode"
+            | "update_skipped_tag"
             | "confirm_browser_capture"
+            | "ui_motion"
             | "window_state_json"
     )
 }

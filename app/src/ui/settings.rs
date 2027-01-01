@@ -1,1693 +1,1635 @@
+//! The settings page. One rule for saving: a valid change is written at once,
+//! into the current settings and only into its own field; an invalid one is not
+//! written and the reason stands under the box.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Rect, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as icons;
 
+use super::motion::MotionPref;
+use super::settings_model::{
+    apply_text, range, reset_section, search, value_of, Field, Item, Problem, Section,
+};
 use super::theme::{
-    bold_family, icon_family, icon_rich, semibold_family, AccentPreset, ThemeMode, ThemePalette,
+    bold_family, icon_family, icon_rich, medium_family, radius, semibold_family, space, text_size,
+    AccentPreset, ThemeMode, ThemePalette,
 };
 use super::widgets::{
-    card_frame, primary_button, secondary_button, segmented_tabs, toggle_switch,
+    card_frame, danger_button, number_stepper, page_header, primary_button, secondary_button,
+    segmented_tabs, setting_row, toggle_switch_labelled,
 };
-use super::MdmApp;
+use super::{format, MdmApp, NavSection, UiEvent};
+use crate::engine::external::ToolKind;
+use crate::engine::Settings;
+use crate::i18n::t;
+
+/// How long "Saved" stands, and how long a found row stays marked.
+const SAVED_SECONDS: f32 = 2.0;
+const HIGHLIGHT_SECONDS: f32 = 1.8;
+
+/// Where the "Saved" mark goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Item(Item),
+    Field(Field),
+}
+
+/// Text the user has typed and that is not in the settings yet.
+#[derive(Debug, Default)]
+pub struct Edit {
+    pub text: String,
+    pub error: Option<Problem>,
+    /// The folder check this text is waiting for.
+    checking: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct SettingsPage {
+    pub section: Section,
+    pub query: String,
+    pub edits: BTreeMap<Field, Edit>,
+    /// What Windows says about starting at sign-in, read on entering a page.
+    pub autostart: bool,
+    saved: Option<(Target, Instant)>,
+    highlight: Option<(Item, Instant)>,
+    scroll_to: Option<Item>,
+    advanced: [bool; Section::ALL.len()],
+    confirm_reset: Option<Section>,
+    folder_job: u64,
+    applied_language: String,
+    /// The rows of the last frame.
+    #[cfg(test)]
+    pub drawn: Vec<Item>,
+}
+
+impl SettingsPage {
+    pub fn new(s: &Settings) -> Self {
+        Self {
+            autostart: s.start_with_windows,
+            applied_language: s.language.clone(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn just_saved(&self, target: Target) -> bool {
+        self.saved.is_some_and(|(saved, _)| saved == target)
+    }
+
+    /// Opens `item`'s section, unfolds it if needed and marks the row.
+    pub fn go_to(&mut self, item: Item) {
+        self.section = item.section();
+        self.query.clear();
+        if item.advanced() {
+            self.advanced[self.section as usize] = true;
+        }
+        self.highlight = Some((item, Instant::now()));
+        self.scroll_to = Some(item);
+    }
+}
+
+impl MdmApp {
+    /// Writes into the settings as they are now, with everything that follows
+    /// from a change.
+    pub(super) fn try_save_settings(
+        &mut self,
+        mutator: impl FnOnce(&mut Settings),
+    ) -> Result<(), String> {
+        let old = self.manager.settings.lock().clone();
+        let mut next = old.clone();
+        mutator(&mut next);
+        let saved = self
+            .manager
+            .update_settings(next)
+            .map_err(|e| e.to_string())?;
+        self.clipboard_enabled
+            .store(saved.clipboard_watch, Ordering::SeqCst);
+        if saved.extra_chromium_ids != old.extra_chromium_ids {
+            self.ext.host.renew_manifest(saved.extra_chromium_ids.clone());
+        }
+        self.apply_settings_to_ui(&saved);
+        Ok(())
+    }
+
+    /// Brings what the window caches in line with `s`.
+    pub(super) fn apply_settings_to_ui(&mut self, s: &Settings) {
+        if s.language != self.settings_page.applied_language {
+            self.settings_page.applied_language = s.language.clone();
+            self.lang = crate::i18n::resolve_lang(&s.language);
+        }
+        self.speed_limit_index = format::speed_limit_index_for_bps(s.speed_limit_bps);
+        let theme = ThemeMode::parse(&s.theme_mode);
+        let accent = AccentPreset::parse(&s.accent_color);
+        let motion = MotionPref::parse(&s.ui_motion);
+        if theme != self.theme_mode
+            || accent != self.accent_preset
+            || motion != self.motion_pref
+            || s.mica_enabled != self.mica_requested
+        {
+            self.theme_mode = theme;
+            self.accent_preset = accent;
+            self.motion_pref = motion;
+            self.mica_requested = s.mica_enabled;
+            self.needs_chrome_apply = true;
+        }
+    }
+
+    /// A switch or a choice: saved at once.
+    fn change_setting(&mut self, item: Item, mutator: impl FnOnce(&mut Settings)) {
+        match self.try_save_settings(mutator) {
+            Ok(()) => self.settings_page.saved = Some((Target::Item(item), Instant::now())),
+            Err(err) => self.push_toast(super::widgets::ToastKind::Error, err),
+        }
+    }
+
+    /// Saves what was typed for `field`, if it is valid.
+    pub(super) fn commit_setting(&mut self, field: Field) {
+        let Some(text) = self.settings_page.edits.get(&field).map(|e| e.text.clone()) else {
+            return;
+        };
+        let current = self.manager.settings.lock().clone();
+        let mut probe = current.clone();
+        if let Err(problem) = apply_text(field, &text, &mut probe) {
+            self.fail_edit(field, problem);
+            return;
+        }
+        if value_of(field, &probe) == value_of(field, &current) {
+            self.settings_page.edits.remove(&field);
+            return;
+        }
+        if field == Field::DownloadDir {
+            // The disk may be slow: ask it elsewhere.
+            self.settings_page.folder_job += 1;
+            let job = self.settings_page.folder_job;
+            if let Some(edit) = self.settings_page.edits.get_mut(&field) {
+                edit.checking = Some(job);
+                edit.error = None;
+            }
+            let (dir, lang) = (probe.download_dir, self.lang);
+            self.spawn_blocking_event(move || {
+                let result = super::validate_download_dir(&dir, lang);
+                UiEvent::DownloadDirChecked { job, dir, result }
+            });
+            return;
+        }
+        self.save_field(field, &text);
+    }
+
+    fn save_field(&mut self, field: Field, text: &str) {
+        let saved = self.try_save_settings(|s| {
+            // Checked by the caller against the same settings.
+            let _ = apply_text(field, text, s);
+        });
+        match saved {
+            Ok(()) => {
+                self.settings_page.edits.remove(&field);
+                self.settings_page.saved = Some((Target::Field(field), Instant::now()));
+            }
+            Err(err) => self.fail_edit(field, Problem::Other(err)),
+        }
+    }
+
+    fn fail_edit(&mut self, field: Field, problem: Problem) {
+        if let Some(edit) = self.settings_page.edits.get_mut(&field) {
+            edit.error = Some(problem);
+            edit.checking = None;
+        }
+    }
+
+    /// The answer of a folder check; one the user has typed past is dropped.
+    pub(super) fn download_dir_checked(
+        &mut self,
+        job: u64,
+        dir: &str,
+        result: Result<(), String>,
+    ) {
+        let field = Field::DownloadDir;
+        let waiting = self.settings_page.edits.get(&field).and_then(|e| e.checking);
+        if job != self.settings_page.folder_job || waiting != Some(job) {
+            return;
+        }
+        match result {
+            Ok(()) => self.save_field(field, dir),
+            Err(err) => self.fail_edit(field, Problem::Other(err)),
+        }
+    }
+
+    /// A value chosen in a dialog.
+    pub(super) fn set_setting_text(&mut self, field: Field, text: String) {
+        type_into(&mut self.settings_page, field, text);
+        self.commit_setting(field);
+    }
+
+    /// Saves half-finished but valid boxes, for when they leave the screen.
+    /// The proxy waits for its Apply button.
+    pub(super) fn flush_setting_edits(&mut self) {
+        let waiting: Vec<Field> = self
+            .settings_page
+            .edits
+            .iter()
+            .filter(|(field, e)| {
+                **field != Field::Proxy && e.error.is_none() && e.checking.is_none()
+            })
+            .map(|(field, _)| *field)
+            .collect();
+        for field in waiting {
+            self.commit_setting(field);
+        }
+    }
+
+    fn reset_settings_section(&mut self, section: Section) {
+        self.settings_page
+            .edits
+            .retain(|field, _| field.section() != Some(section));
+        if let Err(err) = self.try_save_settings(|s| reset_section(section, s)) {
+            self.push_toast(super::widgets::ToastKind::Error, err);
+            return;
+        }
+        if section == Section::General && !self.ext.host.portable() {
+            let on = self.manager.settings.lock().start_with_windows;
+            self.ext.host.set_autostart(on);
+            self.settings_page.autostart = on;
+        }
+    }
+}
+
+fn type_into(page: &mut SettingsPage, field: Field, text: String) {
+    if field == Field::DownloadDir {
+        page.folder_job += 1;
+    }
+    let edit = page.edits.entry(field).or_default();
+    edit.text = text;
+    edit.error = None;
+    edit.checking = None;
+}
 
 pub fn show_settings(ui: &mut Ui, app: &mut MdmApp) {
     let p = app.palette;
+    let lang = app.lang;
+    #[cfg(test)]
+    app.settings_page.drawn.clear();
 
     Frame::new()
         .fill(p.canvas)
         .inner_margin(Margin::symmetric(24, 14))
         .show(ui, |ui| {
-            // Header
+            let query = &mut app.settings_page.query;
+            page_header(
+                ui,
+                t(lang, "Ayarlar", "Settings"),
+                Some(t(
+                    lang,
+                    "Değişiklikler hemen kaydedilir.",
+                    "Changes are saved at once.",
+                )),
+                &p,
+                |ui| {
+                    let hint = t(lang, "Ayarlarda ara", "Search settings");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .id_salt("mdm_settings_search")
+                            .desired_width(200.0)
+                            .hint_text(hint),
+                    );
+                    ui.ctx()
+                        .accesskit_node_builder(field.id, |node| node.set_label(hint));
+                },
+            );
+            ui.add_space(space::MD);
+
+            let labels = Section::ALL.map(|s| s.label(lang));
+            let mut active = app.settings_page.section as usize;
+            if segmented_tabs(ui, &labels, &mut active, &p) {
+                app.flush_setting_edits();
+                app.settings_page.section = Section::ALL[active];
+                app.settings_page.query.clear();
+                app.settings_page.highlight = None;
+            }
+            ui.add_space(space::MD);
+
+            ScrollArea::vertical()
+                .id_salt(("mdm_settings_scroll", app.settings_page.section as usize))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(780.0));
+                    ui.spacing_mut().item_spacing.y = space::MD;
+                    if app.settings_page.query.trim().is_empty() {
+                        section(ui, app, &p);
+                    } else {
+                        results(ui, app, &p);
+                    }
+                    ui.add_space(space::MD);
+                });
+        });
+
+    confirm_reset(ui.ctx(), app, &p);
+}
+
+fn results(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    let found = search(&app.settings_page.query);
+    if found.is_empty() {
+        ui.label(
+            egui::RichText::new(t(
+                lang,
+                "Eşleşen ayar yok. Daha kısa bir sözcük deneyin.",
+                "No setting matches. Try a shorter word.",
+            ))
+            .size(text_size::BODY)
+            .color(p.text_secondary),
+        );
+        return;
+    }
+    let mut chosen = None;
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = space::XS;
+        for item in found {
+            let label = format!("{}  ·  {}", item.title(lang), item.section().label(lang));
+            let button = egui::Button::new(
+                egui::RichText::new(label)
+                    .font(FontId::new(text_size::BODY, medium_family()))
+                    .color(p.text_primary),
+            )
+            .frame_when_inactive(false)
+            .wrap()
+            .min_size(Vec2::new(ui.available_width(), 30.0));
+            if ui.add(button).clicked() {
+                chosen = Some(item);
+            }
+        }
+    });
+    if let Some(item) = chosen {
+        app.settings_page.go_to(item);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn section(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let s = app.manager.settings.lock().clone();
+    match app.settings_page.section {
+        Section::General => general(ui, app, &s, p),
+        Section::Downloads => downloads(ui, app, &s, p),
+        Section::Network => network(ui, app, &s, p),
+        Section::Appearance => appearance(ui, app, p),
+        Section::Tools => tools(ui, app, p),
+        Section::Data => data(ui, app, p),
+        Section::About => about(ui, app, p),
+    }
+    let current = app.settings_page.section;
+    if current.resettable()
+        && secondary_button(
+            ui,
+            Some(icons::ARROW_COUNTER_CLOCKWISE),
+            t(
+                app.lang,
+                "Bu bölümü varsayılana döndür",
+                "Reset this section to defaults",
+            ),
+            p,
+        )
+        .clicked()
+    {
+        app.settings_page.confirm_reset = Some(current);
+    }
+}
+
+fn confirm_reset(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
+    let Some(section) = app.settings_page.confirm_reset else {
+        return;
+    };
+    let lang = app.lang;
+    let name = section.label(lang);
+    let mut answer = None;
+    let id = egui::Id::unique("mdm_reset_section");
+    let frameless = egui::Modal::new(id).backdrop_color(p.backdrop);
+    let modal = super::modals::show_modal(ctx, id, frameless, p, |ui| {
+            ui.set_width(380.0);
+            ui.spacing_mut().item_spacing.y = space::MD;
+            let title = if lang.is_en() {
+                format!("Reset \"{name}\" to defaults?")
+            } else {
+                format!("\"{name}\" bölümü varsayılana dönsün mü?")
+            };
             ui.label(
-                egui::RichText::new(crate::i18n::t(app.lang, "Ayarlar", "Settings"))
-                    .font(FontId::new(22.0, bold_family()))
+                egui::RichText::new(title)
+                    .font(FontId::new(text_size::SECTION, bold_family()))
                     .color(p.text_primary),
             );
             ui.label(
-                egui::RichText::new(crate::i18n::t(
-                    app.lang,
-                    "İndirme davranışı, görünüm, ağ ve tarayıcı tercihlerinizi yönetin.",
-                    "Manage your download behavior, appearance, network, and browser preferences.",
+                egui::RichText::new(t(
+                    lang,
+                    "Yalnız bu bölümün ayarları değişir. Kategorilere, öğrenilen sunucu limitlerine, indirme listesine ve indirme klasörüne dokunulmaz.",
+                    "Only the settings of this section change. Categories, learned server limits, the download list and the download folder are left alone.",
                 ))
-                .size(12.5)
+                .size(text_size::LABEL)
                 .color(p.text_secondary),
             );
+            ui.horizontal(|ui| {
+                if danger_button(ui, None, t(lang, "Varsayılana döndür", "Reset"), p).clicked() {
+                    answer = Some(true);
+                }
+                if secondary_button(ui, None, t(lang, "Vazgeç", "Cancel"), p).clicked() {
+                    answer = Some(false);
+                }
+            });
+    });
+    if modal.should_close() {
+        answer.get_or_insert(false);
+    }
+    if let Some(yes) = answer {
+        app.settings_page.confirm_reset = None;
+        if yes {
+            app.reset_settings_section(section);
+        }
+        ctx.request_repaint();
+    }
+}
 
-            ui.add_space(12.0);
+fn card(ui: &mut Ui, p: &ThemePalette, body: impl FnOnce(&mut Ui)) {
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = space::SM;
+        body(ui);
+    });
+}
 
-            let tabs = [
-                crate::i18n::t(app.lang, "Genel", "General"),
-                crate::i18n::t(app.lang, "Klasörler & Kategoriler", "Folders & Categories"),
-                crate::i18n::t(app.lang, "Görünüm", "Appearance"),
-                crate::i18n::t(app.lang, "Ağ & Hız", "Network & Speed"),
-                crate::i18n::t(app.lang, "Tarayıcı", "Browser"),
-                crate::i18n::t(app.lang, "Araçlar & Veri", "Tools & Data"),
-                crate::i18n::t(app.lang, "Hakkında", "About"),
-            ];
-            let prev_tab = app.settings_tab;
-            segmented_tabs(ui, &tabs, &mut app.settings_tab, &p);
-            if app.settings_tab != prev_tab && app.settings_draft.dirty {
-                app.push_toast(
-                    super::widgets::ToastKind::Info,
-                    crate::i18n::t(
-                        app.lang,
-                        "Kaydedilmemiş ayarlarınız var — değişiklikleri kaydetmeyi unutmayın.",
-                        "You have unsaved settings — remember to save your changes.",
+/// One setting: can be found by search and shows when it was saved.
+fn row(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    p: &ThemePalette,
+    item: Item,
+    body: impl FnOnce(&mut Ui, &mut MdmApp),
+) {
+    #[cfg(test)]
+    app.settings_page.drawn.push(item);
+    let backdrop = ui.painter().add(egui::Shape::Noop);
+    let rect = ui
+        .vertical(|ui| {
+            ui.set_width(ui.available_width());
+            body(ui, app);
+        })
+        .response
+        .rect;
+    if let Some((found, since)) = app.settings_page.highlight {
+        if found == item {
+            let left = HIGHLIGHT_SECONDS - since.elapsed().as_secs_f32();
+            if left > 0.0 {
+                ui.painter().set(
+                    backdrop,
+                    egui::Shape::rect_filled(
+                        rect.expand2(Vec2::new(8.0, 4.0)),
+                        CornerRadius::same(radius::SM),
+                        p.accent_soft,
                     ),
                 );
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f32(left));
+            } else {
+                app.settings_page.highlight = None;
             }
-
-            ui.add_space(14.0);
-
-            let sticky_reserve = if app.settings_draft.dirty { 58.0 } else { 8.0 };
-            let scroll_h = (ui.available_height() - sticky_reserve).max(80.0);
-
-            ScrollArea::vertical()
-                .id_salt("mdm_settings_scroll")
-                .max_height(scroll_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_max_width(780.0);
-                    ui.spacing_mut().item_spacing.y = 12.0;
-
-                    match app.settings_tab {
-                        0 => tab_general(ui, app, &p),
-                        1 => tab_folders_categories(ui, app, &p),
-                        2 => tab_appearance(ui, app, &p),
-                        3 => tab_network(ui, app, &p),
-                        4 => tab_browser(ui, app, &p),
-                        5 => tab_tools(ui, app, &p),
-                        _ => tab_about(ui, app, &p),
-                    }
-
-                    ui.add_space(12.0);
-                });
-
-            if app.settings_draft.dirty {
-                ui.add_space(6.0);
-                Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.accent))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(14, 9))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(icon_rich(icons::INFO, 15.0, p.accent));
-                            ui.label(
-                                egui::RichText::new(crate::i18n::t(
-                                    app.lang,
-                                    "Kaydedilmemiş değişiklikleriniz var.",
-                                    "You have unsaved changes.",
-                                ))
-                                .font(FontId::new(12.5, semibold_family()))
-                                .color(p.text_primary),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if primary_button(
-                                    ui,
-                                    Some(icons::CHECK),
-                                    crate::i18n::t(app.lang, "Kaydet", "Save"),
-                                    &p,
-                                )
-                                .clicked()
-                                {
-                                    app.save_settings_draft();
-                                }
-                                if secondary_button(
-                                    ui,
-                                    None,
-                                    crate::i18n::t(app.lang, "Vazgeç", "Discard"),
-                                    &p,
-                                )
-                                .clicked()
-                                {
-                                    app.sync_settings_draft();
-                                }
-                            });
-                        });
-                    });
-            }
-        });
+        }
+    }
+    if app.settings_page.scroll_to == Some(item) {
+        app.settings_page.scroll_to = None;
+        ui.scroll_to_rect(rect, Some(Align::Center));
+    }
+    saved_mark(ui, app, Target::Item(item), rect, p);
 }
 
-fn tab_general(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
-    card_frame(p).show(ui, |ui| {
-        section_label(
+/// A short "Saved" under the right end of `rect`; costs one late repaint.
+fn saved_mark(ui: &mut Ui, app: &MdmApp, target: Target, rect: Rect, p: &ThemePalette) {
+    let Some((saved, at)) = app.settings_page.saved else {
+        return;
+    };
+    let left = SAVED_SECONDS - at.elapsed().as_secs_f32();
+    if saved != target || left <= 0.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let font = |family| egui::TextFormat {
+        font_id: FontId::new(text_size::CAPTION, family),
+        color: p.success,
+        ..Default::default()
+    };
+    job.append(icons::CHECK, 0.0, font(icon_family()));
+    let saved = t(app.lang, "Kaydedildi", "Saved");
+    job.append(saved, space::XS, font(medium_family()));
+    let galley = ui.painter().layout_job(job);
+    let at = Rect::from_min_size(
+        egui::pos2(rect.right() - galley.size().x, rect.bottom() - 4.0),
+        galley.size(),
+    );
+    ui.painter()
+        .rect_filled(at.expand(2.0), CornerRadius::same(radius::SM), p.surface);
+    ui.painter().galley(at.min, galley, p.success);
+    ui.ctx()
+        .request_repaint_after(Duration::from_secs_f32(left));
+}
+
+fn heading(ui: &mut Ui, item: Item, app: &MdmApp, p: &ThemePalette) {
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.label(
+        egui::RichText::new(item.title(app.lang))
+            .font(FontId::new(text_size::BODY, semibold_family()))
+            .color(p.text_primary),
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(item.description(app.lang))
+                .size(text_size::SMALL)
+                .color(p.text_secondary),
+        )
+        .wrap(),
+    );
+    ui.add_space(space::XS);
+}
+
+fn error_text(ui: &mut Ui, text: &str, p: &ThemePalette) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = space::XS;
+        ui.label(icon_rich(icons::WARNING_CIRCLE, text_size::SMALL, p.danger));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .size(text_size::SMALL)
+                    .color(p.danger),
+            )
+            .wrap(),
+        );
+    });
+}
+
+/// A box saved on Enter or on leaving it, with its problem under it. `browse`
+/// puts a button beside it and reports the click.
+pub(super) fn text_field(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    field: Field,
+    name: &str,
+    hint: &str,
+    browse: Option<&str>,
+    p: &ThemePalette,
+) -> bool {
+    let edit = app.settings_page.edits.get(&field);
+    let mut text = match edit {
+        Some(e) => e.text.clone(),
+        None => value_of(field, &app.manager.settings.lock()),
+    };
+    let mut browsed = false;
+    let response = ui
+        .horizontal(|ui| {
+            // The button's width, measured the last time it was drawn.
+            let id = ui.make_persistent_id(("mdm_browse", field as u8));
+            let reserve = match browse {
+                Some(_) => {
+                    ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(110.0)
+                        + ui.spacing().item_spacing.x
+                }
+                None => 0.0,
+            };
+            let width = (ui.available_width() - reserve).max(140.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .id_salt(("mdm_field", field as u8))
+                    .desired_width(width)
+                    .hint_text(hint),
+            );
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_label(name));
+            if let Some(label) = browse {
+                let button = secondary_button(ui, Some(icons::FOLDER_OPEN), label, p);
+                browsed = button.clicked();
+                ui.data_mut(|d| d.insert_temp(id, button.rect.width()));
+            }
+            response
+        })
+        .inner;
+
+    if response.changed() {
+        type_into(&mut app.settings_page, field, text);
+    }
+    if response.lost_focus() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            app.settings_page.edits.remove(&field);
+        } else if field != Field::Proxy {
+            app.commit_setting(field);
+        }
+    }
+    saved_mark(ui, app, Target::Field(field), response.rect, p);
+    if let Some(edit) = app.settings_page.edits.get(&field) {
+        if edit.checking.is_some() {
+            ui.label(
+                egui::RichText::new(t(app.lang, "Klasör denetleniyor…", "Checking the folder…"))
+                    .size(text_size::SMALL)
+                    .color(p.text_secondary),
+            );
+        }
+        if let Some(problem) = &edit.error {
+            error_text(ui, &problem.message(app.lang), p);
+        }
+    }
+    browsed
+}
+
+/// A title with a number stepper, saved like any other setting.
+pub(super) fn number_field(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    field: Field,
+    title: &str,
+    description: Option<&str>,
+    (step, suffix): (u64, &str),
+    p: &ThemePalette,
+) {
+    let current = value_of(field, &app.manager.settings.lock())
+        .parse()
+        .unwrap_or(0);
+    let edit = app.settings_page.edits.get(&field);
+    let before = edit.map(|e| e.text.clone());
+    let mut pending = before.clone();
+    let (response, commit) = setting_row(ui, title, description, p, |ui| {
+        number_stepper(
             ui,
-            crate::i18n::t(
-                app.lang,
-                "İNDİRME KONUMU & PARÇALAR",
-                "DOWNLOAD LOCATION & SEGMENTS",
-            ),
+            ("mdm_number", field as u8),
+            title,
+            current,
+            &mut pending,
+            range(field).0..=range(field).1,
+            step,
+            suffix,
+            p,
+        )
+    });
+    if let Some(text) = commit {
+        type_into(&mut app.settings_page, field, text);
+        app.commit_setting(field);
+    } else if pending != before {
+        match pending {
+            Some(text) => type_into(&mut app.settings_page, field, text),
+            None => {
+                app.settings_page.edits.remove(&field);
+            }
+        }
+    }
+    saved_mark(ui, app, Target::Field(field), response.rect, p);
+    if let Some(problem) = app
+        .settings_page
+        .edits
+        .get(&field)
+        .and_then(|e| e.error.as_ref())
+    {
+        error_text(ui, &problem.message(app.lang), p);
+    }
+}
+
+fn number_row(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    p: &ThemePalette,
+    item: Item,
+    field: Field,
+    unit: (u64, &str),
+) {
+    row(ui, app, p, item, |ui, app| {
+        let lang = app.lang;
+        number_field(
+            ui,
+            app,
+            field,
+            item.title(lang),
+            Some(item.description(lang)),
+            unit,
             p,
         );
-        ui.add_space(6.0);
+    });
+}
 
+/// A switch; returns the new value when it was flipped.
+fn switch_row(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    p: &ThemePalette,
+    item: Item,
+    mut value: bool,
+) -> Option<bool> {
+    let mut flipped = None;
+    row(ui, app, p, item, |ui, app| {
+        let lang = app.lang;
+        if toggle_row(ui, item.title(lang), item.description(lang), &mut value, p) {
+            flipped = Some(value);
+        }
+    });
+    flipped
+}
+
+/// A drop-down of stored values and their labels.
+fn choice_row(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    p: &ThemePalette,
+    item: Item,
+    current: &str,
+    choices: &[(&'static str, &str)],
+) -> Option<&'static str> {
+    let mut chosen = None;
+    row(ui, app, p, item, |ui, app| {
+        let lang = app.lang;
+        let shown = choices.iter().find(|c| c.0 == current).unwrap_or(&choices[0]).1;
+        setting_row(ui, item.title(lang), Some(item.description(lang)), p, |ui| {
+            let combo = egui::ComboBox::from_id_salt(("mdm_choice", item as u8))
+                .selected_text(shown)
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for (value, label) in choices {
+                        if ui.selectable_label(*value == current, *label).clicked() {
+                            chosen = Some(*value);
+                        }
+                    }
+                });
+            ui.ctx().accesskit_node_builder(combo.response.id, |node| {
+                node.set_label(item.title(lang))
+            });
+        });
+    });
+    chosen.filter(|v| *v != current)
+}
+
+fn path_row(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    p: &ThemePalette,
+    item: Item,
+    field: Field,
+    hint: &str,
+    browse: Option<&str>,
+) -> bool {
+    let mut browsed = false;
+    row(ui, app, p, item, |ui, app| {
+        heading(ui, item, app, p);
+        let name = item.title(app.lang);
+        browsed = text_field(ui, app, field, name, hint, browse, p);
+    });
+    browsed
+}
+
+/// The closed block for settings few people need.
+fn advanced(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette, body: impl FnOnce(&mut Ui, &mut MdmApp)) {
+    let index = app.settings_page.section as usize;
+    let open = app.settings_page.advanced[index];
+    let caret = if open {
+        icons::CARET_DOWN
+    } else {
+        icons::CARET_RIGHT
+    };
+    if secondary_button(ui, Some(caret), t(app.lang, "Gelişmiş", "Advanced"), p).clicked() {
+        app.flush_setting_edits();
+        app.settings_page.advanced[index] = !open;
+        ui.ctx().request_repaint();
+    }
+    if open {
+        card(ui, p, |ui| body(ui, app));
+    }
+}
+
+fn general(ui: &mut Ui, app: &mut MdmApp, s: &Settings, p: &ThemePalette) {
+    let lang = app.lang;
+    card(ui, p, |ui| {
+        let languages = [
+            ("system", t(lang, "Sistem", "System")),
+            ("tr", "Türkçe"),
+            ("en", "English"),
+        ];
+        if let Some(v) = choice_row(ui, app, p, Item::Language, &s.language, &languages) {
+            app.change_setting(Item::Language, |s| s.language = v.into());
+        }
+        row_divider(ui, p);
+        let portable = app.ext.host.portable();
+        let on = if portable {
+            s.start_with_windows
+        } else {
+            app.settings_page.autostart
+        };
+        if let Some(v) = switch_row(ui, app, p, Item::Autostart, on) {
+            // A portable copy never writes to the registry.
+            if !portable {
+                app.ext.host.set_autostart(v);
+                app.settings_page.autostart = v;
+            }
+            app.change_setting(Item::Autostart, |s| s.start_with_windows = v);
+        }
+        row_divider(ui, p);
+        if let Some(v) = switch_row(ui, app, p, Item::Clipboard, s.clipboard_watch) {
+            app.change_setting(Item::Clipboard, |s| s.clipboard_watch = v);
+        }
+        row_divider(ui, p);
+        if let Some(v) = switch_row(ui, app, p, Item::Notify, s.notify_on_complete) {
+            app.change_setting(Item::Notify, |s| s.notify_on_complete = v);
+        }
+        row_divider(ui, p);
+        if let Some(v) = switch_row(ui, app, p, Item::KeepAwake, s.keep_awake) {
+            app.change_setting(Item::KeepAwake, |s| s.keep_awake = v);
+        }
+    });
+}
+
+fn downloads(ui: &mut Ui, app: &mut MdmApp, s: &Settings, p: &ThemePalette) {
+    let lang = app.lang;
+    card(ui, p, |ui| {
+        let browse = t(lang, "Klasör seç", "Choose folder");
+        if path_row(
+            ui,
+            app,
+            p,
+            Item::Folder,
+            Field::DownloadDir,
+            "",
+            Some(browse),
+        ) {
+            app.pick_download_folder();
+        }
+        row_divider(ui, p);
+        number_row(ui, app, p, Item::Connections, Field::Connections, (1, ""));
+        row_divider(ui, p);
+        number_row(ui, app, p, Item::MaxConcurrent, Field::MaxConcurrent, (1, ""));
+        row_divider(ui, p);
+        let strategies = [
+            ("rename", t(lang, "Yeni ad ver (1)", "Rename (1)")),
+            ("overwrite", t(lang, "Üzerine yaz", "Overwrite")),
+            ("skip", t(lang, "Atla", "Skip")),
+        ];
+        let current = &s.duplicate_strategy;
+        if let Some(v) = choice_row(ui, app, p, Item::Duplicate, current, &strategies) {
+            app.change_setting(Item::Duplicate, |s| s.duplicate_strategy = v.into());
+        }
+        row_divider(ui, p);
+        if let Some(v) = switch_row(ui, app, p, Item::ServerDate, s.apply_server_timestamp) {
+            app.change_setting(Item::ServerDate, |s| s.apply_server_timestamp = v);
+        }
+        row_divider(ui, p);
+        if let Some(v) = switch_row(ui, app, p, Item::Defender, s.defender_scan_on_complete) {
+            app.change_setting(Item::Defender, |s| s.defender_scan_on_complete = v);
+        }
+        row_divider(ui, p);
+        let hint = t(lang, "İsteğe bağlı", "Optional");
+        path_row(
+            ui,
+            app,
+            p,
+            Item::PostCommand,
+            Field::PostCommand,
+            hint,
+            None,
+        );
+    });
+    card(ui, p, |ui| {
+        row(ui, app, p, Item::Categories, |ui, app| {
+            categories(ui, app, &s.download_dir, p);
+        });
+    });
+}
+
+fn categories(ui: &mut Ui, app: &mut MdmApp, download_dir: &str, p: &ThemePalette) {
+    let lang = app.lang;
+    heading(ui, Item::Categories, app, p);
+    if primary_button(
+        ui,
+        Some(icons::PLUS),
+        t(lang, "Yeni Kategori", "New Category"),
+        p,
+    )
+    .clicked()
+    {
+        app.category_modal.editing_id = None;
+        app.category_modal.name.clear();
+        app.category_modal.folder = download_dir.to_string();
+        app.category_modal.extensions.clear();
+        app.category_modal.url_patterns.clear();
+        app.category_modal.open = true;
+    }
+    ui.add_space(space::SM);
+
+    let cats = app.categories.clone();
+    if cats.is_empty() {
         ui.label(
-            egui::RichText::new(crate::i18n::t(
-                app.lang,
-                "Varsayılan indirme klasörü",
-                "Default download folder",
+            egui::RichText::new(t(
+                lang,
+                "Henüz kategori tanımlanmamış.",
+                "No categories configured yet.",
             ))
             .size(12.0)
-            .color(p.text_secondary),
+            .color(p.text_muted),
         );
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 122.0).max(160.0);
-            if ui
-                .add(egui::TextEdit::singleline(&mut app.settings_draft.download_dir).desired_width(w))
-                .changed()
-            {
-                app.settings_draft.dirty = true;
-            }
-            if secondary_button(
-                ui,
-                Some(icons::FOLDER),
-                crate::i18n::t(app.lang, "Klasör seç", "Choose folder"),
-                p,
-            )
-            .clicked()
-            {
-                app.pick_download_folder();
-            }
-        });
+        return;
+    }
 
-        ui.add_space(10.0);
-        ui.columns(2, |cols| {
-            cols[0].vertical(|ui| {
-                let conn_lbl = if app.lang.is_en() {
-                    format!("Default connections: {}", app.settings_draft.connections)
-                } else {
-                    format!("Varsayılan parça sayısı: {}", app.settings_draft.connections)
-                };
-                ui.label(
-                    egui::RichText::new(conn_lbl)
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                if ui
-                    .add(egui::Slider::new(&mut app.settings_draft.connections, 1..=16).show_value(false))
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-            });
-            cols[1].vertical(|ui| {
-                let conc_lbl = if app.lang.is_en() {
-                    format!("Concurrent downloads: {}", app.settings_draft.max_concurrent)
-                } else {
-                    format!("Eşzamanlı indirme: {}", app.settings_draft.max_concurrent)
-                };
-                ui.label(
-                    egui::RichText::new(conc_lbl)
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.settings_draft.max_concurrent, 1..=8)
-                            .show_value(false),
-                    )
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-            });
-        });
+    let mut save_cat: Option<crate::engine::persist::CategoryRecord> = None;
+    let mut del_cat_id: Option<String> = None;
+    let mut pick_cat_id: Option<String> = None;
 
-        ui.add_space(10.0);
-        ui.columns(2, |cols| {
-            cols[0].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(app.lang, "Yinelenen dosya davranışı", "Duplicate file handling"))
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                let dups = [
-                    crate::i18n::t(app.lang, "Yeniden adlandır", "Rename"),
-                    crate::i18n::t(app.lang, "Üzerine yaz", "Overwrite"),
-                    crate::i18n::t(app.lang, "Atla", "Skip"),
-                ];
-                let mut idx = app.settings_draft.duplicate_index.min(2);
-                egui::ComboBox::from_id_salt("set_dup_cb")
-                    .width(200.0)
-                    .selected_text(dups[idx])
-                    .show_ui(ui, |ui| {
-                        for (i, d) in dups.iter().enumerate() {
-                            if ui.selectable_value(&mut idx, i, *d).clicked() {
-                                app.settings_draft.duplicate_index = idx;
-                                app.save_instant_settings(|s| {
-                                    s.duplicate_strategy = match idx {
-                                        1 => "overwrite",
-                                        2 => "skip",
-                                        _ => "rename",
-                                    }
-                                    .into();
-                                });
-                            }
+    for c in cats {
+        let draft = app
+            .category_drafts
+            .entry(c.id.clone())
+            .or_insert_with(|| super::CategoryDraft {
+                name: c.name.clone(),
+                folder: c.folder.clone(),
+                extensions: c.extensions.clone(),
+                url_patterns: c.url_patterns.clone(),
+            });
+        let display_name = crate::i18n::category_display_name(lang, &c.id, &c.name);
+        let changed = draft.folder != c.folder
+            || draft.extensions != c.extensions
+            || draft.url_patterns != c.url_patterns
+            || draft.name != c.name;
+
+        Frame::new()
+            .fill(p.surface_subtle)
+            .stroke(Stroke::new(1.0, if changed { p.accent } else { p.border }))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.label(icon_rich(icons::TAG, 14.0, p.accent));
+                    ui.label(
+                        egui::RichText::new(&display_name)
+                            .font(FontId::new(13.0, semibold_family()))
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, Some(icons::TRASH), t(lang, "Sil", "Delete"), p)
+                            .clicked()
+                        {
+                            del_cat_id = Some(c.id.clone());
                         }
-                    });
-            });
-            cols[1].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(app.lang, "Arayüz dili", "Interface language"))
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                let langs = [
-                    crate::i18n::t(app.lang, "Sistem", "System"),
-                    "Türkçe",
-                    "English",
-                ];
-                let mut lidx = app.settings_draft.language_index.min(2);
-                egui::ComboBox::from_id_salt("set_lang_cb")
-                    .width(180.0)
-                    .selected_text(langs[lidx])
-                    .show_ui(ui, |ui| {
-                        for (i, l) in langs.iter().enumerate() {
-                            if ui.selectable_value(&mut lidx, i, *l).clicked() {
-                                app.settings_draft.language_index = lidx;
-                                let pref = match lidx {
-                                    1 => "tr",
-                                    2 => "en",
-                                    _ => "system",
-                                };
-                                app.lang = crate::i18n::resolve_lang(pref);
-                                app.save_instant_settings(|s| s.language = pref.into());
-                            }
-                        }
-                    });
-            });
-        });
-    });
-
-    card_frame(p).show(ui, |ui| {
-        section_label(
-            ui,
-            crate::i18n::t(app.lang, "SİSTEM & DAVRANIŞ", "SYSTEM & BEHAVIOR"),
-            p,
-        );
-        ui.add_space(4.0);
-
-        if toggle_row(
-            ui,
-            crate::i18n::t(app.lang, "Windows ile başlat", "Start with Windows"),
-            crate::i18n::t(
-                app.lang,
-                "Bilgisayar açılışında sistem tepsisinde başlatır (Görev Yöneticisi ayarına saygılı).",
-                "Starts minimized to the system tray at sign-in (respects Task Manager).",
-            ),
-            &mut app.settings_draft.start_with_windows,
-            p,
-        ) {
-            let val = app.settings_draft.start_with_windows;
-            crate::platform::apply_autostart(val);
-            app.save_instant_settings(|s| s.start_with_windows = val);
-        }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(
-                app.lang,
-                "Panodaki bağlantıları sessiz öner",
-                "Quietly suggest clipboard links",
-            ),
-            crate::i18n::t(
-                app.lang,
-                "İndirilebilir dosya uzantısı içeren bağlantıları kopyaladığınızda şerit gösterir.",
-                "Shows a banner when you copy a URL with a downloadable file extension.",
-            ),
-            &mut app.settings_draft.clipboard_watch,
-            p,
-        ) {
-            let val = app.settings_draft.clipboard_watch;
-            app.clipboard_enabled
-                .store(val, std::sync::atomic::Ordering::SeqCst);
-            app.save_instant_settings(|s| s.clipboard_watch = val);
-        }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(
-                app.lang,
-                "İndirme bitince bildirim göster",
-                "Show notification when finished",
-            ),
-            crate::i18n::t(
-                app.lang,
-                "Tamamlanan dosyalar için Windows bildirimi gönderir.",
-                "Sends a Windows notification for completed downloads.",
-            ),
-            &mut app.settings_draft.notify_on_complete,
-            p,
-        ) {
-            let val = app.settings_draft.notify_on_complete;
-            app.save_instant_settings(|s| s.notify_on_complete = val);
-        }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(
-                app.lang,
-                "Aktif indirme varken bilgisayarı uyanık tut",
-                "Keep PC awake while downloading",
-            ),
-            crate::i18n::t(
-                app.lang,
-                "Büyük indirmeler bitmeden sistemin uyku moduna girmesini önler.",
-                "Prevents the system from sleeping until active downloads finish.",
-            ),
-            &mut app.settings_draft.keep_awake,
-            p,
-        ) {
-            let val = app.settings_draft.keep_awake;
-            app.save_instant_settings(|s| s.keep_awake = val);
-        }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(
-                app.lang,
-                "Sunucu dosya tarihini uygula",
-                "Apply server file timestamp",
-            ),
-            crate::i18n::t(
-                app.lang,
-                "İndirilen dosyanın değiştirilme tarihini sunucunun Last-Modified değerine ayarlar.",
-                "Sets the downloaded file's modified date to the server's Last-Modified header.",
-            ),
-            &mut app.settings_draft.apply_server_timestamp,
-            p,
-        ) {
-            let val = app.settings_draft.apply_server_timestamp;
-            app.save_instant_settings(|s| s.apply_server_timestamp = val);
-        }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(
-                app.lang,
-                "Tamamlanınca Windows Defender ile tara",
-                "Scan with Windows Defender when finished",
-            ),
-            crate::i18n::t(
-                app.lang,
-                "Dosya indirildikten sonra arka planda hızlı güvenlik taraması çalıştırır.",
-                "Runs a quick background security scan after a file finishes downloading.",
-            ),
-            &mut app.settings_draft.defender_scan_on_complete,
-            p,
-        ) {
-            let val = app.settings_draft.defender_scan_on_complete;
-            app.save_instant_settings(|s| s.defender_scan_on_complete = val);
-        }
-    });
-}
-
-fn tab_folders_categories(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
-    card_frame(p).show(ui, |ui| {
-        section_label(
-            ui,
-            crate::i18n::t(app.lang, "VARSAYILAN İNDİRME KLASÖRÜ", "DEFAULT DOWNLOAD FOLDER"),
-            p,
-        );
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(crate::i18n::t(
-                app.lang,
-                "Hiçbir kategoriyle eşleşmeyen dosyalar bu klasöre indirilir.",
-                "Files that do not match any category rule are saved here.",
-            ))
-            .size(11.5)
-            .color(p.text_secondary),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 122.0).max(160.0);
-            if ui
-                .add(egui::TextEdit::singleline(&mut app.settings_draft.download_dir).desired_width(w))
-                .changed()
-            {
-                app.settings_draft.dirty = true;
-            }
-            if secondary_button(
-                ui,
-                Some(icons::FOLDER),
-                crate::i18n::t(app.lang, "Klasör seç", "Choose folder"),
-                p,
-            )
-            .clicked()
-            {
-                app.pick_download_folder();
-            }
-        });
-    });
-
-    card_frame(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            section_label(
-                ui,
-                crate::i18n::t(
-                    app.lang,
-                    "DOSYA TÜRÜNE GÖRE İNDİRME KLASÖRLERİ",
-                    "DOWNLOAD FOLDERS BY FILE TYPE",
-                ),
-                p,
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(
-                    ui,
-                    Some(icons::PLUS),
-                    crate::i18n::t(app.lang, "Yeni Kategori", "New Category"),
-                    p,
-                )
-                .clicked()
-                {
-                    app.category_modal.editing_id = None;
-                    app.category_modal.name.clear();
-                    app.category_modal.folder = app.settings_draft.download_dir.clone();
-                    app.category_modal.extensions.clear();
-                    app.category_modal.url_patterns.clear();
-                    app.category_modal.open = true;
-                }
-            });
-        });
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(crate::i18n::t(
-                app.lang,
-                "Video, Müzik, Belgeler, Arşivler veya Programlar gibi her tür için ayrı klasör ve uzantı belirleyebilirsiniz.",
-                "Assign a custom folder and extension rules for each file type (Video, Music, Documents, Archives, Programs, etc.).",
-            ))
-            .size(11.5)
-            .color(p.text_secondary),
-        );
-        ui.add_space(8.0);
-
-        let cats = app.categories.clone();
-        if cats.is_empty() {
-            ui.label(
-                egui::RichText::new(crate::i18n::t(
-                    app.lang,
-                    "Henüz kategori tanımlanmamış.",
-                    "No categories configured yet.",
-                ))
-                .size(12.0)
-                .color(p.text_muted),
-            );
-            return;
-        }
-
-        let mut save_cat: Option<crate::engine::persist::CategoryRecord> = None;
-        let mut del_cat_id: Option<String> = None;
-        let mut pick_cat_id: Option<String> = None;
-
-        for c in cats {
-            let draft = app
-                .category_drafts
-                .entry(c.id.clone())
-                .or_insert_with(|| super::CategoryDraft {
-                    name: c.name.clone(),
-                    folder: c.folder.clone(),
-                    extensions: c.extensions.clone(),
-                    url_patterns: c.url_patterns.clone(),
-                });
-            let display_name = crate::i18n::category_display_name(app.lang, &c.id, &c.name);
-            let changed = draft.folder != c.folder
-                || draft.extensions != c.extensions
-                || draft.url_patterns != c.url_patterns
-                || draft.name != c.name;
-
-            Frame::new()
-                .fill(p.surface_subtle)
-                .stroke(Stroke::new(1.0, if changed { p.accent } else { p.border }))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.horizontal(|ui| {
-                        ui.label(icon_rich(icons::TAG, 14.0, p.accent));
-                        ui.label(
-                            egui::RichText::new(&display_name)
-                                .font(FontId::new(13.0, semibold_family()))
-                                .color(p.text_primary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(
+                        if changed
+                            && primary_button(
                                 ui,
-                                Some(icons::TRASH),
-                                crate::i18n::t(app.lang, "Sil", "Delete"),
+                                Some(icons::CHECK),
+                                t(lang, "Kaydet", "Save"),
                                 p,
                             )
                             .clicked()
-                            {
-                                del_cat_id = Some(c.id.clone());
-                            }
-                            if changed
-                                && primary_button(
-                                    ui,
-                                    Some(icons::CHECK),
-                                    crate::i18n::t(app.lang, "Kaydet", "Save"),
-                                    p,
-                                )
-                                .clicked()
-                            {
-                                save_cat = Some(crate::engine::persist::CategoryRecord {
-                                    id: c.id.clone(),
-                                    name: draft.name.trim().to_string(),
-                                    folder: draft.folder.trim().to_string(),
-                                    extensions: draft.extensions.trim().to_string(),
-                                    url_patterns: draft.url_patterns.trim().to_string(),
-                                    priority: c.priority,
-                                });
-                            }
-                        });
+                        {
+                            save_cat = Some(crate::engine::persist::CategoryRecord {
+                                id: c.id.clone(),
+                                name: draft.name.trim().to_string(),
+                                folder: draft.folder.trim().to_string(),
+                                extensions: draft.extensions.trim().to_string(),
+                                url_patterns: draft.url_patterns.trim().to_string(),
+                                priority: c.priority,
+                            });
+                        }
                     });
+                });
 
-                    ui.horizontal(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(t(lang, "Klasör:", "Folder:"))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    let w = (ui.available_width() - 96.0).max(140.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.folder)
+                            .desired_width(w)
+                            .hint_text(t(lang, "Varsayılan klasörü kullan", "Use default folder")),
+                    );
+                    if secondary_button(ui, Some(icons::FOLDER), t(lang, "Seç", "Browse"), p)
+                        .clicked()
+                    {
+                        pick_cat_id = Some(c.id.clone());
+                    }
+                });
+                if !draft.folder.trim().is_empty() && !Path::new(draft.folder.trim()).is_absolute() {
+                    let resolved =
+                        crate::engine::queue::resolve_folder_against(download_dir, &draft.folder);
+                    ui.label(
+                        egui::RichText::new(format!("→ {resolved}"))
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                }
+
+                ui.columns(2, |cols| {
+                    cols[0].horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(crate::i18n::t(app.lang, "Klasör:", "Folder:"))
+                            egui::RichText::new(t(lang, "Uzantılar:", "Extensions:"))
                                 .size(11.5)
                                 .color(p.text_secondary),
                         );
-                        let w = (ui.available_width() - 96.0).max(140.0);
                         ui.add(
-                            egui::TextEdit::singleline(&mut draft.folder)
-                                .desired_width(w)
-                                .hint_text(crate::i18n::t(app.lang, "Varsayılan klasörü kullan", "Use default folder")),
+                            egui::TextEdit::singleline(&mut draft.extensions)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("mp4, mkv, webm"),
                         );
-                        if secondary_button(
-                            ui,
-                            Some(icons::FOLDER),
-                            crate::i18n::t(app.lang, "Seç", "Browse"),
-                            p,
-                        )
-                        .clicked()
-                        {
-                            pick_cat_id = Some(c.id.clone());
-                        }
                     });
-                    if !draft.folder.trim().is_empty() && !std::path::Path::new(draft.folder.trim()).is_absolute() {
-                        let resolved = crate::engine::queue::resolve_folder_against(
-                            &app.settings_draft.download_dir,
-                            &draft.folder,
-                        );
+                    cols[1].horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("→ {resolved}"))
-                                .size(11.0)
-                                .color(p.text_muted),
+                            egui::RichText::new(t(lang, "URL deseni:", "URL pattern:"))
+                                .size(11.5)
+                                .color(p.text_secondary),
                         );
-                    }
-
-                    ui.columns(2, |cols| {
-                        cols[0].horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(crate::i18n::t(app.lang, "Uzantılar:", "Extensions:"))
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.extensions)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("mp4, mkv, webm"),
-                            );
-                        });
-                        cols[1].horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(crate::i18n::t(app.lang, "URL deseni:", "URL pattern:"))
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.url_patterns)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("youtube.com"),
-                            );
-                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.url_patterns)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("youtube.com"),
+                        );
                     });
                 });
-            ui.add_space(4.0);
-        }
-
-        if let Some(cid) = pick_cat_id {
-            app.pick_category_folder(cid);
-        }
-        if let Some(cid) = del_cat_id {
-            app.category_drafts.remove(&cid);
-            app.delete_category(&cid);
-        }
-        if let Some(rec) = save_cat {
-            match app.manager.save_category(&rec) {
-                Ok(()) => {
-                    app.category_drafts.remove(&rec.id);
-                    app.reload_management_lists();
-                    app.push_toast(
-                        super::widgets::ToastKind::Success,
-                        crate::i18n::t(app.lang, "Kategori klasörü kaydedildi.", "Category folder saved."),
-                    );
-                }
-                Err(err) => app.push_toast(super::widgets::ToastKind::Error, err.to_string()),
-            }
-        }
-    });
-}
-
-fn tab_appearance(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
-    card_frame(p).show(ui, |ui| {
-        section_label(ui, crate::i18n::t(app.lang, "TEMA", "THEME"), p);
-        ui.add_space(6.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
-                if theme_card(ui, mode, app.theme_mode == mode, app.lang, p) {
-                    app.set_theme_mode(mode);
-                }
-            }
-        });
-    });
-
-    card_frame(p).show(ui, |ui| {
-        section_label(ui, crate::i18n::t(app.lang, "VURGU RENGİ", "ACCENT COLOR"), p);
-        ui.add_space(8.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for preset in AccentPreset::ALL {
-                let selected = app.accent_preset == preset;
-                let swatch = preset.swatch(p.dark);
-                let size = Vec2::new(112.0, 40.0);
-                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                let bg = if selected || resp.hovered() {
-                    p.surface_hover
-                } else {
-                    p.surface_subtle
-                };
-                let stroke = if selected {
-                    Stroke::new(1.5, p.border_strong)
-                } else {
-                    Stroke::new(1.0, p.border)
-                };
-                ui.painter()
-                    .rect(rect, CornerRadius::same(10), bg, stroke, StrokeKind::Inside);
-                let dot_center = egui::pos2(rect.left() + 20.0, rect.center().y);
-                ui.painter().circle_filled(dot_center, 9.0, swatch);
-                if selected {
-                    ui.painter().text(
-                        dot_center,
-                        Align2::CENTER_CENTER,
-                        icons::CHECK,
-                        FontId::new(10.0, icon_family()),
-                        preset.on_solid(),
-                    );
-                }
-                ui.painter().text(
-                    egui::pos2(rect.left() + 36.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    preset.label_lang(app.lang),
-                    FontId::new(12.5, semibold_family()),
-                    p.text_primary,
-                );
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    app.set_accent_preset(preset);
-                }
-            }
-        });
-    });
-
-    card_frame(p).show(ui, |ui| {
-        section_label(ui, crate::i18n::t(app.lang, "PENCERE MATERYALİ", "WINDOW MATERIAL"), p);
+            });
         ui.add_space(4.0);
-        let subtitle = if app.mica_requested && app.mica_active {
-            crate::i18n::t(app.lang, "Windows 11 Mica şu anda etkin. Pencere arka planı masaüstü tonunuzla yumuşakça harmanlanır.", "Windows 11 Mica is active. The window blends softly with your desktop tone.")
-        } else if app.mica_requested && !app.mica_active {
-            crate::i18n::t(app.lang, "Bu sistemde Mica desteklenmediği için opak yumuşak yüzey otomatik olarak kullanılıyor.", "Mica is not supported on this system, so an opaque soft surface is used automatically.")
-        } else {
-            crate::i18n::t(app.lang, "Etkinleştirildiğinde Windows 11 sistemlerde yumuşak yarı saydam Mica efekti uygulanır.", "When enabled, applies a soft translucent Mica backdrop on Windows 11.")
-        };
-        if toggle_row(
-            ui,
-            crate::i18n::t(app.lang, "Windows 11 Mica efekti", "Windows 11 Mica effect"),
-            subtitle,
-            &mut app.mica_requested,
-            p,
-        ) {
-            app.set_mica_enabled(app.mica_requested);
-        }
-    });
-}
-
-fn tab_network(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
-    card_frame(p).show(ui, |ui| {
-        section_label(ui, crate::i18n::t(app.lang, "HIZ SINIRI & PERFORMANS", "SPEED LIMIT & PERFORMANCE"), p);
-        ui.add_space(6.0);
-
-        ui.columns(2, |cols| {
-            cols[0].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(app.lang, "Global hız sınırı (KB/s, 0 = limitsiz)", "Global speed limit (KB/s, 0 = unlimited)"))
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.settings_draft.speed_limit_kbps)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-            });
-            cols[1].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(app.lang, "Hız sınırı modu", "Speed limit mode"))
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                let modes = [
-                    crate::i18n::t(app.lang, "Kapalı", "Off"),
-                    crate::i18n::t(app.lang, "Her zaman", "Always"),
-                    crate::i18n::t(app.lang, "Bilgisayar meşgulken", "When busy"),
-                ];
-                let mut idx = app.settings_draft.speed_mode_index.min(2);
-                egui::ComboBox::from_id_salt("set_spd_mode_cb")
-                    .width(220.0)
-                    .selected_text(modes[idx])
-                    .show_ui(ui, |ui| {
-                        for (i, m) in modes.iter().enumerate() {
-                            if ui.selectable_value(&mut idx, i, *m).clicked() {
-                                app.settings_draft.speed_mode_index = idx;
-                                app.settings_draft.dirty = true;
-                            }
-                        }
-                    });
-            });
-        });
-
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(crate::i18n::t(
-                app.lang,
-                "Proxy URL (ör. http://127.0.0.1:8080 veya socks5h://127.0.0.1:1080)",
-                "Proxy URL (e.g. http://127.0.0.1:8080 or socks5h://127.0.0.1:1080)",
-            ))
-            .size(12.0)
-            .color(p.text_secondary),
-        );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut app.settings_draft.proxy_url)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(crate::i18n::t(app.lang, "Doğrudan bağlantı", "Direct connection")),
-            )
-            .changed()
-        {
-            app.settings_draft.dirty = true;
-        }
-
-        ui.add_space(10.0);
-        ui.columns(2, |cols| {
-            cols[0].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(
-                        app.lang,
-                        "Okuma zaman aşımı (saniye)",
-                        "Read timeout (seconds)",
-                    ))
-                    .size(12.0)
-                    .color(p.text_secondary),
-                );
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.settings_draft.read_timeout_secs)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-            });
-            cols[1].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(
-                        app.lang,
-                        "Bellek bütçesi (MB, 4–256)",
-                        "Memory budget (MB, 4–256)",
-                    ))
-                    .size(12.0)
-                    .color(p.text_secondary),
-                );
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.settings_draft.memory_budget_mb)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(crate::i18n::t(app.lang, "Özel User-Agent (isteğe bağlı)", "Custom User-Agent (optional)"))
-                .size(12.0)
-                .color(p.text_secondary),
-        );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut app.settings_draft.user_agent)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(crate::i18n::t(app.lang, "Varsayılan tarayıcı başlığı", "Default browser User-Agent")),
-            )
-            .changed()
-        {
-            app.settings_draft.dirty = true;
-        }
-
-        ui.add_space(10.0);
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(app.lang, "Yalnızca HTTP/1.1 kullan", "Use HTTP/1.1 only"),
-            crate::i18n::t(
-                app.lang,
-                "Çok bağlantılı parçalı indirmelerde daha kararlı akış sağlar.",
-                "Provides more reliable streaming for multi-connection segmented downloads.",
-            ),
-            &mut app.settings_draft.http1_only,
-            p,
-        ) {
-            let val = app.settings_draft.http1_only;
-            app.save_instant_settings(|s| s.http1_only = val);
-        }
-    });
-}
-
-fn tab_browser(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
-    let is_portable = mdm_proto::portable::is_portable();
-    if is_portable {
-        Frame::new()
-            .fill(p.accent_soft)
-            .stroke(Stroke::new(1.0, p.accent))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(
-                        app.lang,
-                        "Taşınabilir (Portable) Mod: USB'de iz bırakmamak için tarayıcı kaydı otomatik yapılmaz. Bağlamak için aşağıdan tek tıkla kaydedebilir, çıkarırken temizleyebilirsiniz.",
-                        "Portable Mode: Native host registration is not automatic to keep zero traces. Register with one click below and clean up before unplugging.",
-                    ))
-                    .size(12.0)
-                    .color(p.text_primary),
-                );
-            });
     }
 
-    // In-app Browser Extension Hub
-    card_frame(p).show(ui, |ui| {
-        section_label(
-            ui,
-            crate::i18n::t(app.lang, "EKLENTİ MERKEZİ & NATIVE HOST", "EXTENSION HUB & NATIVE HOST"),
-            p,
+    if let Some(cid) = pick_cat_id {
+        app.pick_category_folder(cid);
+    }
+    if let Some(cid) = del_cat_id {
+        app.category_drafts.remove(&cid);
+        app.delete_category(&cid);
+    }
+    if let Some(rec) = save_cat {
+        match app.manager.save_category(&rec) {
+            Ok(()) => {
+                app.category_drafts.remove(&rec.id);
+                app.reload_management_lists();
+                app.push_toast(
+                    super::widgets::ToastKind::Success,
+                    t(lang, "Kategori klasörü kaydedildi.", "Category folder saved."),
+                );
+            }
+            Err(err) => app.push_toast(super::widgets::ToastKind::Error, err.to_string()),
+        }
+    }
+}
+
+fn network(ui: &mut Ui, app: &mut MdmApp, s: &Settings, p: &ThemePalette) {
+    let lang = app.lang;
+    card(ui, p, |ui| {
+        number_row(ui, app, p, Item::SpeedLimit, Field::SpeedLimit, (128, "KB/s"));
+        if s.speed_limit_bps > 0 && s.speed_limit_mode == "off" {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "Sınır şu an uygulanmıyor; aşağıdan ne zaman geçerli olacağını seçin.",
+                    "The limit is not applied now; choose below when it should be.",
+                ))
+                .size(text_size::SMALL)
+                .color(p.warning),
+            );
+        }
+        row_divider(ui, p);
+        let modes = [
+            ("off", t(lang, "Kapalı", "Off")),
+            ("always", t(lang, "Her zaman", "Always")),
+            ("when_busy", t(lang, "Bilgisayar meşgulken", "While the PC is busy")),
+        ];
+        let current = &s.speed_limit_mode;
+        if let Some(v) = choice_row(ui, app, p, Item::SpeedMode, current, &modes) {
+            app.change_setting(Item::SpeedMode, |s| s.speed_limit_mode = v.into());
+        }
+        row_divider(ui, p);
+        row(ui, app, p, Item::Proxy, |ui, app| {
+            heading(ui, Item::Proxy, app, p);
+            let hint = t(lang, "Windows ayarı", "Windows setting");
+            text_field(ui, app, Field::Proxy, Item::Proxy.title(lang), hint, None, p);
+            if app.settings_page.edits.contains_key(&Field::Proxy) {
+                ui.horizontal(|ui| {
+                    if primary_button(ui, Some(icons::CHECK), t(lang, "Uygula", "Apply"), p)
+                        .clicked()
+                    {
+                        app.commit_setting(Field::Proxy);
+                    }
+                    if secondary_button(ui, None, t(lang, "Geri al", "Revert"), p).clicked() {
+                        app.settings_page.edits.remove(&Field::Proxy);
+                    }
+                });
+            }
+        });
+        row_divider(ui, p);
+        row(ui, app, p, Item::HostLimits, |ui, app| host_limits(ui, app, p));
+    });
+    advanced(ui, app, p, |ui, app| {
+        if let Some(v) = switch_row(ui, app, p, Item::Http1, s.http1_only) {
+            app.change_setting(Item::Http1, |s| s.http1_only = v);
+        }
+        row_divider(ui, p);
+        let seconds = t(lang, "sn", "s");
+        number_row(ui, app, p, Item::Timeout, Field::Timeout, (5, seconds));
+        row_divider(ui, p);
+        number_row(ui, app, p, Item::Memory, Field::Memory, (4, "MB"));
+        row_divider(ui, p);
+        let hint = t(lang, "Varsayılan tarayıcı başlığı", "Default browser header");
+        path_row(ui, app, p, Item::UserAgent, Field::UserAgent, hint, None);
+    });
+}
+
+fn host_limits(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    heading(ui, Item::HostLimits, app, p);
+    if app.host_limits_list.is_empty() {
+        ui.label(
+            egui::RichText::new(t(lang, "Kayıtlı limit yok.", "No throttled hosts recorded."))
+                .size(12.0)
+                .color(p.text_muted),
         );
-        ui.add_space(4.0);
-
-        let ext_info = crate::ipc::extension_connection_info();
-        let app_ver = env!("CARGO_PKG_VERSION");
-        let latest_tag = app.latest_release.as_ref().map(|r| r.tag.clone());
-        let (conn_text, conn_col) = match (ext_info.extension_version.as_deref(), ext_info.last_seen_unix) {
-            (Some(v), Some(_)) => {
-                let ext_sv = crate::updater::SemVer::parse(v);
-                let target_sv = latest_tag
-                    .as_deref()
-                    .and_then(crate::updater::SemVer::parse)
-                    .or_else(|| crate::updater::SemVer::parse(app_ver));
-                let outdated = matches!((ext_sv, target_sv), (Some(e), Some(t)) if t.is_newer_than(&e));
-                if outdated {
-                    let target_lbl = latest_tag.as_deref().unwrap_or(app_ver);
-                    (
-                        if app.lang.is_en() {
-                            format!("Connected · v{v} → update available ({target_lbl})")
-                        } else {
-                            format!("Bağlı · v{v} → güncelleme mevcut ({target_lbl})")
-                        },
-                        p.warning,
-                    )
-                } else {
-                    (
-                        if app.lang.is_en() {
-                            format!("Connected & up to date · v{v} · {} ping(s)", ext_info.ping_count)
-                        } else {
-                            format!("Bağlı ve güncel · v{v} · {} ping", ext_info.ping_count)
-                        },
-                        p.success,
-                    )
-                }
-            }
-            _ => (
-                crate::i18n::t(
-                    app.lang,
-                    "Bağlı değil — aşağıdaki tek tık butonlarıyla eklentiyi kurabilirsiniz.",
-                    "Not connected yet — install an extension with one click below.",
-                )
-                .into(),
-                p.text_secondary,
-            ),
-        };
-        ui.label(egui::RichText::new(conn_text).size(12.0).color(conn_col));
-        ui.add_space(8.0);
-
-        ui.horizontal_wrapped(|ui| {
-            if primary_button(
-                ui,
-                Some(icons::FIRE),
-                if app.extension_action_busy {
-                    crate::i18n::t(app.lang, "İşleniyor…", "Working…")
-                } else {
-                    crate::i18n::t(app.lang, "Firefox Eklentisini Kur / Güncelle", "Install / Update Firefox Extension")
-                },
-                p,
-            )
-            .clicked()
-                && !app.extension_action_busy
-            {
-                app.install_firefox_ext_async();
-            }
-            if secondary_button(
-                ui,
-                Some(icons::GLOBE),
-                crate::i18n::t(app.lang, "Chromium Paketini Kur / Güncelle", "Install / Update Chromium Pack"),
-                p,
-            )
-            .clicked()
-                && !app.extension_action_busy
-            {
-                app.install_chromium_ext_async();
-            }
-            if secondary_button(
-                ui,
-                Some(icons::PLUGS_CONNECTED),
-                crate::i18n::t(app.lang, "Native Host Onar", "Repair Native Host"),
-                p,
-            )
-            .clicked()
-            {
-                app.register_native_host_now();
-            }
-            if secondary_button(
-                ui,
-                Some(icons::TRASH),
-                crate::i18n::t(app.lang, "Kayıtları Temizle", "Unregister / Clean"),
-                p,
-            )
-            .clicked()
-            {
-                app.unregister_native_host_now();
-            }
-            if secondary_button(
-                ui,
-                Some(icons::ARROWS_CLOCKWISE),
-                crate::i18n::t(app.lang, "Yenile", "Refresh"),
-                p,
-            )
-            .clicked()
-            {
+        return;
+    }
+    for hl in app.host_limits_list.clone() {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} · max {}", hl.host, hl.max_connections))
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            if secondary_button(ui, None, t(lang, "Sıfırla", "Reset"), p).clicked() {
+                let _ = app.manager.reset_host_limit(&hl.host);
                 app.refresh_diagnostics_async();
             }
         });
+    }
+    if secondary_button(
+        ui,
+        Some(icons::TRASH),
+        t(lang, "Tümünü sıfırla", "Reset all"),
+        p,
+    )
+    .clicked()
+    {
+        let _ = app.manager.reset_all_host_limits();
+        app.host_limits_list.clear();
+    }
+}
 
-        ui.add_space(8.0);
-        for b in &app.browsers_status {
-            let status_txt = if !b.installed {
-                crate::i18n::t(app.lang, "Kurulu değil", "Not installed")
-            } else if b.registered && b.host_exists {
-                crate::i18n::t(app.lang, "Hazır", "Ready")
-            } else if b.registered {
-                crate::i18n::t(app.lang, "Host yolu eksik", "Host missing")
-            } else {
-                crate::i18n::t(app.lang, "Kayıtlı değil", "Unregistered")
-            };
-            let color = if b.registered && b.host_exists {
-                p.success
-            } else if b.installed {
-                p.warning
-            } else {
-                p.text_muted
-            };
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(b.name).size(12.0).color(p.text_primary));
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(egui::RichText::new(status_txt).size(11.5).color(color));
-                });
-            });
-        }
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if secondary_button(
-                ui,
-                Some(icons::FOLDER_OPEN),
-                crate::i18n::t(app.lang, "Manifest klasörünü aç", "Open manifest folder"),
-                p,
-            )
-            .clicked()
-            {
-                crate::platform::open_path(&crate::manifest_dir().to_string_lossy());
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    let ext_dir = dir.join("extension");
-                    if ext_dir.exists()
-                        && secondary_button(
-                            ui,
-                            Some(icons::PUZZLE_PIECE),
-                            crate::i18n::t(app.lang, "Eklenti klasörünü aç", "Open extension folder"),
-                            p,
-                        )
-                        .clicked()
-                    {
-                        crate::platform::open_path(&ext_dir.to_string_lossy());
+fn appearance(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    card(ui, p, |ui| {
+        row(ui, app, p, Item::Theme, |ui, app| {
+            heading(ui, Item::Theme, app, p);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                    if theme_card(ui, mode, app.theme_mode == mode, app.lang, p) {
+                        app.set_theme_mode(mode);
+                        app.settings_page.saved = Some((Target::Item(Item::Theme), Instant::now()));
                     }
                 }
+            });
+        });
+    });
+    card(ui, p, |ui| {
+        row(ui, app, p, Item::Accent, |ui, app| {
+            heading(ui, Item::Accent, app, p);
+            accents(ui, app, p);
+        });
+    });
+    card(ui, p, |ui| {
+        row(ui, app, p, Item::Motion, |ui, app| {
+            let prefs = [MotionPref::System, MotionPref::Full, MotionPref::Reduced];
+            let labels = prefs.map(|pref| pref.label_lang(lang));
+            let mut active = prefs
+                .iter()
+                .position(|&m| m == app.motion_pref)
+                .unwrap_or(0);
+            heading(ui, Item::Motion, app, p);
+            if segmented_tabs(ui, &labels, &mut active, p) {
+                app.set_motion_pref(prefs[active]);
+                app.settings_page.saved = Some((Target::Item(Item::Motion), Instant::now()));
             }
         });
     });
-
-    card_frame(p).show(ui, |ui| {
-        section_label(
-            ui,
-            crate::i18n::t(app.lang, "TARAYICI YAKALAMA", "BROWSER CAPTURE"),
-            p,
-        );
-        ui.add_space(4.0);
-
-        if toggle_row(
-            ui,
-            crate::i18n::t(app.lang, "Tarayıcı yakalama aktif", "Browser capture enabled"),
-            crate::i18n::t(
-                app.lang,
-                "Firefox ve Chromium eklentilerinden gelen indirmeleri otomatik devralır.",
-                "Automatically captures downloads from Firefox and Chromium extensions.",
-            ),
-            &mut app.settings_draft.capture_enabled,
-            p,
-        ) {
-            let val = app.settings_draft.capture_enabled;
-            app.save_instant_settings(|s| s.capture_enabled = val);
+    card(ui, p, |ui| {
+        let on = app.mica_requested;
+        if let Some(v) = switch_row(ui, app, p, Item::Mica, on) {
+            app.set_mica_enabled(v);
+            app.settings_page.saved = Some((Target::Item(Item::Mica), Instant::now()));
         }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(
-                app.lang,
-                "İndirme yakalandığında küçük pencere göster",
-                "Show compact capture dialog on browser capture",
-            ),
-            crate::i18n::t(
-                app.lang,
-                "Açıkken ana pencere gizli kalır ve IDM benzeri küçük onay penceresi açılır.",
-                "When enabled, the main window stays hidden and a compact IDM-style dialog opens.",
-            ),
-            &mut app.settings_draft.confirm_browser_capture,
-            p,
-        ) {
-            let val = app.settings_draft.confirm_browser_capture;
-            app.save_instant_settings(|s| s.confirm_browser_capture = val);
-        }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(app.lang, "Sadece Alt basılıyken yakala (hold-to-capture)", "Capture only while holding Alt"),
-            crate::i18n::t(
-                app.lang,
-                "Kapalıyken Alt basılı tutmak indirmeyi tarayıcıda bırakır.",
-                "When disabled, holding Alt keeps the download in the browser.",
-            ),
-            &mut app.settings_draft.hold_to_capture,
-            p,
-        ) {
-            let val = app.settings_draft.hold_to_capture;
-            app.save_instant_settings(|s| s.hold_to_capture = val);
-        }
-        row_divider(ui, p);
-        if toggle_row(
-            ui,
-            crate::i18n::t(app.lang, "Gizli (incognito) sekmelerden yakala", "Capture from incognito/private tabs"),
-            crate::i18n::t(
-                app.lang,
-                "Varsayılan kapalı; çerezler yalnızca RAM'de tutulur.",
-                "Disabled by default; incognito cookies stay in RAM only.",
-            ),
-            &mut app.settings_draft.allow_incognito_capture,
-            p,
-        ) {
-            let val = app.settings_draft.allow_incognito_capture;
-            app.save_instant_settings(|s| s.allow_incognito_capture = val);
-        }
-
-        ui.add_space(10.0);
-        row_divider(ui, p);
-        ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            cols[0].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(app.lang, "Minimum yakalama boyutu (KB)", "Minimum capture size (KB)"))
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.settings_draft.min_capture_kb)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-            });
-            cols[1].vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(app.lang, "Hariç tutulan siteler (virgülle)", "Excluded sites (comma-separated)"))
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.settings_draft.excluded_sites)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("example.com, bank.com"),
-                    )
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-            });
-        });
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(crate::i18n::t(
-                app.lang,
-                "Ek izinli Chromium eklenti kimlikleri (mağaza / özel ID, virgülle)",
-                "Extra allowed Chromium extension IDs (store / custom, comma-separated)",
-            ))
-            .size(12.0)
-            .color(p.text_secondary),
-        );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut app.settings_draft.extra_chromium_ids)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("32 chars (a-p)"),
-            )
-            .changed()
-        {
-            app.settings_draft.dirty = true;
+        if app.mica_requested && !app.mica_active {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "Bu Windows sürümü desteklemiyor; düz arka plan kullanılıyor.",
+                    "This Windows version does not support it; a solid background is used.",
+                ))
+                .size(text_size::SMALL)
+                .color(p.text_muted),
+            );
         }
     });
 }
 
-fn tab_tools(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
-    use crate::engine::external::ToolKind;
-
-    card_frame(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            section_label(
-                ui,
-                crate::i18n::t(app.lang, "MEDYA ARAÇLARI (İSTEĞE BAĞLI)", "MEDIA TOOLS (OPTIONAL)"),
-                p,
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(
-                    ui,
-                    Some(icons::ARROWS_CLOCKWISE),
-                    crate::i18n::t(app.lang, "Tara", "Scan"),
-                    p,
+fn accents(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for preset in AccentPreset::ALL {
+            let selected = app.accent_preset == preset;
+            let swatch = preset.swatch(p.dark);
+            let size = Vec2::new(112.0, 40.0);
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::RadioButton,
+                    true,
+                    selected,
+                    preset.label_lang(app.lang),
                 )
-                .clicked()
-                {
-                    app.refresh_diagnostics_async();
-                }
-                let any_missing = ["yt-dlp", "ffmpeg", "deno"].iter().any(|name| {
-                    !app.tools_status.iter().any(|(n, info)| n == name && info.is_some())
-                });
-                if any_missing
-                    && primary_button(
-                        ui,
-                        Some(icons::DOWNLOAD_SIMPLE),
-                        crate::i18n::t(app.lang, "Tümünü Kur", "Install All"),
-                        p,
-                    )
-                    .clicked()
-                {
-                    app.install_all_missing_tools_async();
-                }
             });
-        });
-        ui.add_space(6.0);
-
-        Frame::new()
-            .fill(p.accent_soft)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::t(
-                        app.lang,
-                        "Normal dosya indirmeleri (ZIP, PDF, EXE vb.) için bu araçlara gerek yoktur. YouTube ve yüksek kaliteli HLS/DASH videolarını çözüp birleştirmek için isteğe bağlı olarak tek tıkla kurabilirsiniz.",
-                        "These tools are NOT required for regular file downloads (ZIP, PDF, EXE, etc.). Install them optionally with one click to resolve and merge YouTube and high-quality HLS/DASH streams.",
-                    ))
-                    .size(11.5)
-                    .color(p.text_primary),
+            let bg = if selected || resp.hovered() {
+                p.surface_hover
+            } else {
+                p.surface_subtle
+            };
+            let stroke = if selected || resp.has_focus() {
+                Stroke::new(1.5, p.border_strong)
+            } else {
+                Stroke::new(1.0, p.border)
+            };
+            ui.painter()
+                .rect(rect, CornerRadius::same(10), bg, stroke, StrokeKind::Inside);
+            let dot_center = egui::pos2(rect.left() + 20.0, rect.center().y);
+            ui.painter().circle_filled(dot_center, 9.0, swatch);
+            if selected {
+                ui.painter().text(
+                    dot_center,
+                    Align2::CENTER_CENTER,
+                    icons::CHECK,
+                    FontId::new(10.0, icon_family()),
+                    preset.on_solid(),
                 );
-            });
-        ui.add_space(8.0);
-
-        let tool_defs = [
-            (
-                "yt-dlp",
-                ToolKind::YtDlp,
-                crate::i18n::t(
-                    app.lang,
-                    "YouTube, Vimeo, Twitch ve diğer video sitelerinden kalite seçenekli indirme sağlar.",
-                    "Resolves streams and quality options from YouTube, Vimeo, Twitch, and other video sites.",
-                ),
-            ),
-            (
-                "ffmpeg",
-                ToolKind::Ffmpeg,
-                crate::i18n::t(
-                    app.lang,
-                    "Ayrı inen video ve ses akışlarını kayıpsız olarak tek .mp4/.mkv dosyasında birleştirir.",
-                    "Losslessly merges separate video and audio tracks into a single .mp4/.mkv file.",
-                ),
-            ),
-            (
-                "deno",
-                ToolKind::Deno,
-                crate::i18n::t(
-                    app.lang,
-                    "YouTube'un JavaScript imza doğrulamaları için yt-dlp'nin kullandığı hafif yardımcı.",
-                    "Lightweight JavaScript runtime used by yt-dlp for YouTube player signature challenges.",
-                ),
-            ),
-        ];
-
-        for (name, kind, desc) in tool_defs {
-            let info_opt = app
-                .tools_status
-                .iter()
-                .find(|(n, _)| n == name)
-                .and_then(|(_, i)| i.clone());
-            let progress_opt = app.tool_install_progress.get(name).cloned();
-
-            Frame::new()
-                .fill(p.surface_subtle)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width((ui.available_width() - 130.0).max(160.0));
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(name)
-                                        .font(FontId::new(13.0, semibold_family()))
-                                        .color(p.text_primary),
-                                );
-                                let (badge_txt, badge_col) = match &info_opt {
-                                    Some(info) => (
-                                        format!("{} ({})", crate::i18n::t(app.lang, "Kurulu", "Installed"), info.version.as_deref().unwrap_or("ok")),
-                                        p.success,
-                                    ),
-                                    None => (
-                                        crate::i18n::t(app.lang, "İsteğe bağlı · Kurulu değil", "Optional · Not installed").to_string(),
-                                        p.text_muted,
-                                    ),
-                                };
-                                ui.label(egui::RichText::new(badge_txt).size(11.0).color(badge_col));
-                            });
-                            ui.add(egui::Label::new(egui::RichText::new(desc).size(11.5).color(p.text_secondary)).wrap());
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if let Some((pct, ref lbl)) = progress_opt {
-                                ui.label(egui::RichText::new(format!("{}% · {lbl}", (pct * 100.0).round() as i32)).size(11.0).color(p.accent));
-                            } else {
-                                let btn_txt = if info_opt.is_some() {
-                                    crate::i18n::t(app.lang, "Güncelle", "Update")
-                                } else {
-                                    crate::i18n::t(app.lang, "Kur", "Install")
-                                };
-                                if secondary_button(ui, Some(icons::DOWNLOAD_SIMPLE), btn_txt, p).clicked() {
-                                    app.install_tool_async(kind);
-                                }
-                            }
-                        });
-                    });
-                    if let Some((pct, _)) = progress_opt {
-                        ui.add_space(4.0);
-                        ui.add(egui::ProgressBar::new(pct).desired_height(5.0));
-                    }
-                });
-            ui.add_space(4.0);
+            }
+            ui.painter().text(
+                egui::pos2(rect.left() + 36.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                preset.label_lang(app.lang),
+                FontId::new(12.5, semibold_family()),
+                p.text_primary,
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                app.set_accent_preset(preset);
+                app.settings_page.saved = Some((Target::Item(Item::Accent), Instant::now()));
+            }
         }
+    });
+}
 
-        ui.add_space(4.0);
-        egui::CollapsingHeader::new(
-            egui::RichText::new(crate::i18n::t(
-                app.lang,
-                "Gelişmiş: Özel Araç Yolları",
-                "Advanced: Custom Tool Paths",
+fn tools(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    card(ui, p, |ui| {
+        row(ui, app, p, Item::ToolStatus, |ui, app| tool_status(ui, app, p));
+    });
+    advanced(ui, app, p, |ui, app| {
+        let hint = t(lang, "Otomatik algıla", "Auto-detect");
+        let browse = Some(t(lang, "Seç", "Browse"));
+        if path_row(ui, app, p, Item::FfmpegPath, Field::Ffmpeg, hint, browse) {
+            app.pick_tool_exe(true);
+        }
+        row_divider(ui, p);
+        if path_row(ui, app, p, Item::YtdlpPath, Field::Ytdlp, hint, browse) {
+            app.pick_tool_exe(false);
+        }
+        row_divider(ui, p);
+        if path_row(ui, app, p, Item::DenoPath, Field::Deno, hint, browse) {
+            app.pick_deno_exe();
+        }
+    });
+}
+
+fn tool_status(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    heading(ui, Item::ToolStatus, app, p);
+    ui.horizontal_wrapped(|ui| {
+        if secondary_button(
+            ui,
+            Some(icons::ARROWS_CLOCKWISE),
+            t(lang, "Tara", "Scan"),
+            p,
+        )
+        .clicked()
+        {
+            app.refresh_diagnostics_async();
+        }
+        let any_missing = ["yt-dlp", "ffmpeg", "deno"].iter().any(|name| {
+            !app.tools_status
+                .iter()
+                .any(|(n, info)| n == name && info.is_some())
+        });
+        if any_missing
+            && primary_button(
+                ui,
+                Some(icons::DOWNLOAD_SIMPLE),
+                t(lang, "Tümünü Kur", "Install All"),
+                p,
+            )
+            .clicked()
+        {
+            app.install_all_missing_tools_async();
+        }
+    });
+    ui.add_space(space::XS);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(t(
+                lang,
+                "Normal dosya indirmeleri için gerekmez; video siteleri içindir.",
+                "Not needed for regular files; they are for video sites.",
             ))
-            .size(12.0)
+            .size(text_size::SMALL)
             .color(p.text_secondary),
         )
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Özel FFmpeg yolu", "Custom FFmpeg path")).size(12.0).color(p.text_secondary));
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 92.0).max(150.0);
-                if ui
-                    .add(egui::TextEdit::singleline(&mut app.settings_draft.custom_ffmpeg_path).desired_width(w).hint_text(crate::i18n::t(app.lang, "Otomatik algıla", "Auto-detect")))
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-                if secondary_button(ui, None, crate::i18n::t(app.lang, "Seç", "Browse"), p).clicked() {
-                    app.pick_tool_exe(true);
-                }
-            });
+        .wrap(),
+    );
+    ui.add_space(space::SM);
 
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Özel yt-dlp yolu", "Custom yt-dlp path")).size(12.0).color(p.text_secondary));
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 92.0).max(150.0);
-                if ui
-                    .add(egui::TextEdit::singleline(&mut app.settings_draft.custom_ytdlp_path).desired_width(w).hint_text(crate::i18n::t(app.lang, "Otomatik algıla", "Auto-detect")))
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-                if secondary_button(ui, None, crate::i18n::t(app.lang, "Seç", "Browse"), p).clicked() {
-                    app.pick_tool_exe(false);
-                }
-            });
+    let tool_defs = [
+        (
+            "yt-dlp",
+            ToolKind::YtDlp,
+            t(
+                lang,
+                "Video sitelerinden kalite seçerek indirir.",
+                "Downloads from video sites with a quality choice.",
+            ),
+        ),
+        (
+            "ffmpeg",
+            ToolKind::Ffmpeg,
+            t(
+                lang,
+                "Ayrı inen video ve sesi kayıpsız birleştirir.",
+                "Merges separate video and audio without loss.",
+            ),
+        ),
+        (
+            "deno",
+            ToolKind::Deno,
+            t(
+                lang,
+                "yt-dlp'nin YouTube için kullandığı yardımcı.",
+                "Helper yt-dlp uses for YouTube.",
+            ),
+        ),
+    ];
 
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Özel Deno yolu", "Custom Deno path")).size(12.0).color(p.text_secondary));
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 92.0).max(150.0);
-                if ui
-                    .add(egui::TextEdit::singleline(&mut app.settings_draft.custom_deno_path).desired_width(w).hint_text(crate::i18n::t(app.lang, "Otomatik algıla", "Auto-detect")))
-                    .changed()
-                {
-                    app.settings_draft.dirty = true;
-                }
-                if secondary_button(ui, None, crate::i18n::t(app.lang, "Seç", "Browse"), p).clicked() {
-                    app.pick_deno_exe();
-                }
-            });
-        });
+    for (name, kind, desc) in tool_defs {
+        let info_opt = app
+            .tools_status
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, i)| i.clone());
+        let progress_opt = app.tool_install_progress.get(name).cloned();
 
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(crate::i18n::t(
-                app.lang,
-                "Tamamlanınca çalıştırılacak komut (%file%, %dir%, %name% — kabuksuz)",
-                "Post-complete command (%file%, %dir%, %name% — shell-free)",
-            ))
-            .size(12.0)
-            .color(p.text_secondary),
-        );
-        if ui
-            .add(egui::TextEdit::singleline(&mut app.settings_draft.post_complete_command).desired_width(f32::INFINITY).hint_text(crate::i18n::t(app.lang, "İsteğe bağlı", "Optional")))
-            .changed()
-        {
-            app.settings_draft.dirty = true;
-        }
-    });
-
-    // Host limits card
-    card_frame(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            section_label(ui, crate::i18n::t(app.lang, "SUNUCU BAĞLANTI LİMİTLERİ", "LEARNED HOST LIMITS"), p);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(ui, Some(icons::TRASH), crate::i18n::t(app.lang, "Tümünü sıfırla", "Reset all"), p).clicked() {
-                    let _ = app.manager.reset_all_host_limits();
-                    app.host_limits_list.clear();
-                }
-            });
-        });
-        if app.host_limits_list.is_empty() {
-            ui.label(egui::RichText::new(crate::i18n::t(app.lang, "Kayıtlı limit yok.", "No throttled hosts recorded.")).size(12.0).color(p.text_muted));
-        } else {
-            let list = app.host_limits_list.clone();
-            for hl in list {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("{} · max {}", hl.host, hl.max_connections)).size(12.0).color(p.text_primary));
-                    if secondary_button(ui, None, crate::i18n::t(app.lang, "Sıfırla", "Reset"), p).clicked() {
-                        let _ = app.manager.reset_host_limit(&hl.host);
-                        app.refresh_diagnostics_async();
-                    }
-                });
-            }
-        }
-    });
-
-    // Data & Maintenance card
-    card_frame(p).show(ui, |ui| {
-        section_label(ui, crate::i18n::t(app.lang, "VERİ & BAKIM", "DATA & MAINTENANCE"), p);
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if secondary_button(ui, Some(icons::ARROW_UP), crate::i18n::t(app.lang, "Listeyi dışa aktar", "Export list"), p).clicked() {
-                app.export_list();
-            }
-            if secondary_button(ui, Some(icons::ARROW_DOWN), crate::i18n::t(app.lang, "Listeyi içe aktar", "Import list"), p).clicked() {
-                app.import_list();
-            }
-            if secondary_button(ui, Some(icons::BROOM), crate::i18n::t(app.lang, "Eksik kayıtları temizle", "Remove missing"), p).clicked() {
-                app.remove_missing_files();
-            }
-            if secondary_button(ui, Some(icons::DATABASE), crate::i18n::t(app.lang, "Veritabanını optimize et", "Optimize DB"), p).clicked() {
-                match app.manager.maintain_db() {
-                    Ok(res) => app.push_toast(super::widgets::ToastKind::Success, format!("DB: {res}")),
-                    Err(err) => app.push_toast(super::widgets::ToastKind::Error, err.to_string()),
-                }
-            }
-        });
-    });
-
-    // In-app diagnostics log viewer
-    card_frame(p).show(ui, |ui| {
-        let logs = crate::platform::recent_logs();
-        ui.horizontal(|ui| {
-            section_label(ui, crate::i18n::t(app.lang, "TEŞHİS GÜNLÜĞÜ", "DIAGNOSTICS LOG"), p);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(ui, Some(icons::TRASH), crate::i18n::t(app.lang, "Temizle", "Clear"), p).clicked() {
-                    crate::platform::clear_logs();
-                }
-                if secondary_button(ui, Some(icons::COPY), crate::i18n::t(app.lang, "Kopyala", "Copy"), p).clicked() {
-                    let dump: String = logs
-                        .iter()
-                        .map(|e| format!("[{}] {} ({}) {}", e.timestamp, e.level, e.module, e.message))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    crate::platform::write_clipboard(&dump);
-                }
-            });
-        });
-        ui.add_space(4.0);
-        ScrollArea::vertical()
-            .id_salt("mdm_log_scroll")
-            .max_height(130.0)
-            .show(ui, |ui| {
-                if logs.is_empty() {
-                    ui.label(egui::RichText::new("—").size(11.0).color(p.text_muted));
-                } else {
-                    for e in logs.iter().rev().take(80) {
-                        ui.label(
-                            egui::RichText::new(format!("[{}] {} ({}) {}", e.timestamp, e.level, e.module, e.message))
-                                .font(FontId::monospace(10.5))
-                                .color(if e.level == "ERROR" { p.danger } else if e.level == "WARN" { p.warning } else { p.text_secondary }),
-                        );
-                    }
-                }
-            });
-    });
-}
-
-fn tab_about(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
-    card_frame(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            if let Some(tex) = &app.logo_texture {
-                ui.add(
-                    egui::Image::new((tex.id(), Vec2::splat(44.0)))
-                        .corner_radius(CornerRadius::same(11)),
-                );
-            } else {
-                let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(mark_rect, CornerRadius::same(11), p.accent_solid);
-                ui.painter().text(
-                    mark_rect.center(),
-                    Align2::CENTER_CENTER,
-                    icons::DOWNLOAD_SIMPLE,
-                    FontId::new(22.0, icon_family()),
-                    p.on_accent,
-                );
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    egui::RichText::new("Downlark")
-                        .font(FontId::new(17.0, bold_family()))
-                        .color(p.text_primary),
-                );
-                let mode_badge = if mdm_proto::portable::is_portable() {
-                    crate::i18n::t(app.lang, "Portable Mod", "Portable Mode")
-                } else {
-                    crate::i18n::t(app.lang, "Kurulu Mod", "Installed Mode")
-                };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "v{}  ·  {mode_badge}  ·  GPL-3.0-or-later",
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .size(12.0)
-                    .color(p.text_secondary),
-                );
-            });
-        });
-        ui.add_space(10.0);
-        let update_tag = app
-            .latest_release
-            .as_ref()
-            .filter(|r| r.is_newer_than_current())
-            .map(|r| r.tag.clone());
-        let has_update_avail = update_tag.is_some();
-        ui.horizontal_wrapped(|ui| {
-            if let Some(ref rel_tag) = update_tag {
-                if app.app_update_progress.is_none()
-                    && primary_button(
-                        ui,
-                        Some(icons::DOWNLOAD_SIMPLE),
-                        &if app.lang.is_en() {
-                            format!("Download & Install {rel_tag}")
-                        } else {
-                            format!("{rel_tag} İndir ve Yükle")
-                        },
-                        p,
-                    )
-                    .clicked()
-                {
-                    app.start_app_update_async();
-                }
-            }
-            if secondary_button(
-                ui,
-                Some(icons::ARROWS_CLOCKWISE),
-                crate::i18n::t(app.lang, "Güncellemeleri kontrol et", "Check for updates"),
-                p,
-            )
-            .clicked()
-            {
-                app.check_for_updates_async();
-            }
-            if secondary_button(
-                ui,
-                Some(icons::FOLDER_OPEN),
-                crate::i18n::t(app.lang, "Veri klasörünü aç", "Open data folder"),
-                p,
-            )
-            .clicked()
-            {
-                crate::platform::open_path(&crate::data_dir().to_string_lossy());
-            }
-            if secondary_button(
-                ui,
-                Some(icons::GLOBE),
-                "GitHub Releases",
-                p,
-            )
-            .clicked()
-            {
-                let url = app
-                    .latest_release
-                    .as_ref()
-                    .map(|r| r.html_url.as_str())
-                    .unwrap_or("https://github.com/aey-dev/downlark/releases");
-                crate::platform::open_http_url(url);
-            }
-        });
-        if let Some((pct, ref lbl)) = app.app_update_progress {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(format!("{}% · {lbl}", (pct * 100.0).round() as i32)).size(11.5).color(p.accent));
-            ui.add(egui::ProgressBar::new(pct).desired_height(6.0));
-        }
-        if let Some(ref st) = app.update_status {
-            ui.add_space(6.0);
-            let col = if has_update_avail { p.accent } else { p.success };
-            ui.label(egui::RichText::new(st).size(12.0).color(col));
-        }
-        if let Some(ref rel) = app.latest_release {
-            if !rel.notes.is_empty() {
-                ui.add_space(6.0);
-                Frame::new()
-                    .fill(p.surface_subtle)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("mdm_release_notes_scroll")
-                            .max_height(110.0)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("{}\n{}", rel.tag, rel.notes))
-                                        .size(11.5)
-                                        .color(p.text_secondary),
-                                );
-                            });
-                    });
-            }
-        }
-        ui.add_space(8.0);
-        if toggle_row(
-            ui,
-            crate::i18n::t(app.lang, "Açılışta güncelleme kontrolü (isteğe bağlı)", "Check for updates on startup (optional)"),
-            crate::i18n::t(app.lang, "GitHub Releases üzerinden yeni sürüm bilgisini kontrol eder; siz onaylamadan dosya indirmez.", "Checks latest GitHub release metadata; never downloads files without your click."),
-            &mut app.settings_draft.check_updates_on_start,
-            p,
-        ) {
-            let val = app.settings_draft.check_updates_on_start;
-            app.save_instant_settings(|s| s.check_updates_on_start = val);
-        }
-        ui.add_space(8.0);
         Frame::new()
             .fill(p.surface_subtle)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 7))
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Pure Rust · egui + glow · Named Pipe IPC · SQLite WAL · Schannel TLS\nFonts: Inter v4.1 (SIL OFL-1.1) · Icons: Phosphor Icons (MIT)")
-                        .font(FontId::monospace(11.0))
-                        .color(p.text_secondary),
-                );
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 130.0).max(160.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(name)
+                                    .font(FontId::new(13.0, semibold_family()))
+                                    .color(p.text_primary),
+                            );
+                            let (badge, color) = match &info_opt {
+                                Some(info) => (
+                                    format!(
+                                        "{} ({})",
+                                        t(lang, "Kurulu", "Installed"),
+                                        info.version.as_deref().unwrap_or("ok")
+                                    ),
+                                    p.success,
+                                ),
+                                None => (
+                                    t(lang, "Kurulu değil", "Not installed").to_string(),
+                                    p.text_muted,
+                                ),
+                            };
+                            ui.label(egui::RichText::new(badge).size(11.0).color(color));
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(desc)
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if let Some((pct, ref label)) = progress_opt {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}% · {label}",
+                                    (pct * 100.0).round() as i32
+                                ))
+                                .size(11.0)
+                                .color(p.accent),
+                            );
+                        } else {
+                            let text = if info_opt.is_some() {
+                                t(lang, "Güncelle", "Update")
+                            } else {
+                                t(lang, "Kur", "Install")
+                            };
+                            if secondary_button(ui, Some(icons::DOWNLOAD_SIMPLE), text, p).clicked()
+                            {
+                                app.install_tool_async(kind);
+                            }
+                        }
+                    });
+                });
+                if let Some((pct, _)) = progress_opt {
+                    ui.add_space(4.0);
+                    ui.add(egui::ProgressBar::new(pct).desired_height(5.0));
+                }
             });
+        ui.add_space(4.0);
+    }
+}
+
+/// A title and description with one button.
+fn action_row(
+    ui: &mut Ui,
+    app: &mut MdmApp,
+    p: &ThemePalette,
+    item: Item,
+    (icon, label): (&str, &str),
+) -> bool {
+    let mut clicked = false;
+    row(ui, app, p, item, |ui, app| {
+        let lang = app.lang;
+        setting_row(ui, item.title(lang), Some(item.description(lang)), p, |ui| {
+            clicked = secondary_button(ui, Some(icon), label, p).clicked();
+        });
+    });
+    clicked
+}
+
+fn data(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    card(ui, p, |ui| {
+        let export = (icons::ARROW_UP, t(lang, "Dışa aktar", "Export"));
+        if action_row(ui, app, p, Item::Export, export) {
+            app.export_list();
+        }
+        row_divider(ui, p);
+        let import = (icons::ARROW_DOWN, t(lang, "İçe aktar", "Import"));
+        if action_row(ui, app, p, Item::Import, import) {
+            app.import_list();
+        }
+        row_divider(ui, p);
+        let clean = (icons::BROOM, t(lang, "Temizle", "Clean up"));
+        if action_row(ui, app, p, Item::RemoveMissing, clean) {
+            app.remove_missing_files();
+        }
+        row_divider(ui, p);
+        let optimize = (icons::DATABASE, t(lang, "Optimize et", "Optimize"));
+        if action_row(ui, app, p, Item::Optimize, optimize) {
+            let manager = app.manager.clone();
+            app.spawn_blocking_event(move || match manager.maintain_db() {
+                Ok(res) => UiEvent::Toast(super::widgets::ToastKind::Success, format!("DB: {res}")),
+                Err(err) => UiEvent::Toast(super::widgets::ToastKind::Error, err.to_string()),
+            });
+        }
+        row_divider(ui, p);
+        let open = (icons::FOLDER_OPEN, t(lang, "Veri klasörünü aç", "Open data folder"));
+        if action_row(ui, app, p, Item::DataFolder, open) {
+            app.ext.host.open_folder(&crate::data_dir());
+        }
+    });
+    card(ui, p, |ui| {
+        row(ui, app, p, Item::Log, |ui, app| diagnostics_log(ui, app, p));
     });
 }
 
-fn section_label(ui: &mut Ui, text: &str, p: &ThemePalette) {
+fn diagnostics_log(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    let logs = crate::platform::recent_logs();
+    let line = |e: &crate::platform::LogEntry| {
+        format!(
+            "[{}] {} ({}) {}",
+            e.timestamp, e.level, e.module, e.message
+        )
+    };
+    heading(ui, Item::Log, app, p);
+    ui.horizontal(|ui| {
+        if secondary_button(ui, Some(icons::COPY), t(lang, "Kopyala", "Copy"), p).clicked() {
+            let dump = logs.iter().map(line).collect::<Vec<_>>().join("\n");
+            crate::platform::write_clipboard(&dump);
+        }
+        if secondary_button(ui, Some(icons::TRASH), t(lang, "Temizle", "Clear"), p).clicked() {
+            crate::platform::clear_logs();
+        }
+    });
+    ScrollArea::vertical()
+        .id_salt("mdm_log_scroll")
+        .max_height(130.0)
+        .show(ui, |ui| {
+            if logs.is_empty() {
+                ui.label(egui::RichText::new("—").size(11.0).color(p.text_muted));
+            }
+            for e in logs.iter().rev().take(80) {
+                let color = match e.level {
+                    "ERROR" => p.danger,
+                    "WARN" => p.warning,
+                    _ => p.text_secondary,
+                };
+                ui.label(
+                    egui::RichText::new(line(e))
+                        .font(FontId::monospace(10.5))
+                        .color(color),
+                );
+            }
+        });
+}
+
+fn about(ui: &mut Ui, app: &mut MdmApp, p: &ThemePalette) {
+    let lang = app.lang;
+    card(ui, p, |ui| {
+        row(ui, app, p, Item::Version, |ui, app| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if let Some(tex) = &app.logo_texture {
+                    ui.add(
+                        egui::Image::new((tex.id(), Vec2::splat(44.0)))
+                            .corner_radius(CornerRadius::same(11)),
+                    );
+                } else {
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(mark, CornerRadius::same(11), p.accent_solid);
+                    ui.painter().text(
+                        mark.center(),
+                        Align2::CENTER_CENTER,
+                        icons::DOWNLOAD_SIMPLE,
+                        FontId::new(22.0, icon_family()),
+                        p.on_accent,
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        egui::RichText::new("Downlark")
+                            .font(FontId::new(17.0, bold_family()))
+                            .color(p.text_primary),
+                    );
+                    let mode = if app.ext.host.portable() {
+                        t(lang, "Portable Mod", "Portable Mode")
+                    } else {
+                        t(lang, "Kurulu Mod", "Installed Mode")
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("v{}  ·  {mode}", env!("CARGO_PKG_VERSION")))
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                });
+            });
+        });
+        row_divider(ui, p);
+        row(ui, app, p, Item::License, |ui, app| {
+            heading(ui, Item::License, app, p);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Pure Rust · egui + glow · Named Pipe IPC · SQLite WAL · Schannel TLS\nFonts: Inter v4.1 (SIL OFL-1.1) · Icons: Phosphor Icons (MIT)",
+                    )
+                    .font(FontId::monospace(11.0))
+                    .color(p.text_muted),
+                )
+                .wrap(),
+            );
+        });
+        row_divider(ui, p);
+        let open = (
+            icons::ARROWS_CLOCKWISE,
+            t(lang, "Güncellemeler sayfasını aç", "Open the Updates page"),
+        );
+        if action_row(ui, app, p, Item::Updates, open) {
+            app.navigate_to(NavSection::Updates);
+        }
+    });
+}
+
+pub(super) fn section_label(ui: &mut Ui, text: &str, p: &ThemePalette) {
     ui.label(
         egui::RichText::new(text)
             .font(FontId::new(10.5, semibold_family()))
@@ -1695,7 +1637,7 @@ fn section_label(ui: &mut Ui, text: &str, p: &ThemePalette) {
     );
 }
 
-fn row_divider(ui: &mut Ui, p: &ThemePalette) {
+pub(super) fn row_divider(ui: &mut Ui, p: &ThemePalette) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)],
@@ -1703,31 +1645,10 @@ fn row_divider(ui: &mut Ui, p: &ThemePalette) {
     );
 }
 
-fn toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool, p: &ThemePalette) -> bool {
-    let mut changed = false;
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 56.0).max(160.0));
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                egui::RichText::new(title)
-                    .font(FontId::new(13.0, semibold_family()))
-                    .color(p.text_primary),
-            );
-            ui.add(
-                egui::Label::new(egui::RichText::new(desc).size(11.5).color(p.text_secondary))
-                    .wrap(),
-            );
-        });
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if toggle_switch(ui, value, p).changed() {
-                changed = true;
-            }
-        });
-    });
-    ui.add_space(4.0);
-    changed
+pub(super) fn toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool, p: &ThemePalette) -> bool {
+    setting_row(ui, title, Some(desc), p, |ui| {
+        toggle_switch_labelled(ui, value, title, p).changed()
+    })
 }
 
 fn theme_card(

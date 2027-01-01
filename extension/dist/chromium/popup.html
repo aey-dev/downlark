@@ -4,151 +4,100 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Downlark</title>
+    <link rel="stylesheet" href="theme.css" />
     <link rel="stylesheet" href="popup.css" />
   </head>
-  <body>
+  <body class="booting">
     <main class="shell">
       <header class="header">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <div class="brand-text">
-            <h1>Downlark</h1>
-            <span id="statusText" class="status-pill status-off">Checking…</span>
-          </div>
+        <img class="logo" src="icons/icon-128.png" alt="" />
+        <div class="brand-text">
+          <h1>Downlark</h1>
+          <span id="statusText" class="status-pill" role="status"></span>
         </div>
-        <button id="showAppBtn" type="button" class="btn-ghost">Open</button>
+        <button id="showAppBtn" type="button" class="btn-secondary" data-i18n="openApp"></button>
+        <button id="openOptionsBtn" type="button" class="btn-icon" data-i18n-label="tabSettings">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
       </header>
 
-      <nav class="tabs" role="tablist">
-        <button type="button" class="tab-btn is-active" data-tab="downloads" role="tab" aria-selected="true" id="tabBtnDownloads">Downloads</button>
-        <button type="button" class="tab-btn" data-tab="media" role="tab" aria-selected="false" id="tabBtnMedia">Media <span id="mediaCount" class="count-badge">0</span></button>
-        <button type="button" class="tab-btn" data-tab="batch" role="tab" aria-selected="false" id="tabBtnBatch">Batch</button>
-        <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false" id="tabBtnSettings">Settings</button>
-      </nav>
+      <p id="versionNote" class="version-note hidden"></p>
 
-      <!-- Tab: Downloads -->
-      <section class="card tab-panel" data-panel="downloads">
-        <div class="section-head">
-          <h2 id="lblDownloadsTitle">Downloads</h2>
-          <button id="refreshDownloadsBtn" type="button" class="btn-link">↻</button>
-        </div>
-        <div id="downloadsList" class="item-list">
-          <p class="empty" id="downloadsEmpty">No active or recent downloads.</p>
+      <section id="helpCard" class="help hidden" aria-labelledby="helpTitle">
+        <h2 id="helpTitle"></h2>
+        <p id="helpBody"></p>
+        <ol>
+          <li data-i18n="helpStepOpen"></li>
+          <li data-i18n="helpStepPage"></li>
+          <li data-i18n="helpStepRepair"></li>
+        </ol>
+        <div class="help-actions">
+          <button id="retryBtn" type="button" class="btn-primary" data-i18n="retry"></button>
+          <button id="helpOpenBtn" type="button" class="btn-secondary" data-i18n="openApp"></button>
         </div>
       </section>
 
-      <!-- Tab: Media -->
-      <section class="card tab-panel hidden" data-panel="media">
+      <div class="tabs" role="tablist" data-i18n-label="tabsLabel">
+        <button type="button" class="tab-btn" role="tab" data-tab="downloads" id="tabBtnDownloads" aria-controls="panelDownloads" aria-selected="true" data-i18n="tabDownloads"></button>
+        <button type="button" class="tab-btn" role="tab" data-tab="media" id="tabBtnMedia" aria-controls="panelMedia" aria-selected="false" tabindex="-1">
+          <span data-i18n="tabMedia"></span> <span id="mediaCount" class="count-badge hidden"></span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" data-tab="batch" id="tabBtnBatch" aria-controls="panelBatch" aria-selected="false" tabindex="-1" data-i18n="tabBatch"></button>
+      </div>
+
+      <section id="panelDownloads" class="card tab-panel" role="tabpanel" aria-labelledby="tabBtnDownloads">
         <div class="section-head">
-          <h2 id="lblMediaTitle">Media</h2>
-          <button id="clearMediaBtn" type="button" class="btn-link">Clear</button>
+          <h2 data-i18n="tabDownloads"></h2>
+          <button id="refreshDownloadsBtn" type="button" class="btn-link" data-i18n-label="refresh">↻</button>
         </div>
-        <div id="mediaList" class="item-list">
-          <p class="empty" id="mediaEmpty">No HLS, DASH, video, or audio stream detected on this tab yet.</p>
-        </div>
+        <div id="downloadsList" class="item-list"></div>
       </section>
 
-      <!-- Tab: Batch -->
-      <section class="card tab-panel hidden" data-panel="batch">
+      <section id="panelMedia" class="card tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnMedia">
         <div class="section-head">
-          <h2 id="lblBatchTitle">Batch</h2>
-          <span id="batchCount" class="count-badge hidden">0</span>
+          <h2 data-i18n="tabMedia"></h2>
+          <button id="clearMediaBtn" type="button" class="btn-link" data-i18n="clear"></button>
+        </div>
+        <div id="mediaList" class="item-list"></div>
+      </section>
+
+      <section id="panelBatch" class="card tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnBatch">
+        <div class="section-head">
+          <h2 data-i18n="tabBatch"></h2>
+          <span id="batchCount" class="count-badge hidden"></span>
         </div>
         <div class="batch-actions">
-          <button id="collectBtn" type="button" class="btn-primary">Collect page links</button>
-          <button id="sendBatchBtn" type="button" class="btn-secondary hidden">Send (0)</button>
+          <button id="collectBtn" type="button" class="btn-primary" data-i18n="collectLinks"></button>
+          <button id="sendBatchBtn" type="button" class="btn-secondary hidden"></button>
         </div>
         <div id="batchCats" class="cat-chips hidden"></div>
         <div id="batchTools" class="batch-tools hidden">
-          <input id="batchFilter" type="search" placeholder="Filter extension or URL…" />
+          <input id="batchFilter" type="search" data-i18n-placeholder="batchFilter" data-i18n-label="batchFilter" />
           <label class="select-all">
             <input id="selectAllBatch" type="checkbox" />
-            <span id="lblSelectAll">All</span>
+            <span data-i18n="selectAll"></span>
           </label>
         </div>
         <div id="batchList" class="item-list batch-list hidden"></div>
       </section>
 
-      <!-- Tab: Settings -->
-      <section class="card tab-panel controls hidden" data-panel="settings">
+      <section class="card quick">
         <label class="toggle-row" for="enabledToggle">
           <span class="toggle-copy">
-            <strong id="lblCaptureEnabled">Capture downloads</strong>
-            <small id="lblCaptureEnabledSub">Send matching downloads to the desktop app</small>
+            <strong data-i18n="captureEnabled"></strong>
+            <small data-i18n="captureEnabledSub"></small>
           </span>
           <input id="enabledToggle" type="checkbox" class="switch" />
         </label>
-
-        <label class="toggle-row" for="holdToggle">
-          <span class="toggle-copy">
-            <strong id="lblHoldAlt">Hold Alt to capture</strong>
-            <small id="lblHoldAltSub">When off, holding Alt lets the browser handle it</small>
-          </span>
-          <input id="holdToggle" type="checkbox" class="switch" />
-        </label>
-
-        <label class="toggle-row" for="incognitoToggle">
-          <span class="toggle-copy">
-            <strong id="lblIncognito">Capture in incognito</strong>
-            <small id="lblIncognitoSub">Off by default; uses an isolated cookie store</small>
-          </span>
-          <input id="incognitoToggle" type="checkbox" class="switch" />
-        </label>
-
-        <label class="toggle-row" for="overlayToggle">
-          <span class="toggle-copy">
-            <strong id="lblVideoOverlay">On-video hover download button</strong>
-            <small id="lblVideoOverlaySub">Show a quick Downlark button on the top-right of video players</small>
-          </span>
-          <input id="overlayToggle" type="checkbox" class="switch" />
-        </label>
-
-        <div class="divider"></div>
-
-        <div class="size-row">
-          <label for="langSelect" class="size-label" id="lblLanguage">Language</label>
-          <select id="langSelect">
-            <option value="system" id="optLangSystem">System</option>
-            <option value="tr">Türkçe</option>
-            <option value="en">English</option>
-          </select>
-        </div>
-
-        <form id="sizeForm" class="size-row">
-          <label for="minSizeInput" class="size-label" id="lblMinSize">Minimum size (KB)</label>
-          <div class="size-inputs">
-            <input id="minSizeInput" type="number" min="0" step="1" value="0" />
-            <button type="submit" class="btn-secondary" id="btnSaveSize">Save</button>
-          </div>
-        </form>
-
-        <div class="divider"></div>
-
         <div class="site-row">
           <div class="site-meta">
-            <span class="muted" id="lblActiveSite">Active site</span>
+            <span class="muted" data-i18n="activeSite"></span>
             <strong id="activeHost">—</strong>
           </div>
-          <button id="excludeSiteBtn" type="button" class="btn-secondary" disabled>Exclude</button>
-        </div>
-
-        <div class="excluded-block">
-          <h2 id="lblExcludedTitle">Excluded sites</h2>
-          <form id="addSiteForm" class="add-site-row">
-            <input id="addSiteInput" type="text" placeholder="example.com" />
-            <button type="submit" class="btn-secondary" id="btnAddSite">Add</button>
-          </form>
-          <div id="excludedList" class="excluded-list"></div>
-        </div>
-
-        <div class="divider"></div>
-
-        <div class="diag-block">
-          <div class="section-head">
-            <h2 id="lblDiagTitle">Diagnostics</h2>
-            <button id="testConnBtn" type="button" class="btn-link">Test</button>
-          </div>
-          <div id="diagRows" class="diag-rows"></div>
+          <button id="excludeSiteBtn" type="button" class="btn-secondary" disabled></button>
         </div>
       </section>
 

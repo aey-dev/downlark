@@ -3,7 +3,7 @@ use egui_phosphor::regular as icons;
 
 use super::format::format_power_action_lang;
 use super::theme::{bold_family, icon_family, semibold_family};
-use super::widgets::{card_frame, icon_button, primary_button, secondary_button, toggle_switch};
+use super::widgets::{card_frame, icon_button, primary_button, secondary_button, toggle_switch_labelled};
 use super::MdmApp;
 
 pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
@@ -422,7 +422,11 @@ pub fn show_scheduler(ui: &mut Ui, app: &mut MdmApp) {
                                             };
                                         }
                                         let mut enabled = sc.enabled;
-                                        if toggle_switch(ui, &mut enabled, &p).changed() {
+                                        let name = format!(
+                                            "{}: {qname} {start}",
+                                            crate::i18n::t(app.lang, "Zamanlama etkin", "Schedule enabled"),
+                                        );
+                                        if toggle_switch_labelled(ui, &mut enabled, &name, &p).changed() {
                                             app.toggle_schedule(&sc.id);
                                         }
                                     });

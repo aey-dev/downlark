@@ -85,8 +85,8 @@ Kullanim (TR):
 2. portable.txt dosyasi bulundugu surece veritabani, ayarlar ve native host
    manifest dosyalari .\data\ klasorunde saklanir.
 3. USB'de veya bilgisayarda iz birakmamak icin tarayici kaydi OTOMATIK yapilmaz.
-   Tarayici entegrasyonu isterseniz: Ayarlar -> Tarayici -> "Native Host Kaydet / Onar"
-   butonuna tiklayin; cikarirken ayni ekrandan "Kayitlari Temizle" ile silebilirsiniz.
+   Tarayici entegrasyonu isterseniz: Eklenti sayfasinda "Bu bilgisayara kaydet"
+   butonuna tiklayin; cikarirken ayni sayfadan "Kayitlari kaldir" ile silebilirsiniz.
 4. Tarayici eklentisini yukleyin:
    - Firefox: extension\mdm-extension-firefox.xpi veya about:debugging ->
      extension\firefox\manifest.json
@@ -98,8 +98,8 @@ Usage (EN):
 2. While portable.txt is present, database, settings, and native messaging
    manifests are stored inside .\data\.
 3. To leave zero traces on the host PC, browser registration is NOT automatic.
-   To enable it, open Settings -> Browser -> "Register / Repair Native Host";
-   before unplugging, click "Unregister / Clean" on the same page.
+   To enable it, open the Extension page and click "Register on this computer";
+   before unplugging, click "Remove registrations" on the same page.
 4. Load the browser extension from extension\mdm-extension-firefox.xpi (Firefox)
    or extension\chromium (Chrome/Edge/Brave/Vivaldi).
 '@

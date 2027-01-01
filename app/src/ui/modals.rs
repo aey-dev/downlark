@@ -1,6 +1,6 @@
 use egui::epaint::Shadow;
 use egui::text::{CCursor, CCursorRange};
-use egui::{Align, CornerRadius, FontId, Frame, Id, Margin, Modal, ScrollArea, Stroke};
+use egui::{Align, CornerRadius, FontId, Frame, Id, Margin, Modal, ModalResponse, ScrollArea, Stroke};
 use egui_phosphor::regular as icons;
 
 use super::format::{
@@ -13,7 +13,7 @@ use super::widgets::{
     danger_button, file_type_badge, icon_button, paint_indeterminate_bar, paint_progress_bar,
     primary_button, secondary_button, segment_bar, segmented_tabs, smooth_ratio,
 };
-use super::{MdmApp, ProgressWindow};
+use super::{motion, MdmApp, ProgressWindow};
 use crate::i18n::{t, Lang};
 
 fn modal_frame(p: &ThemePalette) -> Frame {
@@ -28,6 +28,23 @@ fn modal_frame(p: &ThemePalette) -> Frame {
             spread: 0,
             color: p.shadow_color,
         })
+}
+
+/// Every dialog of the main window: framed card that fades and rises on opening.
+/// Only the painting moves; hit testing, focus, Esc and outside clicks do not.
+pub(super) fn show_modal<R>(
+    ctx: &egui::Context,
+    id: Id,
+    modal: Modal,
+    p: &ThemePalette,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> ModalResponse<R> {
+    let modal = modal.frame(Frame::NONE);
+    modal.show(ctx, |ui| {
+        motion::appear_ui(ui, id.with("appear"), (), |ui| {
+            modal_frame(p).show(ui, add).inner
+        })
+    })
 }
 
 pub fn show_modals(ctx: &egui::Context, app: &mut MdmApp) {
@@ -53,10 +70,10 @@ pub fn show_modals(ctx: &egui::Context, app: &mut MdmApp) {
 }
 
 fn show_quit_confirm_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
-    let modal = Modal::new(Id::unique("mdm_quit_confirm"))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
-    let resp = modal.show(ctx, |ui| {
+    let modal_id = Id::unique("mdm_quit_confirm");
+    let modal = Modal::new(modal_id)
+        .backdrop_color(p.backdrop);
+    let resp = show_modal(ctx, modal_id, modal, p, |ui| {
         ui.set_width(380.0);
         ui.spacing_mut().item_spacing.y = 10.0;
         ui.label(
@@ -95,12 +112,12 @@ fn show_delete_confirm_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePal
     let Some((ids, mut del_disk)) = app.confirm_delete.clone() else {
         return;
     };
-    let modal = Modal::new(Id::unique("mdm_del_confirm"))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
+    let modal_id = Id::unique("mdm_del_confirm");
+    let modal = Modal::new(modal_id)
+        .backdrop_color(p.backdrop);
     let mut close = false;
     let mut confirmed = false;
-    let resp = modal.show(ctx, |ui| {
+    let resp = show_modal(ctx, modal_id, modal, p, |ui| {
         ui.set_width(400.0);
         ui.spacing_mut().item_spacing.y = 10.0;
         let title = if app.lang.is_en() {
@@ -160,12 +177,12 @@ fn show_auth_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
     let Some((id, mut user, mut pass, is_proxy)) = app.auth_modal.clone() else {
         return;
     };
-    let modal = Modal::new(Id::unique("mdm_auth_modal"))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
+    let modal_id = Id::unique("mdm_auth_modal");
+    let modal = Modal::new(modal_id)
+        .backdrop_color(p.backdrop);
     let mut submit = false;
     let mut close = false;
-    let resp = modal.show(ctx, |ui| {
+    let resp = show_modal(ctx, modal_id, modal, p, |ui| {
         ui.set_width(380.0);
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(
@@ -213,12 +230,12 @@ fn show_media_picker_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
     let Some(info) = app.media_picker.clone() else {
         return;
     };
-    let modal = Modal::new(Id::unique("mdm_media_picker"))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
+    let modal_id = Id::unique("mdm_media_picker");
+    let modal = Modal::new(modal_id)
+        .backdrop_color(p.backdrop);
     let mut close = false;
     let mut chosen_url: Option<String> = None;
-    let resp = modal.show(ctx, |ui| {
+    let resp = show_modal(ctx, modal_id, modal, p, |ui| {
         ui.set_width(480.0);
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(
@@ -325,15 +342,14 @@ fn show_new_download_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalet
     let top = ((screen.y - 416.0) * 0.5).min(screen.y - height - 16.0).max(16.0);
     let modal = Modal::new(id)
         .area(Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top)))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
+        .backdrop_color(p.backdrop);
     let width = (screen.x - 48.0).min(560.0);
     // Header, tabs, footer and frame stay fixed; only the body scrolls.
     let body_height = (screen.y - 220.0).max(120.0);
     let lang = app.lang;
     let mut submit = false;
 
-    let resp = modal.show(ctx, |ui| {
+    let resp = show_modal(ctx, id, modal, p, |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 6.0;
 
@@ -664,11 +680,11 @@ fn new_download_body(ui: &mut egui::Ui, app: &mut MdmApp, p: &ThemePalette, subm
 }
 
 fn show_refresh_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
-    let modal = Modal::new(Id::unique("mdm_refresh_modal"))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
+    let modal_id = Id::unique("mdm_refresh_modal");
+    let modal = Modal::new(modal_id)
+        .backdrop_color(p.backdrop);
 
-    let resp = modal.show(ctx, |ui| {
+    let resp = show_modal(ctx, modal_id, modal, p, |ui| {
         ui.set_width(480.0);
         ui.spacing_mut().item_spacing.y = 8.0;
 
@@ -793,11 +809,11 @@ fn show_refresh_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
 }
 
 fn show_queue_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
-    let modal = Modal::new(Id::unique("mdm_queue_modal"))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
+    let modal_id = Id::unique("mdm_queue_modal");
+    let modal = Modal::new(modal_id)
+        .backdrop_color(p.backdrop);
 
-    let resp = modal.show(ctx, |ui| {
+    let resp = show_modal(ctx, modal_id, modal, p, |ui| {
         ui.set_width(500.0);
         ui.spacing_mut().item_spacing.y = 10.0;
 
@@ -965,11 +981,11 @@ fn show_queue_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
 }
 
 fn show_category_modal(ctx: &egui::Context, app: &mut MdmApp, p: &ThemePalette) {
-    let modal = Modal::new(Id::unique("mdm_category_modal"))
-        .backdrop_color(p.backdrop)
-        .frame(modal_frame(p));
+    let modal_id = Id::unique("mdm_category_modal");
+    let modal = Modal::new(modal_id)
+        .backdrop_color(p.backdrop);
 
-    let resp = modal.show(ctx, |ui| {
+    let resp = show_modal(ctx, modal_id, modal, p, |ui| {
         ui.set_width(520.0);
         ui.spacing_mut().item_spacing.y = 10.0;
 

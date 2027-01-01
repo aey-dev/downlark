@@ -2,7 +2,9 @@ use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use flate2::read::DeflateDecoder;
 use futures_util::StreamExt;
@@ -118,6 +120,10 @@ pub struct ReleaseInfo {
     pub version: Option<SemVer>,
     pub html_url: String,
     pub notes: String,
+    /// `notes` was shortened; the rest is on `html_url`.
+    pub notes_truncated: bool,
+    /// Publication time, Unix seconds.
+    pub published_at: Option<i64>,
     pub sha256sums_url: Option<String>,
     pub app_zip: Option<ReleaseAsset>,
     pub portable_zip: Option<ReleaseAsset>,
@@ -134,6 +140,13 @@ impl ReleaseInfo {
             return false;
         };
         remote.is_newer_than(&cur)
+    }
+
+    /// Download size of the package this install kind would fetch.
+    pub fn download_size(&self, is_portable: bool) -> Option<u64> {
+        self.app_asset_for_mode(is_portable)
+            .map(|a| a.size)
+            .filter(|&size| size > 0)
     }
 
     pub fn app_asset_for_mode(&self, is_portable: bool) -> Option<&ReleaseAsset> {
@@ -176,6 +189,22 @@ pub fn is_trusted_github_asset_url(raw: &str) -> bool {
     )
 }
 
+const MAX_NOTES_CHARS: usize = 4000;
+
+/// Shortens long notes at a line, sentence or word end; says whether it did.
+fn truncate_notes(body: &str) -> (String, bool) {
+    let Some((end, _)) = body.char_indices().nth(MAX_NOTES_CHARS) else {
+        return (body.to_string(), false);
+    };
+    let head = &body[..end];
+    let cut = head
+        .rfind('\n')
+        .or_else(|| head.rfind(". ").map(|i| i + 1))
+        .or_else(|| head.rfind(char::is_whitespace))
+        .unwrap_or(end);
+    (head[..cut].trim_end().to_string(), true)
+}
+
 fn parse_release_json(v: &serde_json::Value) -> Result<ReleaseInfo, String> {
     let tag = v
         .get("tag_name")
@@ -192,14 +221,17 @@ fn parse_release_json(v: &serde_json::Value) -> Result<ReleaseInfo, String> {
     } else {
         "https://github.com/aey-dev/downlark/releases".to_string()
     };
-    let notes = v
-        .get("body")
-        .and_then(|b| b.as_str())
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(4000)
-        .collect::<String>();
+    let (notes, notes_truncated) = truncate_notes(
+        v.get("body")
+            .and_then(|b| b.as_str())
+            .unwrap_or("")
+            .trim(),
+    );
+    let published_at = v
+        .get("published_at")
+        .and_then(|d| d.as_str())
+        .and_then(|d| chrono::DateTime::parse_from_rfc3339(d.trim()).ok())
+        .map(|d| d.timestamp());
 
     let mut sha256sums_url = None;
     let mut app_zip = None;
@@ -249,6 +281,8 @@ fn parse_release_json(v: &serde_json::Value) -> Result<ReleaseInfo, String> {
         tag,
         html_url,
         notes,
+        notes_truncated,
+        published_at,
         sha256sums_url,
         app_zip,
         portable_zip,
@@ -308,6 +342,108 @@ async fn fetch_text_bounded(client: &reqwest::Client, url: &str, max_bytes: usiz
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Asks a running download or staging step to stop.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, AtomicOrdering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(AtomicOrdering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        // Registered before the flag is read, so a cancel cannot slip between.
+        notified.as_mut().enable();
+        if !self.is_cancelled() {
+            notified.await;
+        }
+    }
+
+    /// `future`, unless cancelled first.
+    async fn guard<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T, StageError> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(StageError::Cancelled),
+            value = future => Ok(value),
+        }
+    }
+
+    fn check(&self) -> Result<(), StageError> {
+        if self.is_cancelled() {
+            Err(StageError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Why an update was not staged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageError {
+    Cancelled,
+    Download(String),
+    Verify(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateProgress {
+    Downloading {
+        done: u64,
+        total: u64,
+        speed_bps: u64,
+    },
+    /// Checksum and extraction.
+    Verifying,
+}
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Limits progress reports to one per [`PROGRESS_INTERVAL`] and measures the speed.
+#[derive(Default)]
+struct ProgressThrottle {
+    last: Option<(Instant, u64)>,
+    speed: f64,
+}
+
+impl ProgressThrottle {
+    fn sample(&mut self, now: Instant, done: u64, total: u64) -> Option<UpdateProgress> {
+        if let Some((at, before)) = self.last {
+            let elapsed = now.saturating_duration_since(at);
+            let finished = total > 0 && done >= total && before < done;
+            if elapsed < PROGRESS_INTERVAL && !finished {
+                return None;
+            }
+            if elapsed >= PROGRESS_INTERVAL {
+                let current = done.saturating_sub(before) as f64 / elapsed.as_secs_f64();
+                self.speed = if self.speed > 0.0 {
+                    0.6 * current + 0.4 * self.speed
+                } else {
+                    current
+                };
+            }
+        }
+        self.last = Some((now, done));
+        Some(UpdateProgress::Downloading {
+            done,
+            total,
+            speed_bps: self.speed as u64,
+        })
+    }
+}
+
 async fn download_to_file_with_progress<F>(
     client: &reqwest::Client,
     url: &str,
@@ -321,68 +457,96 @@ where
     if !is_trusted_github_asset_url(url) {
         return Err("Refused untrusted download origin (expected official GitHub HTTPS)".into());
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let resp = client
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            format!("MyDownloadManager/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let total = resp.content_length().unwrap_or(expected_size);
-    let tmp = dest.with_extension(format!(
-        "{}.part",
-        dest.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("tmp")
-    ));
-    let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
-    let mut written: u64 = 0;
     let mut last_pct: f32 = -1.0;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                drop(file);
-                let _ = fs::remove_file(&tmp);
-                return Err(e.to_string());
+    let written = stream_to_file(
+        client,
+        url,
+        dest,
+        expected_size,
+        &CancelToken::default(),
+        |done, total| {
+            if total > 0 {
+                let pct = (done as f32 / total as f32).clamp(0.0, 1.0);
+                if pct - last_pct >= 0.02 || pct >= 0.999 {
+                    last_pct = pct;
+                    on_progress(pct);
+                }
             }
-        };
-        written = written.saturating_add(chunk.len() as u64);
-        if written > MAX_DOWNLOAD_BYTES {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err("Downloaded asset exceeds size limit".into());
-        }
-        if let Err(e) = file.write_all(&chunk) {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        if total > 0 {
-            let pct = (written as f32 / total as f32).clamp(0.0, 1.0);
-            if pct - last_pct >= 0.02 || pct >= 0.999 {
-                last_pct = pct;
-                on_progress(pct);
-            }
-        }
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    drop(file);
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        StageError::Download(m) | StageError::Verify(m) => m,
+        StageError::Cancelled => "cancelled".into(),
+    })?;
     on_progress(1.0);
     Ok(written)
+}
+
+/// Streams `url` into `dest` through a `.part` file that is removed on failure or cancel.
+/// The caller decides whether `url` may be fetched.
+async fn stream_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    cancel: &CancelToken,
+    mut on_bytes: impl FnMut(u64, u64),
+) -> Result<u64, StageError> {
+    let failed = |e: &dyn std::fmt::Display| StageError::Download(e.to_string());
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| failed(&e))?;
+    }
+    let request = client.get(url).header(
+        reqwest::header::USER_AGENT,
+        format!("MyDownloadManager/{}", env!("CARGO_PKG_VERSION")),
+    );
+    let resp = cancel
+        .guard(request.send())
+        .await?
+        .map_err(|e| failed(&e))?;
+    if !resp.status().is_success() {
+        return Err(failed(&format!("HTTP {}", resp.status().as_u16())));
+    }
+    let total = resp.content_length().unwrap_or(expected_size);
+    let tmp = part_path(dest);
+    let mut file = File::create(&tmp).map_err(|e| failed(&e))?;
+    let mut stream = resp.bytes_stream();
+    let result = async {
+        let mut written: u64 = 0;
+        on_bytes(0, total);
+        while let Some(chunk) = cancel.guard(stream.next()).await? {
+            let chunk = chunk.map_err(|e| failed(&e))?;
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_DOWNLOAD_BYTES {
+                return Err(failed(&"Downloaded asset exceeds size limit"));
+            }
+            file.write_all(&chunk).map_err(|e| failed(&e))?;
+            on_bytes(written, total);
+        }
+        file.flush().map_err(|e| failed(&e))?;
+        Ok(written)
+    }
+    .await;
+    drop(file);
+    let result = result.and_then(|written| {
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+        fs::rename(&tmp, dest).map_err(|e| failed(&e))?;
+        Ok(written)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    dest.with_extension(format!(
+        "{}.part",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ))
 }
 
 /// Checks GitHub Releases for the latest MDM release (falls back to `/releases?per_page=5` if `/latest` is 404).
@@ -653,6 +817,15 @@ function Write-Log([string]$Message) {
   try { Add-Content -LiteralPath $log -Value ((Get-Date -Format s) + ' ' + $Message) -Encoding UTF8 } catch {}
 }
 
+$rollbackFailed = $false
+
+# Read by the app on its next start.
+function Write-Result([string]$State) {
+  try {
+    [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot 'apply-update.result'), (@($State, $oldVersion, $newVersion) -join "`n"))
+  } catch { Write-Log "Result not written: $_" }
+}
+
 function Get-BackupPath([string]$Path) {
   return $Path + '.' + (Get-Date).ToString('yyyyMMddHHmmssfff') + '.old.exe'
 }
@@ -669,6 +842,7 @@ function Install-BinaryWithRename([string]$Source, [string]$Destination) {
   } catch {
     Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
     Move-Item -LiteralPath $backup -Destination $Destination -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $backup) { $script:rollbackFailed = $true }
     throw
   }
   [void]$replaced.Add(@{ Path = $Destination; Backup = $backup })
@@ -680,6 +854,7 @@ for ($i = 0; $i -lt $waitSteps; $i++) {
 }
 if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {
   Write-Log "Update skipped: process $pidToWait is still running."
+  Write-Result 'not-applied'
   exit 1
 }
 
@@ -721,10 +896,12 @@ try {
       }
       Move-Item -LiteralPath $item.Backup -Destination $item.Path -Force
     } catch {
+      $rollbackFailed = $true
       Write-Log "Rollback failed for $($item.Path): $_"
     }
   }
 } finally {
+  Write-Result $(if ($rollbackFailed) { 'broken' } elseif ($ok) { 'updated' } else { 'rolled-back' })
   if (Test-Path -LiteralPath $exe) {
     try {
       $start = New-Object System.Diagnostics.ProcessStartInfo
@@ -756,6 +933,7 @@ fn ps_literal(raw: &str) -> String {
 }
 
 /// Starts with a UTF-8 BOM: Windows PowerShell 5.1 reads BOM-less files as ANSI.
+#[allow(clippy::too_many_arguments)]
 fn build_update_script(
     pid: u32,
     src: &Path,
@@ -763,11 +941,15 @@ fn build_update_script(
     stage: &Path,
     exe_name: &str,
     wait_steps: u32,
+    old_version: &str,
+    new_version: &str,
 ) -> String {
     let src = ps_literal(&src.to_string_lossy());
     let dst = ps_literal(&dst.to_string_lossy());
     let stage = ps_literal(&stage.to_string_lossy());
     let exe_name = ps_literal(exe_name);
+    let old_version = ps_literal(old_version);
+    let new_version = ps_literal(new_version);
     format!(
         "\u{feff}$ErrorActionPreference = 'Stop'\n\
          $pidToWait = {pid}\n\
@@ -776,8 +958,89 @@ fn build_update_script(
          $dst = {dst}\n\
          $stage = {stage}\n\
          $exeName = {exe_name}\n\
+         $oldVersion = {old_version}\n\
+         $newVersion = {new_version}\n\
          {UPDATE_SCRIPT_BODY}"
     )
+}
+
+const UPDATE_RESULT_FILE: &str = "apply-update.result";
+
+/// What the restart script reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateResultKind {
+    Updated,
+    RolledBack,
+    /// The old process did not exit; nothing was touched.
+    NotApplied,
+    /// The copy failed and the old files could not all be put back.
+    Broken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateOutcome {
+    pub kind: UpdateResultKind,
+    pub old: String,
+    pub new: String,
+}
+
+/// Reads and removes the restart script's result. A result that does not match
+/// the running version is stale and only removed.
+pub fn take_update_result(updates_dir: &Path, current: &str) -> Option<UpdateOutcome> {
+    let path = updates_dir.join(UPDATE_RESULT_FILE);
+    let mut text = String::new();
+    let read = File::open(&path).and_then(|f| f.take(1024).read_to_string(&mut text));
+    if read.is_err() && !path.is_file() {
+        return None;
+    }
+    let _ = fs::remove_file(&path);
+    let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
+    let kind = match lines.next()? {
+        "updated" => UpdateResultKind::Updated,
+        "rolled-back" => UpdateResultKind::RolledBack,
+        "not-applied" => UpdateResultKind::NotApplied,
+        "broken" => UpdateResultKind::Broken,
+        _ => return None,
+    };
+    let (old, new) = (lines.next()?, lines.next()?);
+    let current = SemVer::parse(current)?;
+    let (old_version, new_version) = (SemVer::parse(old)?, SemVer::parse(new)?);
+    let expected = match kind {
+        UpdateResultKind::Updated => new_version,
+        _ => old_version,
+    };
+    (current == expected).then(|| UpdateOutcome {
+        kind,
+        old: old.to_string(),
+        new: new.to_string(),
+    })
+}
+
+/// Only one staging job touches the `updates` folder at a time.
+static STAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Checks the download against the manifest and unpacks it into `staging_dir`.
+/// A cancel takes effect as soon as the running step ends.
+async fn verify_and_extract(
+    zip_path: &Path,
+    sums_text: String,
+    asset_name: &str,
+    staging_dir: &Path,
+    cancel: &CancelToken,
+) -> Result<(), StageError> {
+    let joined = |e: tokio::task::JoinError| StageError::Verify(e.to_string());
+    let (zip, name) = (zip_path.to_path_buf(), asset_name.to_string());
+    tokio::task::spawn_blocking(move || verify_sha256_against_manifest(&zip, &sums_text, &name))
+        .await
+        .map_err(joined)?
+        .map_err(StageError::Verify)?;
+    cancel.check()?;
+    let (zip, dir) = (zip_path.to_path_buf(), staging_dir.to_path_buf());
+    tokio::task::spawn_blocking(move || extract_zip_safe(&zip, &dir, MAX_ZIP_EXTRACT_BYTES))
+        .await
+        .map_err(joined)?
+        .map_err(StageError::Verify)?;
+    cancel.check()
 }
 
 /// Downloads, SHA-256 verifies, extracts, and prepares the self-update PowerShell swap script.
@@ -785,53 +1048,82 @@ pub async fn download_and_stage_app_update<F>(
     release: &ReleaseInfo,
     is_portable: bool,
     proxy_url: &str,
+    cancel: &CancelToken,
     mut on_progress: F,
-) -> Result<StagedUpdate, String>
+) -> Result<StagedUpdate, StageError>
 where
-    F: FnMut(f32, String),
+    F: FnMut(UpdateProgress),
 {
     let asset = release
         .app_asset_for_mode(is_portable)
-        .ok_or_else(|| "Release has no Windows ZIP asset".to_string())?
+        .ok_or_else(|| StageError::Download("Release has no Windows ZIP asset".into()))?
         .clone();
-    let sums_url = release
-        .sha256sums_url
-        .clone()
-        .ok_or_else(|| "Release has no SHA256SUMS.txt for verification".to_string())?;
+    let sums_url = release.sha256sums_url.clone().ok_or_else(|| {
+        StageError::Verify("Release has no SHA256SUMS.txt for verification".into())
+    })?;
+    if !is_trusted_github_asset_url(&asset.download_url) {
+        return Err(StageError::Download(
+            "Refused untrusted download origin (expected official GitHub HTTPS)".into(),
+        ));
+    }
 
-    let client = api_client(proxy_url, 60)?;
+    let _guard = cancel.guard(STAGE_LOCK.lock()).await?;
+    let client = api_client(proxy_url, 60).map_err(StageError::Download)?;
     let updates_dir = crate::data_dir().join("updates");
     let staging_dir = updates_dir.join("staging");
-    let _ = fs::remove_dir_all(&staging_dir);
-    fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
-
     let zip_path = updates_dir.join(&asset.name);
-    on_progress(0.05, format!("{}...", asset.name));
-    download_to_file_with_progress(&client, &asset.download_url, &zip_path, asset.size, |p| {
-        on_progress(0.05 + p * 0.65, asset.name.clone());
-    })
-    .await?;
 
-    on_progress(0.75, "SHA-256...".into());
-    let sums_text = fetch_text_bounded(&client, &sums_url, MAX_SUMS_BYTES).await?;
-    verify_sha256_against_manifest(&zip_path, &sums_text, &asset.name)?;
+    let result = async {
+        let _ = fs::remove_dir_all(&staging_dir);
+        fs::create_dir_all(&staging_dir).map_err(|e| StageError::Download(e.to_string()))?;
 
-    on_progress(0.85, "Extracting...".into());
-    let extract_dir = staging_dir.clone();
-    let zip_clone = zip_path.clone();
-    tokio::task::spawn_blocking(move || extract_zip_safe(&zip_clone, &extract_dir, MAX_ZIP_EXTRACT_BYTES))
-        .await
-        .map_err(|e| e.to_string())??;
-    let _ = fs::remove_file(&zip_path);
+        let mut throttle = ProgressThrottle::default();
+        stream_to_file(
+            &client,
+            &asset.download_url,
+            &zip_path,
+            asset.size,
+            cancel,
+            |done, total| {
+                if let Some(progress) = throttle.sample(Instant::now(), done, total) {
+                    on_progress(progress);
+                }
+            },
+        )
+        .await?;
 
-    let payload_root = find_single_root_dir(&staging_dir);
-    if !is_portable {
-        strip_portable_files(&payload_root)?;
+        on_progress(UpdateProgress::Verifying);
+        let sums_text = cancel
+            .guard(fetch_text_bounded(&client, &sums_url, MAX_SUMS_BYTES))
+            .await?
+            .map_err(StageError::Verify)?;
+        verify_and_extract(&zip_path, sums_text, &asset.name, &staging_dir, cancel).await?;
+        prepare_script(release, &updates_dir, &staging_dir, is_portable)
     }
-    let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    .await;
+
+    let _ = fs::remove_file(&zip_path);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    result
+}
+
+fn prepare_script(
+    release: &ReleaseInfo,
+    updates_dir: &Path,
+    staging_dir: &Path,
+    is_portable: bool,
+) -> Result<StagedUpdate, StageError> {
+    let failed = |e: String| StageError::Verify(e);
+    let payload_root = find_single_root_dir(staging_dir);
+    if !is_portable {
+        strip_portable_files(&payload_root).map_err(failed)?;
+    }
+    let cur_exe = std::env::current_exe().map_err(|e| failed(e.to_string()))?;
     let target_dir = cur_exe
         .parent()
-        .ok_or_else(|| "Cannot determine executable directory".to_string())?
+        .ok_or_else(|| failed("Cannot determine executable directory".into()))?
         .to_path_buf();
     let exe_name = cur_exe
         .file_name()
@@ -844,12 +1136,13 @@ where
         std::process::id(),
         &payload_root,
         &target_dir,
-        &staging_dir,
+        staging_dir,
         &exe_name,
         UPDATE_WAIT_STEPS,
+        env!("CARGO_PKG_VERSION"),
+        &release.tag,
     );
-    fs::write(&script_path, script).map_err(|e| e.to_string())?;
-    on_progress(1.0, "Ready".into());
+    fs::write(&script_path, script).map_err(|e| failed(e.to_string()))?;
 
     Ok(StagedUpdate {
         staging_dir: payload_root,
@@ -860,6 +1153,9 @@ where
 }
 
 pub fn launch_staged_update_script(staged: &StagedUpdate) -> Result<(), String> {
+    if !staged.script_path.is_file() {
+        return Err("The prepared update script is missing".into());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1432,6 +1728,173 @@ mod tests {
         assert!(!is_trusted_github_asset_url("https://github.com.evil.example/a.zip"));
     }
 
+    #[test]
+    fn publish_date_and_size_are_read_and_absent_when_unusable() {
+        let release = parse_release_json(&serde_json::json!({
+            "tag_name": "v9.0.0",
+            "published_at": "2026-03-04T05:06:07Z",
+            "assets": [{
+                "name": "Downlark-Update-x64.zip",
+                "size": 1234,
+                "browser_download_url": "https://github.com/aey-dev/downlark/a.zip"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(release.published_at, Some(1_772_600_767));
+        assert_eq!(release.download_size(false), Some(1234));
+        let bare = parse_release_json(&serde_json::json!({
+            "tag_name": "v9.0.0", "published_at": "yesterday"
+        }))
+        .unwrap();
+        assert_eq!(bare.published_at, None);
+        assert_eq!(bare.download_size(false), None);
+    }
+
+    #[test]
+    fn long_notes_are_cut_at_a_boundary() {
+        let line = "- a change that spans a few words\n";
+        let (cut, truncated) = truncate_notes(&line.repeat(200));
+        assert!(truncated && cut.chars().count() <= MAX_NOTES_CHARS);
+        assert!(cut.ends_with("few words"), "{cut:?}");
+        let (cut, _) = truncate_notes(&"ğüş. ".repeat(1500));
+        assert!(cut.ends_with('.'));
+        assert_eq!(truncate_notes("short"), ("short".into(), false));
+    }
+
+    #[test]
+    fn stale_or_broken_results_are_dropped_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UPDATE_RESULT_FILE);
+        for text in [
+            "",
+            "updated",
+            "nonsense\n1.0.0\n2.0.0",
+            "updated\n1.0.0\n2.0.0",
+            "rolled-back\n1.0.0\n2.0.0",
+            "updated\nx\ny",
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(take_update_result(dir.path(), "3.0.0"), None, "{text:?}");
+            assert!(!path.exists(), "{text:?}");
+        }
+        fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(take_update_result(dir.path(), "3.0.0"), None);
+        assert!(!path.exists());
+        fs::write(&path, "broken\n3.0.0\n4.0.0").unwrap();
+        assert_eq!(
+            take_update_result(dir.path(), "3.0.0").map(|o| o.kind),
+            Some(UpdateResultKind::Broken)
+        );
+        assert_eq!(take_update_result(dir.path(), "3.0.0"), None);
+    }
+
+    #[test]
+    fn progress_is_reported_at_most_every_interval() {
+        let mut throttle = ProgressThrottle::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let reports: Vec<_> = (0..=100u64)
+            .filter_map(|i| throttle.sample(at(i * 10), i * 100, 1_000_000))
+            .collect();
+        assert_eq!(reports.len(), 6, "one per 200 ms over one second");
+        let Some(UpdateProgress::Downloading { speed_bps, .. }) = reports.last() else {
+            panic!("{reports:?}");
+        };
+        assert!((9_000..=11_000).contains(speed_bps), "{speed_bps}");
+        assert!(throttle.sample(at(1001), 1_000_000, 1_000_000).is_some());
+    }
+
+    /// Serves one response: headers announcing `announced` bytes, then `body`,
+    /// then holds the connection until the client leaves.
+    fn serve_once(announced: usize, body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/asset.zip", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {announced}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes());
+            let _ = socket.write_all(body);
+            let _ = socket.flush();
+            let _ = socket.read(&mut request);
+        });
+        url
+    }
+
+    fn local_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_a_chunk_removes_the_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset.zip");
+        let url = serve_once(1_000, b"partial");
+        let cancel = CancelToken::default();
+        let token = cancel.clone();
+        let mut seen = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream_to_file(&local_client(), &url, &dest, 0, &cancel, |done, total| {
+                assert_eq!(total, 1_000);
+                seen = done;
+                if done > 0 {
+                    let token = token.clone();
+                    tokio::spawn(async move { token.cancel() });
+                }
+            }),
+        )
+        .await
+        .expect("cancel must not wait for the next chunk");
+        assert_eq!(result, Err(StageError::Cancelled));
+        assert_eq!(seen, 7);
+        assert!(!part_path(&dest).exists() && !dest.exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_download_is_renamed_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset.zip");
+        let url = serve_once(4, b"data");
+        let mut last = (0, 0);
+        let written = stream_to_file(
+            &local_client(),
+            &url,
+            &dest,
+            0,
+            &CancelToken::default(),
+            |done, total| last = (done, total),
+        )
+        .await;
+        assert_eq!(written, Ok(4));
+        assert_eq!(last, (4, 4));
+        assert_eq!(fs::read(&dest).unwrap(), b"data");
+        assert!(!part_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn bad_checksum_and_late_cancel_stop_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("a.zip");
+        fs::write(&zip, b"not the promised bytes").unwrap();
+        let stage = dir.path().join("staging");
+        let sums = format!("{}  a.zip\n", "0".repeat(64));
+        let result =
+            verify_and_extract(&zip, sums, "a.zip", &stage, &CancelToken::default()).await;
+        assert!(matches!(result, Err(StageError::Verify(_))), "{result:?}");
+        assert!(!stage.exists());
+
+        let digest = Sha256::digest(fs::read(&zip).unwrap());
+        let sums: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let result =
+            verify_and_extract(&zip, format!("{sums}  a.zip\n"), "a.zip", &stage, &cancel).await;
+        assert_eq!(result, Err(StageError::Cancelled));
+        assert!(!stage.exists(), "nothing is extracted after a cancel");
+    }
+
     fn release_with_assets(names: &[&str]) -> ReleaseInfo {
         let assets: Vec<_> = names
             .iter()
@@ -1553,9 +2016,20 @@ mod tests {
         }
 
         fn run(d: &Dirs, pid: u32, wait_steps: u32) {
-            let script = build_update_script(pid, &d.src, &d.dst, &d.stage, APP, wait_steps);
+            let script = build_update_script(
+                pid, &d.src, &d.dst, &d.stage, APP, wait_steps, OLD, "v9.0.0-beta.1",
+            );
             fs::write(&d.script, script).unwrap();
             powershell().arg("-File").arg(&d.script).status().unwrap();
+        }
+
+        const OLD: &str = "0.4.3-beta";
+
+        fn outcome(d: &Dirs, current: &str) -> Option<UpdateResultKind> {
+            let dir = d.script.parent().unwrap();
+            let found = take_update_result(dir, current);
+            assert!(!dir.join(UPDATE_RESULT_FILE).exists(), "result is shown once");
+            found.map(|o| o.kind)
         }
 
         fn exited_pid() -> u32 {
@@ -1617,6 +2091,7 @@ mod tests {
             assert!(d.dst.join(foreign).exists());
             assert!(!d.stage.exists());
             assert!(wait_restart(&d.dst), "app was not restarted");
+            assert_eq!(outcome(&d, "9.0.0-beta.1"), Some(UpdateResultKind::Updated));
         }
 
         #[test]
@@ -1647,6 +2122,7 @@ mod tests {
             assert!(fs::read_to_string(&d.log).unwrap().contains("Update failed"));
             assert!(d.stage.exists());
             assert!(wait_restart(&d.dst), "app was not restarted");
+            assert_eq!(outcome(&d, OLD), Some(UpdateResultKind::RolledBack));
         }
 
         #[test]
@@ -1660,6 +2136,7 @@ mod tests {
             assert_eq!(fs::read(d.dst.join(APP)).unwrap(), b"old-app");
             assert!(fs::read_to_string(&d.log).unwrap().contains("still running"));
             assert!(d.stage.exists());
+            assert_eq!(outcome(&d, OLD), Some(UpdateResultKind::NotApplied));
         }
     }
 }

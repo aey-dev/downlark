@@ -431,33 +431,70 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Spacing scale in points.
+pub mod space {
+    pub const XS: f32 = 4.0;
+    pub const SM: f32 = 8.0;
+    pub const MD: f32 = 12.0;
+    pub const LG: f32 = 16.0;
+    #[allow(dead_code)]
+    pub const XL: f32 = 24.0;
+}
+
+/// Corner radii.
+pub mod radius {
+    pub const SM: u8 = 6;
+    pub const MD: u8 = 8;
+    pub const LG: u8 = 12;
+    #[allow(dead_code)]
+    pub const PILL: u8 = 255;
+}
+
+/// Font sizes in points.
+pub mod text_size {
+    pub const CAPTION: f32 = 11.0;
+    pub const SMALL: f32 = 11.5;
+    pub const BODY: f32 = 13.0;
+    pub const LABEL: f32 = 12.5;
+    pub const SECTION: f32 = 15.0;
+    pub const TITLE: f32 = 20.0;
+}
+
+/// Animation durations in seconds.
+pub mod motion {
+    pub const FAST: f32 = 0.12;
+    pub const BASE: f32 = 0.18;
+    #[allow(dead_code)]
+    pub const SLOW: f32 = 0.22;
+}
+
 pub fn apply_egui_style(ctx: &egui::Context, p: &ThemePalette) {
     let mut style = (*ctx.global_style()).clone();
 
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(20.0, bold_family()),
+        FontId::new(text_size::TITLE, bold_family()),
     );
     style.text_styles.insert(
         TextStyle::Body,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(text_size::BODY, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(12.5, medium_family()),
+        FontId::new(text_size::LABEL, medium_family()),
     );
     style.text_styles.insert(
         TextStyle::Small,
-        FontId::new(11.5, FontFamily::Proportional),
+        FontId::new(text_size::SMALL, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(11.5, FontFamily::Monospace),
+        FontId::new(text_size::SMALL, FontFamily::Monospace),
     );
 
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(space::SM, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.window_margin = Margin::same(16);
+    style.spacing.window_margin = Margin::same(space::LG as i8);
     style.spacing.combo_height = 220.0;
     style.spacing.menu_margin = Margin::same(6);
     style.spacing.indent = 16.0;
@@ -484,7 +521,7 @@ pub fn apply_egui_style(ctx: &egui::Context, p: &ThemePalette) {
     v.window_fill = p.surface;
     v.extreme_bg_color = p.input_bg;
     v.faint_bg_color = p.surface_subtle;
-    v.window_corner_radius = CornerRadius::same(12);
+    v.window_corner_radius = CornerRadius::same(radius::LG);
     v.menu_corner_radius = CornerRadius::same(10);
     v.window_stroke = Stroke::new(1.0, p.border_strong);
     v.window_shadow = Shadow {
@@ -510,36 +547,41 @@ pub fn apply_egui_style(ctx: &egui::Context, p: &ThemePalette) {
     v.widgets.noninteractive.weak_bg_fill = p.surface_subtle;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(radius::MD);
 
     v.widgets.inactive.bg_fill = p.surface;
     v.widgets.inactive.weak_bg_fill = p.surface;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
-    v.widgets.inactive.corner_radius = CornerRadius::same(8);
+    v.widgets.inactive.corner_radius = CornerRadius::same(radius::MD);
 
     v.widgets.hovered.bg_fill = p.surface_hover;
     v.widgets.hovered.weak_bg_fill = p.surface_hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
-    v.widgets.hovered.corner_radius = CornerRadius::same(8);
+    v.widgets.hovered.corner_radius = CornerRadius::same(radius::MD);
     v.widgets.hovered.expansion = 0.0;
 
     v.widgets.active.bg_fill = p.surface_subtle;
     v.widgets.active.weak_bg_fill = p.surface_subtle;
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.border_strong);
     v.widgets.active.fg_stroke = Stroke::new(1.0, p.text_primary);
-    v.widgets.active.corner_radius = CornerRadius::same(8);
+    v.widgets.active.corner_radius = CornerRadius::same(radius::MD);
     v.widgets.active.expansion = 0.0;
 
     v.widgets.open.bg_fill = p.surface_hover;
     v.widgets.open.weak_bg_fill = p.surface_hover;
     v.widgets.open.bg_stroke = Stroke::new(1.0, p.border_strong);
     v.widgets.open.fg_stroke = Stroke::new(1.0, p.text_primary);
-    v.widgets.open.corner_radius = CornerRadius::same(8);
+    v.widgets.open.corner_radius = CornerRadius::same(radius::MD);
 
     style.visuals = v;
-    style.animation_time = 0.12;
+    // Zero stops egui's own animations too.
+    style.animation_time = if super::motion::is_reduced(ctx) {
+        0.0
+    } else {
+        motion::FAST
+    };
     let egui_theme = if p.dark {
         egui::Theme::Dark
     } else {
