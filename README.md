@@ -14,7 +14,7 @@ Segmented downloads, browser capture, streaming video, queues and schedules, in 
 
 ### [⬇ Download for Windows](https://github.com/aey-dev/downlark/releases/latest/download/Downlark-Setup-x64.exe)
 
-## [Official Website](https://downlark.aeydevstudio.me/)
+# [Official Website](https://downlark.aeydevstudio.me/)
 
 [Features](#features) · [Installation](#installation) · [Browser extension](#browser-extension) · [Command line](#command-line) · [Building](#building-and-contributing)
 
