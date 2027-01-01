@@ -38,7 +38,7 @@ The store build differs from the other builds in one feature: it does not includ
 The store assigns its own 32-character extension ID, which the native host must allow.
 
 1. Get the ID from the store dashboard after uploading a draft.
-2. Test it by adding it to `Settings -> Browser -> Extra Chromium IDs` in the desktop app.
+2. Test it by adding it to **Extension → Technical details → Extra allowed Chromium extension IDs** in the desktop app.
 3. Add it to the `mdm_proto` constants.
 4. Release the app with that change **before** publishing the store listing, so store users can connect without manual setup.
 

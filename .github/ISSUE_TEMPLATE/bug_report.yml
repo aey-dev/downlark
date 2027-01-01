@@ -52,5 +52,5 @@ body:
     id: logs
     attributes:
       label: Log
-      description: From Settings -> Tools & Data -> Diagnostics Log Viewer. Remove cookies, passwords, and private links first.
+      description: From Settings -> Data and privacy -> Diagnostics log. Remove cookies, passwords, and private links first.
       render: text

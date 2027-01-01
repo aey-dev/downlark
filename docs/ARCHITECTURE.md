@@ -49,7 +49,10 @@ flowchart LR
 - **Virtualized download list** (`ScrollArea::show_rows`) with `Shift+Click` range selection, keyboard navigation (`↑`/`↓`, `Ctrl+C`, `Ctrl+,`), hover tooltips, safe delete confirmation modal (list removal keeps completed files by default; optional disk deletion checkbox), and safe quit confirmation when downloads are active.
 - **Enhanced right Inspector:** Inline Queue / Category / per-download speed limit / checksum editing, live speed sparkline, **live multi-segment chunk progress bar**, on-demand **SHA-256 / SHA-1 / MD5** hash computation, MIME/ETag/Last-Modified details, localized error guidance card honoring `error_action`, expandable raw error toggle, and HTTP 401/407 auth prompt modal.
 - **Scheduler v2:** Dedicated page with TR/EN labels, Mon–Sun weekday toggle chips (`days_mask`), One-Time date selector, editing of existing rules, and `sleep` / `hibernate` / `lock` / `shutdown` power actions.
-- **7-Tab Settings & Diagnostics:** `General`, **`Folders & Categories`** (default folder + inline per-category download folders, extensions, and URL patterns), `Appearance`, `Network & Speed` (custom User-Agent, proxy with automatic loopback exemption for `127.0.0.1`/`localhost`/`::1`), **`Browser` Extension Hub** (live version comparison, 1-click Firefox `.xpi` & Chromium managed updates, compact capture toggle, Register/Repair & Unregister/Clean, Portable mode zero-trace tip), **`Tools & Data`** (clear optional `yt-dlp`/`ffmpeg`/`deno` role cards with 1-click managed install, collapsible custom paths, `host_limits` reset, DB Optimize, Diagnostics Log Viewer), and **`About`** (version, Portable/Installed badge, release notes, and 1-click SHA-256 verified self-updater).
+- **Icon rail & pages:** `Downloads`, `Scheduler`, `Extension`, `Updates`, and `Settings`; queues and categories live in a side panel that only the Downloads page shows. Transitions come from `ui/motion.rs` (egui's own `animate_*`, 120–220 ms, no repaint once finished) and honor the Windows animation setting or the in-app System / Full / Reduced choice.
+- **Settings:** `General`, `Downloads and folders` (default folder, per-category folders, extensions, and URL patterns), `Network and speed`, `Appearance`, `Tools` (optional `yt-dlp`/`ffmpeg`/`deno` with 1-click managed install), `Data and privacy`, and `About`. Valid changes are saved at once, invalid values are explained next to the field, and the page is searchable.
+- **Updates page:** a single `UpdateState` drives checking, download (with cancel), verification, and restart now / later. Automatic checks are opt-in and nothing is downloaded without consent.
+- **Extension page:** connection state per browser, 3-step setup, connection test with repair, and native host registration / removal. The optional `browser` field in `ping` tells browsers apart; older extensions and apps keep working without it.
 
 ## Download Engine & Integrity
 - **Dynamic segmentation:** Lock-reduced `SafeZone` (`1 MiB`) splitting, `4 KiB`-aligned `req_end` split hints, adjacent open-socket `takeOverChunk`, and adaptive `4 → 64 MiB` request sizing.
@@ -111,7 +114,7 @@ powershell -File scripts/uninstall-app.ps1
 
 ## Optional External Tools
 
-Downlark **never bundles** `yt-dlp`, `FFmpeg`, or `Deno` binaries in this repository or its release archives. Users may optionally install them on-demand from **Settings → Tools & Data** into the app's managed `tools/` folder:
+Downlark **never bundles** `yt-dlp`, `FFmpeg`, or `Deno` binaries in this repository or its release archives. Users may optionally install them on-demand from **Settings → Tools** into the app's managed `tools/` folder:
 
 - **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** (Unlicense) — downloaded from official GitHub Releases with mandatory `SHA2-256SUMS` verification.
 - **[FFmpeg](https://github.com/BtbN/FFmpeg-Builds)** (GPL-3.0) — downloaded from official `BtbN/FFmpeg-Builds` GitHub Releases with `checksums.sha256` verification when published.

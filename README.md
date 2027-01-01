@@ -90,10 +90,10 @@ Downlark was formerly My Download Manager, so the executable is still `my-downlo
 </table>
 
 - **Automatic capture:** downloads started in the browser open in a small Downlark window, where you pick the folder and category, then start or queue. Hold **Alt** while clicking to leave one to the browser.
-- **Popup:** follow and control desktop downloads, send detected media, collect all links on a page, and change capture rules.
+- **Popup:** follow and control desktop downloads, send detected media, and collect all links on a page.
 - **Video button:** hover over a video on a page to download it. It can be turned off for one site or everywhere.
 - **Context menu:** right-click a link, image, video, audio, page, or selected text and choose **Download with Downlark**.
-- **Per-site rules:** a minimum file size and a list of excluded sites.
+- **Capture rules:** a minimum file size and a list of excluded sites, on the extension's own settings page.
 
 ### Video and audio streams
 
@@ -144,6 +144,9 @@ Downlark was formerly My Download Manager, so the executable is still `my-downlo
   <img src="docs/images/settings-appearance.png" width="820" alt="Appearance settings with themes, accent colors and the Mica effect">
 </p>
 
+- **Everything one click away:** downloads, scheduler, extension, updates, and settings sit on a slim icon rail.
+- **Motion with a purpose:** short transitions that stop when they are done. They follow the Windows animation setting, or you can reduce them yourself.
+- **Errors that explain themselves:** a failed download shows the reason and the next step on its row.
 - System, light, and dark themes, five accent colors, and optional Mica on Windows 11.
 - Search, status filters, sorting, and multi-selection, with a list that stays smooth when it gets long.
 - Taskbar progress, tray icon, and notifications.
@@ -170,11 +173,18 @@ Downlark was formerly My Download Manager, so the executable is still `my-downlo
 
 ### Tools and updates
 
-<img src="docs/images/settings-tools.png" alt="Tools and Data settings with one-click tool installation">
+<img src="docs/images/settings-tools.png" alt="Tools settings with one-click tool installation">
 
-- **In-app updates**, verified with SHA-256 before they are installed.
-- **One-click tools:** `yt-dlp`, `FFmpeg`, and `Deno` are never bundled. If you want them, install them from **Settings → Tools & Data**; they come from their official GitHub releases.
-- **Extension hub:** install and update the browser extension from the app.
+<table>
+<tr>
+<td width="50%"><img src="docs/images/updates.png" alt="Updates page with a new version and its release notes"></td>
+<td width="50%"><img src="docs/images/extension.png" alt="Extension page with the connection state of each browser"></td>
+</tr>
+</table>
+
+- **In-app updates** on their own page: release notes, download progress you can cancel, and a restart when it suits you. Files are verified with SHA-256 before they are installed, and automatic checks are off until you turn them on.
+- **One-click tools:** `yt-dlp`, `FFmpeg`, and `Deno` are never bundled. If you want them, install them from **Settings → Tools**; they come from their official GitHub releases.
+- **Extension page:** three setup steps for each browser, a connection test, and a repair button.
 - **Import and export** of your download list, a diagnostics log, and database maintenance.
 - **Portable mode** and a [command line](#command-line) with headless downloads.
 
@@ -189,7 +199,7 @@ Downlark was formerly My Download Manager, so the executable is still `my-downlo
 
 The release also contains `Downlark-Update-x64.zip`, which is only used by the in-app updater (you never need to download it yourself), and `SHA256SUMS.txt`.
 
-**Portable mode:** while `portable.txt` is present, settings and the database stay in `.\data\`. To leave no traces on the host PC, the portable version does not register with browsers automatically. Use **Settings → Browser → Register / Repair Native Host** to opt in, and **Unregister / Clean** before unplugging.
+**Portable mode:** while `portable.txt` is present, settings and the database stay in `.\data\`. To leave no traces on the host PC, the portable version does not register with browsers automatically. Open the **Extension** page and choose **Register on this computer** to opt in, and **Remove registrations** before unplugging.
 
 ## Browser extension
 
@@ -203,7 +213,7 @@ The extension needs the desktop app, so install that first.
 2. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
 3. Click **Load unpacked** and select the folder.
 
-If the popup does not show **Connected**, open **Settings → Browser → Register / Repair Native Host** in the app.
+If the popup does not show **Connected**, open the **Extension** page in the app and choose **Test connection**. It checks the registration and repairs it if needed.
 
 See [Browser capture](#browser-capture) for what it can do.
 
