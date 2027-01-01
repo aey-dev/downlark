@@ -12,9 +12,9 @@ Segmented downloads, browser capture, streaming video, queues and schedules, in 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#installation)
 
-### [⬇ Download for Windows](https://github.com/aey-dev/downlark/releases/latest/download/Downlark-Setup-x64.exe)
+## [⬇ Download for Windows](https://github.com/aey-dev/downlark/releases/latest/download/Downlark-Setup-x64.exe)
 
-# [Official Website](https://downlark.aeydevstudio.me/)
+### [Official Website](https://downlark.aeydevstudio.me/)
 
 [Features](#features) · [Installation](#installation) · [Browser extension](#browser-extension) · [Command line](#command-line) · [Building](#building-and-contributing)
 
